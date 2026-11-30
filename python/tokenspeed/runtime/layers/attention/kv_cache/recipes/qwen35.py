@@ -37,8 +37,10 @@ class QwenGDNRecipe(CacheRecipe):
     Every group's page spans the whole parent block, so a parent is only fully
     used when all groups fill the same segments. Segment ``unit.i`` holds one
     SSM state or one K or V field of an attention layer. The attention layers
-    form one KV group, the full-history group drafters write through; its
-    ``n`` layers span ``2 * n`` segments, K and V of one layer adjacent. The
+    form one or more KV groups (``_num_kv_groups``); the first is the
+    full-history group drafters write through, so it holds every draft layer.
+    A KV group of ``n`` layers spans ``2 * n`` segments, K and V of one layer
+    adjacent. The
     state layers are dealt round-robin into as few groups as hold them at that
     many SSM states each, so a state block carries no attention planes. Their
     conv windows pack into the segments the states leave free, so a KV page
@@ -85,6 +87,7 @@ class QwenGDNRecipe(CacheRecipe):
     def group_ids(self) -> tuple[str, ...]:
         group_ids = []
         state_index = attention_index = 0
+        kv_groups = self._attention_kv_groups
         for label in self.layer_types:
             if label in STATE_LAYER_TYPES:
                 group_ids.append(f"{label}_{state_index % self._num_state_groups}")
@@ -92,9 +95,42 @@ class QwenGDNRecipe(CacheRecipe):
             elif self._num_kv_groups == 1:
                 group_ids.append(label)
             else:
-                group_ids.append(f"{label}_{attention_index % self._num_kv_groups}")
+                group_ids.append(f"{label}_{kv_groups[attention_index]}")
                 attention_index += 1
         return tuple(group_ids)
+
+    def _kv_group_capacity(self, num_kv_groups: int) -> int:
+        """Attention layers one of ``num_kv_groups`` KV groups holds at most."""
+        return math.ceil(self._num_kv_layers / num_kv_groups)
+
+    @cached_property
+    def _attention_kv_groups(self) -> tuple[int, ...]:
+        """The KV group of each attention layer, in layer order, targets then drafts.
+
+        The drafters write every draft layer at the slots of one table, the
+        full-history group's (the first KV group, which the first target
+        attention layer opens), so the draft layers all go there. The target
+        layers are dealt round-robin over the groups with room left; without a
+        draft, or with a single draft layer that round-robin would place there
+        anyway, this is the plain round-robin.
+        """
+        num_groups = self._num_kv_groups
+        num_drafts = (
+            self.num_draft_layers
+            if self.num_draft_layers and self._draft_shares_segments
+            else 0
+        )
+        num_targets = self._num_kv_layers - num_drafts
+        room = [self._kv_group_capacity(num_groups)] * num_groups
+        room[0] -= num_drafts
+        groups, cursor = [], 0
+        for _ in range(num_targets):
+            while room[cursor % num_groups] == 0:
+                cursor += 1
+            groups.append(cursor % num_groups)
+            room[cursor % num_groups] -= 1
+            cursor += 1
+        return tuple(groups) + (0,) * num_drafts
 
     @cached_property
     def _num_state_layers(self) -> int:
@@ -166,8 +202,16 @@ class QwenGDNRecipe(CacheRecipe):
             conv = 0 if conv_fits else states * conv_bytes
             return state_groups * (segments * segment_bytes + conv)
 
+        # Every draft layer sits in the full-history group beside at least
+        # one target layer (_attention_kv_groups).
+        num_drafts = self.num_draft_layers
+        counts = [
+            num_kv_groups
+            for num_kv_groups in range(1, self._max_kv_groups + 1)
+            if self._kv_group_capacity(num_kv_groups) > num_drafts
+        ]
         return min(
-            range(1, self._max_kv_groups + 1),
+            counts,
             key=lambda num_kv_groups: (state_bytes(num_kv_groups), num_kv_groups),
         )
 

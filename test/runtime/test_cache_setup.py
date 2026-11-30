@@ -1615,6 +1615,7 @@ def _qwen_gdn_setup(
     gdn_layers_per_block: int = 3,
     target_kv_dtype: torch.dtype = torch.bfloat16,
     draft_kv_heads: int | None = None,
+    draft_layers: int = 1,
 ):
     """Plan Qwen3.5 blocks of GDN layers and one attention layer; an SSM state is one bf16 K page."""
     labels = (
@@ -1655,7 +1656,7 @@ def _qwen_gdn_setup(
             target_spec,
             num_attention_heads=draft_kv_heads,
             num_kv_heads=draft_kv_heads,
-            cache_layer_types=(FULL_ATTENTION,),
+            cache_layer_types=(FULL_ATTENTION,) * draft_layers,
         )
         draft_attn_config = replace(
             attn_config, components=(draft_spec,), kv_cache_dtype=torch.bfloat16
@@ -1677,7 +1678,7 @@ def _qwen_gdn_setup(
         ),
         attn_config=attn_config,
         draft_model_config=SimpleNamespace(
-            num_attention_layers=int(draft_kv_heads is not None)
+            num_attention_layers=draft_layers if draft_kv_heads is not None else 0
         ),
         draft_attn_config=draft_attn_config,
         cache_budget_bytes=1 << 28,
@@ -1826,6 +1827,32 @@ def test_qwen_mtp_draft_layer_fills_state_segments() -> None:
     assert fields["layer.8.k"].group_id == FULL_ATTENTION
     assert {fields["layer.8.k"].plane_id, fields["layer.8.v"].plane_id} <= state_planes
     assert _page_padding(plan)["linear_attention_0"] == 0
+
+
+def test_qwen_multi_layer_draft_sits_in_the_full_history_group() -> None:
+    """A draft of several layers with a target attention layer's bytes (a DFlash
+    block drafter) writes every layer at the full-history group's slots, so all
+    its layers share that group while the target layers still split."""
+    setup = _qwen_gdn_setup(12, draft_kv_heads=1, draft_layers=5)
+    plan = setup.spec.memory_plan
+    group_of = {
+        field.field_id[: -len(".k")]: field.group_id
+        for field in plan.fields
+        if field.field_id.endswith(".k")
+    }
+    target_layers = 12 * 4
+    first_target_group = group_of["layer.3"]
+    # The router derives draft write slots from the first full-history group.
+    full_history = next(
+        spec.group_id
+        for spec in setup.spec.cache_group_specs
+        if spec.attn_kind == "full_history"
+    )
+    assert first_target_group == full_history
+    draft_groups = {group_of[f"layer.{target_layers + i}"] for i in range(5)}
+    assert draft_groups == {first_target_group}
+    assert len(set(group_of.values())) > 1
+    assert setup.spec.token_capacity > 0
 
 
 def test_ordinary_profile_reserves_null_page_inside_budget() -> None:
