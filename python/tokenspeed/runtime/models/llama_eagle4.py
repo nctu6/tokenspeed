@@ -141,6 +141,10 @@ _NON_STRUCTURAL_KEYS = frozenset(
         "torch_dtype",
     }
 )
+# Keys the engine declares on every draft config, not read from the checkpoint:
+# rank_setup.load_model_config sets decode_monokernel (False for drafts without
+# decode monokernels, which EAGLE-4 drafts are).
+_ENGINE_KEYS = frozenset({"decode_monokernel"})
 # The draft attention uses head_dim for q, k and v; a config may carry these only at that value.
 _DERIVED_HEAD_DIM_KEYS = frozenset({"v_head_dim", "swa_head_dim", "swa_v_head_dim"})
 _EFFICIENT_LM_HEAD_KEYS = frozenset({"type", "rank", "num_candidates", "smooth_factor"})
@@ -201,11 +205,13 @@ def validate_draft_config(config: LlamaConfig) -> None:
         - _DERIVED_HEAD_DIM_KEYS
         - _STRUCTURAL_KEYS
         - _NON_STRUCTURAL_KEYS
+        - _ENGINE_KEYS
     )
     if unknown:
         raise ValueError(
             f"EAGLE-4 draft config has keys this model does not implement: {unknown}"
         )
+    _expect(config, "decode_monokernel", (False,))
     head_dim = getattr(config, "head_dim", None) or (
         config.hidden_size // config.num_attention_heads
     )

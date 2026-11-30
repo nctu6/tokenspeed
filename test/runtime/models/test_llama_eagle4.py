@@ -57,6 +57,7 @@ from tokenspeed.runtime.models.llama_eagle4 import (
     validate_draft_config,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.server_args import draft_takes_decode_monokernel
 
 register_cuda_ci(
     est_time=5,
@@ -339,6 +340,19 @@ def _nemotron_draft_config(**overrides) -> LlamaConfig:
 def test_eagle4_accepts_the_released_draft_configs() -> None:
     validate_draft_config(_qwen38_draft_config())
     validate_draft_config(_nemotron_draft_config())
+
+
+def test_eagle4_accepts_the_engine_declared_monokernel_switch() -> None:
+    """The serving engine declares decode_monokernel on every draft config
+    (rank_setup.load_model_config); an EAGLE-4 draft takes none."""
+    config = _qwen38_draft_config()
+    config.decode_monokernel = draft_takes_decode_monokernel(
+        True, ["Qwen3_5ForConditionalGeneration"], ["LlamaForCausalLMEagle4"]
+    )
+    validate_draft_config(config)
+    config.decode_monokernel = True
+    with pytest.raises(ValueError, match="decode_monokernel"):
+        validate_draft_config(config)
 
 
 @pytest.mark.parametrize(
