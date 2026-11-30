@@ -48,35 +48,34 @@
 #                        pages and 2767/2726 (cap 192: C=256 2578); MTP off
 #                        C=256 2287 -> 2324; 256 concurrent short requests (128
 #                        in, 256 out) MTP 2184 -> 2602, off 3424 -> 3549. No
-#                        change at C<=64 (the same graphs). The two-GPU model
-#                        of qwen3.5-122b-a10b.sh gains nothing from it and
-#                        keeps the engine ladder.
+#                        change at C<=64 (the same graphs).
 #   ENABLE_MTP           default: auto = MTP speculative decoding when the checkpoint
 #                        ships an MTP layer (config mtp_num_hidden_layers >= 1
 #                        and mtp.* tensors in the weight index or safetensors
 #                        headers; the model name is not used). 1 = force on
 #                        (error if there is no MTP layer), 0 = off. A
 #                        --speculative-* flag in EXTRA_SERVE_ARGS replaces it.
-#   MTP_NUM_STEPS        default: 3 when MAX_NUM_SEQS <= 32, else 2 (draft tokens
-#                        per step; the draft model is MODEL_PATH itself).
-#                        RAG out tok/s on one SM120 GPU, greedy. This script's
-#                        own defaults (MAX_NUM_SEQS=32), C=1/8/16/32: MTP off
-#                        170/546/731/977, steps=2 256/687/949/1359, steps=3
-#                        265/718/1009/1445. MAX_NUM_SEQS=512 (32768 context,
-#                        GPU_MEMORY_UTILIZATION=0.9), C=1/16/32/48/64/128/256:
-#                        off 169/717/-/-/1388/1999/2285; steps=2
-#                        256/946/1341/1704/1999/2169/2151; steps=3
-#                        264/1008/1450/1777/1695/-/-. Steps=3 beats steps=2 up
-#                        to C=48 and loses 15 % at C=64 (queued prompts wait
-#                        seconds: TTFT p50 2.7 s vs 0.2 s), so the default
-#                        follows the decode batch bound. With the graph cap
-#                        above MTP wins at every concurrency measured (C=256
-#                        2726 vs off 2324, TTFT p50 12 s vs 2.9 s). Without the
-#                        cap it wins up to about C=128 and loses 6-7 % at
-#                        C=256 (cache pool 533 pages instead of 751, about 84
-#                        requests in flight instead of 210; vLLM MTP loses 10
-#                        % there). The accuracy probe (400 items x 2) is
-#                        equal within its +-0.01 noise. Measured on SM120 only.
+#   MTP_NUM_STEPS        default: 3 (draft tokens per step; the draft model is
+#                        MODEL_PATH itself). RAG out tok/s on one SM120 GPU,
+#                        greedy, MAX_NUM_SEQS=512 (32768 context,
+#                        GPU_MEMORY_UTILIZATION=0.9), mixed budget 4096,
+#                        C=1/16/64/256, mean of 2 runs: steps=2
+#                        257/1018/2274/3159, steps=3 265/1090/2485/3140,
+#                        steps=4 263/1123/2586/3012, steps=5
+#                        251/1138/2624/2662. Steps=3 is the fastest that loses
+#                        nowhere (C=256 within noise); steps=4 adds 3-4 % at
+#                        C=16/64 and loses 5 % at C=256. Steps=2 was the
+#                        default above MAX_NUM_SEQS=32 before mixed rounds,
+#                        when steps=3 lost 15 % at C=64 to queued prompts.
+#                        This script's own defaults (MAX_NUM_SEQS=32),
+#                        C=1/8/16/32: MTP off 170/546/731/977, steps=2
+#                        256/687/949/1359, steps=3 265/718/1009/1445. With the
+#                        graph cap above MTP wins at every concurrency
+#                        measured. Without the cap it loses 6-7 % at C=256
+#                        (cache pool 533 pages instead of 751). The accuracy
+#                        probe (400 items x 2) is equal within its +-0.01
+#                        noise (steps=2 0.911, steps=3 0.908). Measured on
+#                        SM120 only.
 #   MIXED_PREFILL_TOKEN_BUDGET  default: 4096 when MTP is on (else unused).
 #                        > 0 = --enable-mixed-batch --mixed-prefill-token-budget
 #                        N: prompt chunks of up to N tokens run in the same
@@ -124,8 +123,8 @@
 # SM120 defaults (compute capability 12.x of the first CUDA_DEVICES GPU; explicit
 # env always wins, other archs are unchanged): MOE_BACKEND, QUANTIZATION and
 # ATTENTION_BACKEND stay on the engine's auto choice (SM120 leaves), the
-# TOKENSPEED_TRITON_DECODE_KV_SPLITS / FA2_EXTEND pins are not exported, and no
-# CUDA graph capture cap is passed (the ladder runs up to MAX_NUM_SEQS).
+# TOKENSPEED_TRITON_DECODE_KV_SPLITS / FA2_EXTEND pins are not exported, and the
+# decode graph cap is the generic MAX_CUDAGRAPH_CAPTURE_SIZE default.
 # MAX_MODEL_LEN 8192, MAX_NUM_SEQS 32, KV fp8 and GPU_MEMORY_UTILIZATION 0.85 are
 # memory limits of the ~67 GiB bf16 weights on one 96 GB GPU, not sm90 leftovers.
 # The engine caps the prefill graphs at 1024 tokens on SM120
@@ -396,16 +395,11 @@ if [[ -n "$DISABLE_NCCL_NVLS" ]]; then
 fi
 
 # ENABLE_MTP: auto (default) = on when the checkpoint has MTP weights, 1 = on
-# (error when it has none), 0 = off. MTP_NUM_STEPS is the draft length; its
-# default follows the decode batch bound: 3 when MAX_NUM_SEQS <= 32 (the wider
-# verify step wins at that concurrency), else 2. Any --speculative-* flag in
-# EXTRA_SERVE_ARGS replaces this default (explicit wins).
+# (error when it has none), 0 = off. MTP_NUM_STEPS is the draft length (3 by
+# default, see the header). Any --speculative-* flag in EXTRA_SERVE_ARGS
+# replaces this default (explicit wins).
 ENABLE_MTP="${ENABLE_MTP:-auto}"
-if [[ "$MAX_NUM_SEQS" -le 32 ]]; then
-    MTP_NUM_STEPS="${MTP_NUM_STEPS:-3}"
-else
-    MTP_NUM_STEPS="${MTP_NUM_STEPS:-2}"
-fi
+MTP_NUM_STEPS="${MTP_NUM_STEPS:-3}"
 _mtp=0
 case "$ENABLE_MTP" in
     auto)

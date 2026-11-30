@@ -40,24 +40,29 @@
 #                        FP8 and NVFP4 checkpoints alike. 1 = force on (error if
 #                        there is no MTP layer), 0 = off. A --speculative-*
 #                        flag in EXTRA_SERVE_ARGS replaces it.
-#   MTP_NUM_STEPS        default: 3 when MAX_NUM_SEQS <= 32, else 2 (draft tokens
-#                        per step; the draft model is MODEL_PATH itself).
-#                        RAG out tok/s on two SM120 GPUs, greedy, NVFP4 with
-#                        this script's own defaults (MAX_NUM_SEQS=64), C=1/16/32:
-#                        steps=2 235/1031/1392, steps=3 247/1083/1448. With
-#                        MAX_NUM_SEQS=512 (32768 context, GPU_MEMORY_UTILIZATION
-#                        =0.9), C=1/16/64, FP8 off 167/691/1227, steps=2
-#                        254/838/1591; NVFP4 off 134/847/1569, steps=2
-#                        231/1039/1871. With the defaults here (MTP + mixed
-#                        4096) at C=256 FP8 gives 2325-2359 (off 2118) and
-#                        NVFP4 3015-3029 (off 2553), so MTP stays on at every
-#                        concurrency. The accuracy probe (400 items x 2) is equal within its
-#                        +-0.01 noise. The decode CUDA-graph ladder keeps the
-#                        engine default (it reaches MAX_NUM_SEQS): capping it at
-#                        128 as qwen3.6-35b-a3b.sh does gives this model on two
-#                        GPUs no throughput (NVFP4 MTP C=256 2167/2192 capped,
-#                        2181/2171 not), its cache pool is not the limit.
-#                        Measured on SM120 only.
+#   MTP_NUM_STEPS        default: 3 (draft tokens per step; the draft model is
+#                        MODEL_PATH itself). RAG out tok/s on two SM120 GPUs,
+#                        greedy, MAX_NUM_SEQS=512 (32768 context,
+#                        GPU_MEMORY_UTILIZATION=0.9), MTP + mixed 4096,
+#                        C=1/16/64/256: NVFP4 steps=2 237/1093/2044/3043,
+#                        steps=3 249/1167/2213/3091 (with the graph cap below);
+#                        FP8 steps=2 255/899/1758/2358, steps=3
+#                        257/925/1865/2569 (cap). Without the cap steps=3 FP8
+#                        loses 5 % at C=256 (2231/2313): each draft step adds
+#                        decode graphs up to MAX_NUM_SEQS and the cache pool
+#                        drops from 1018 to 710 pages. Steps=4 adds about 3 %
+#                        at C=16 on FP8 and loses at C=256. Before mixed rounds
+#                        steps=2 was the default above MAX_NUM_SEQS=32. The
+#                        accuracy probe (400 items x 2) is equal within its
+#                        +-0.01 noise. Measured on SM120 only.
+#   MAX_CUDAGRAPH_CAPTURE_SIZE  default: 128 when MAX_NUM_SEQS > 128, else empty (engine
+#                        default: the ladder reaches MAX_NUM_SEQS). Set but empty
+#                        = engine default. The decode graphs are priced out of
+#                        the KV pool: FP8 MTP steps=3, MAX_NUM_SEQS=512, 710
+#                        pages and up to 104 running requests without the cap,
+#                        1227 pages and 181 with it (RAG C=256 2231/2313 ->
+#                        2569); NVFP4 2352 -> 2772 pages. A decode step above
+#                        128 requests hides the eager launch cost.
 #   MIXED_PREFILL_TOKEN_BUDGET  default: 4096 when MTP is on (else unused).
 #                        > 0 = --enable-mixed-batch --mixed-prefill-token-budget
 #                        N: prompt chunks of up to N tokens run in the same
@@ -108,7 +113,7 @@
 # env always wins, other archs are unchanged):
 #   - ATTENTION_BACKEND is not forced (engine picks the SM120 attention leaves),
 #     the TOKENSPEED_TRITON_DECODE_KV_SPLITS / FA2_EXTEND pins are not exported,
-#     and no CUDA graph capture cap is passed: the ladder runs up to MAX_NUM_SEQS.
+#     and the decode graph cap is the generic MAX_CUDAGRAPH_CAPTURE_SIZE default.
 #   - NVFP4 checkpoint: --quantization nvfp4 --moe-backend auto (DeepGEMM / CUTLASS
 #     FP4 leaves), detected from the checkpoint config.
 #   - BF16 checkpoint: --quantization fp8 (BF16 OOMs at ~114 GiB/GPU on 2 x 96 GB).
@@ -417,16 +422,11 @@ if [[ -n "$DISABLE_NCCL_NVLS" ]]; then
 fi
 
 # ENABLE_MTP: auto (default) = on when the checkpoint has MTP weights, 1 = on
-# (error when it has none), 0 = off. MTP_NUM_STEPS is the draft length; its
-# default follows the decode batch bound: 3 when MAX_NUM_SEQS <= 32 (the wider
-# verify step wins at that concurrency), else 2. Any --speculative-* flag in
-# EXTRA_SERVE_ARGS replaces this default (explicit wins).
+# (error when it has none), 0 = off. MTP_NUM_STEPS is the draft length (3 by
+# default, see the header). Any --speculative-* flag in EXTRA_SERVE_ARGS
+# replaces this default (explicit wins).
 ENABLE_MTP="${ENABLE_MTP:-auto}"
-if [[ "$MAX_NUM_SEQS" -le 32 ]]; then
-    MTP_NUM_STEPS="${MTP_NUM_STEPS:-3}"
-else
-    MTP_NUM_STEPS="${MTP_NUM_STEPS:-2}"
-fi
+MTP_NUM_STEPS="${MTP_NUM_STEPS:-3}"
 _mtp=0
 case "$ENABLE_MTP" in
     auto)
@@ -464,6 +464,22 @@ if [[ "$_mtp" -eq 1 ]]; then
         cmd+=(--enable-mixed-batch --mixed-prefill-token-budget "$MIXED_PREFILL_TOKEN_BUDGET")
         echo "[qwen3.5-122b] mixed prefill+decode rounds on (prompt budget ${MIXED_PREFILL_TOKEN_BUDGET} tokens; MIXED_PREFILL_TOKEN_BUDGET=0 turns it off)" >&2
     fi
+fi
+# Decode CUDA-graph ladder cap. The engine's default ladder reaches MAX_NUM_SEQS
+# and its graphs are priced out of the KV pool (every MTP draft step adds a
+# set). A decode step above 128 requests hides the eager launch cost, so graphs
+# above 128 only take cache pages: the default cap is 128 when MAX_NUM_SEQS >
+# 128. An explicit MAX_CUDAGRAPH_CAPTURE_SIZE wins; set but empty = the engine
+# default.
+if [[ -z "${MAX_CUDAGRAPH_CAPTURE_SIZE+x}" ]]; then
+    if [[ "$MAX_NUM_SEQS" -gt 128 ]]; then
+        MAX_CUDAGRAPH_CAPTURE_SIZE=128
+    else
+        MAX_CUDAGRAPH_CAPTURE_SIZE=""
+    fi
+fi
+if [[ -n "$MAX_CUDAGRAPH_CAPTURE_SIZE" ]]; then
+    cmd+=(--max-cudagraph-capture-size "$MAX_CUDAGRAPH_CAPTURE_SIZE")
 fi
 # Extra serve args (space-separated), appended verbatim, e.g. EXTRA_SERVE_ARGS="--chunked-prefill-size 4096".
 if [[ -n "${EXTRA_SERVE_ARGS:-}" ]]; then

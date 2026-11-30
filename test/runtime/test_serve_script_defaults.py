@@ -142,7 +142,7 @@ def test_mtp_default_on_when_checkpoint_ships_mtp_layer(
     )
     at = args.index("--speculative-algorithm")
     assert args[at : at + 2] == MTP_FLAGS
-    assert args[args.index("--speculative-num-steps") + 1] == "2"
+    assert args[args.index("--speculative-num-steps") + 1] == "3"
     assert args[args.index("--speculative-draft-model-path") + 1] == str(model)
 
 
@@ -171,8 +171,8 @@ def test_mtp_env_controls(tmp_path, script, devices):
         tmp_path, script, MODEL_PATH=str(model), **devices, **env
     )
     assert "--speculative-algorithm" not in run(ENABLE_MTP="0")
-    steps = run(MTP_NUM_STEPS="3")
-    assert steps[steps.index("--speculative-num-steps") + 1] == "3"
+    steps = run(MTP_NUM_STEPS="2")
+    assert steps[steps.index("--speculative-num-steps") + 1] == "2"
     # An explicit --speculative-* in EXTRA_SERVE_ARGS replaces the default.
     explicit = run(EXTRA_SERVE_ARGS="--speculative-algorithm EAGLE3")
     assert explicit.count("--speculative-algorithm") == 1
@@ -201,13 +201,17 @@ def test_mtp_forced_on_requires_mtp_weights(tmp_path, script, devices):
     assert "ENABLE_MTP must be" in exc.value.stderr
 
 
-@pytest.mark.parametrize("script, devices", SERVE_SCRIPTS)
 @pytest.mark.parametrize(
-    "max_num_seqs, steps", [("1", "3"), ("32", "3"), ("33", "2"), ("512", "2")]
+    "script, devices, max_num_seqs, steps",
+    [
+        # Both scripts: three draft tokens at every decode batch bound.
+        pytest.param(SCRIPT, {"CUDA_DEVICES": "6,7"}, "1", "3", id="122b-1"),
+        pytest.param(SCRIPT, {"CUDA_DEVICES": "6,7"}, "512", "3", id="122b-512"),
+        pytest.param(SCRIPT_QWEN36, {"CUDA_DEVICES": "6"}, "1", "3", id="35b-1"),
+        pytest.param(SCRIPT_QWEN36, {"CUDA_DEVICES": "6"}, "512", "3", id="35b-512"),
+    ],
 )
-def test_mtp_draft_length_follows_decode_batch_bound(
-    tmp_path, script, devices, max_num_seqs, steps
-):
+def test_mtp_default_draft_length(tmp_path, script, devices, max_num_seqs, steps):
     model = _checkpoint(tmp_path / "model", config_layers=1, weights="index")
     args = _serve_args(
         tmp_path,
@@ -228,10 +232,7 @@ def test_mtp_draft_length_follows_decode_batch_bound(
     assert explicit[explicit.index("--speculative-num-steps") + 1] == "4"
 
 
-@pytest.mark.parametrize(
-    "script, devices",
-    [pytest.param(SCRIPT_QWEN36, {"CUDA_DEVICES": "6"}, id="qwen3.6-35b")],
-)
+@pytest.mark.parametrize("script, devices", SERVE_SCRIPTS)
 @pytest.mark.parametrize(
     "env, expected",
     [
@@ -252,12 +253,6 @@ def test_decode_graph_cap_follows_decode_batch_bound(
         assert "--max-cudagraph-capture-size" not in args
     else:
         assert args[args.index("--max-cudagraph-capture-size") + 1] == expected
-
-
-def test_decode_graph_ladder_is_the_engine_default_for_the_two_gpu_model(tmp_path):
-    """The cap gave qwen3.5-122b-a10b.sh nothing at C=256: no default cap."""
-    args = _serve_args(tmp_path, SCRIPT, CUDA_DEVICES="6,7", MAX_NUM_SEQS="512")
-    assert "--max-cudagraph-capture-size" not in args
 
 
 def _mixed_budget(args: list[str]) -> str | None:
