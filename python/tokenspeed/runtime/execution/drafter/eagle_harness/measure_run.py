@@ -419,6 +419,14 @@ def main(argv: list[str] | None = None) -> None:
         max_batch_size(args.compute_intensity), CHAIN_RULE_MAX_BATCH_SIZE
     ):
         raise SystemExit(f"--max-bs above the {args.compute_intensity} batch cap")
+    # Serving reads chain cost data only with every chain verify width measured
+    # (device_policy's chain width index); narrower chains measure fewer.
+    widest = verify_widths(1, args.compute_intensity)[0]
+    if args.compute_intensity == "chain_intensity" and args.num_draft_tokens < widest:
+        raise SystemExit(
+            f"--num-draft-tokens {args.num_draft_tokens}: chain cost data needs "
+            f"verify widths up to {widest}, which serving requires"
+        )
 
     from transformers import AutoConfig, AutoTokenizer
 

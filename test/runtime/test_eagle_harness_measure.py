@@ -245,5 +245,21 @@ def test_attention_samples_cover_the_context_grid(attention_backend) -> None:
         assert all(r.time_intervals > 0 and r.measure_count == 2 for r in records)
 
 
+def test_measure_run_refuses_a_chain_narrower_than_serving_reads(tmp_path) -> None:
+    """Serving refuses chain cost data without every verify width up to 16, so
+    the driver refuses to measure a narrower chain before starting an engine."""
+    from tokenspeed.runtime.execution.drafter.eagle_harness.measure_run import main
+
+    argv = [
+        "--model", "unused", "--draft-model", "unused", "--run-dir", str(tmp_path),
+        "--tp-size", "1", "--attention-backend", "mha",
+        "--compute-intensity", "chain_intensity", "--topk", "1",
+        "--num-steps", "7", "--num-draft-tokens", "8", "--max-bs", "8",
+        "--mamba-ssm-dtype", "float32",
+    ]  # fmt: skip
+    with pytest.raises(SystemExit, match="verify widths up to 16"):
+        main(argv)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
