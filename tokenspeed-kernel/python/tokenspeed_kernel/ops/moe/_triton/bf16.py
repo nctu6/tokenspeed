@@ -31,11 +31,22 @@ from tokenspeed_kernel.ops.moe._triton.common import (
     _validate_topk,
 )
 
+# Activations whose experts have no gate: w13 holds only the up projection.
+NON_GATED_ACTIVATIONS = frozenset({"relu2"})
+
 
 def _check_route_tensors(
-    x: torch.Tensor, w13: torch.Tensor, w2: torch.Tensor, topk_ids: torch.Tensor
+    x: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    topk_ids: torch.Tensor,
+    gated: bool,
 ) -> None:
-    """Reject activations, weights and expert ids the route stages cannot launch on."""
+    """Reject activations, weights and expert ids the route stages cannot launch on.
+
+    ``gated`` experts stack gate and up in w13 (``[E, 2I, H]``); non-gated
+    ones hold only up (``[E, I, H]``).
+    """
     if x.ndim != 2 or w13.ndim != 3 or w2.ndim != 3:
         raise ValueError("x and unquantized MoE weights must be rank-2/rank-3")
     if x.dtype not in (torch.float16, torch.bfloat16):
@@ -54,13 +65,13 @@ def _check_route_tensors(
         raise ValueError("x and weights must be on the same device")
 
     num_tokens, hidden_size = x.shape
-    num_experts, twice_intermediate_size, weight_hidden_size = w13.shape
-    intermediate_size = twice_intermediate_size // 2
+    num_experts, w13_rows, weight_hidden_size = w13.shape
+    intermediate_size = w13_rows // 2 if gated else w13_rows
     if num_experts == 0:
         raise ValueError("unquantized MoE requires at least one expert")
     if topk_ids.shape[0] != num_tokens or topk_ids.shape[1] == 0:
         raise ValueError("top-k tensors must have shape [num_tokens, top_k > 0]")
-    if twice_intermediate_size % 2 or weight_hidden_size != hidden_size:
+    if (gated and w13_rows % 2) or weight_hidden_size != hidden_size:
         raise ValueError("w13_weight has an incompatible shape")
     if w2.shape != (num_experts, hidden_size, intermediate_size):
         raise ValueError("w2_weight has an incompatible shape")
@@ -102,7 +113,7 @@ def _validate(
             raise ValueError("MoE output_scale must be finite and positive")
     elif plan.get("output_scale", 1.0) != 1.0:
         raise ValueError("MoE output_scale requires an explicit precision policy")
-    if activation not in {"silu", "situ", "swiglu", "gelu_tanh"}:
+    if activation not in {"silu", "situ", "swiglu", "gelu_tanh", "relu2"}:
         raise ValueError(f"Triton MoE does not support activation {activation!r}")
     swiglu_arg = getattr(w, "swiglu_arg", None)
     if swiglu_arg is not None and (
@@ -122,7 +133,13 @@ def _validate(
         if situ_linear_beta is not None and situ_linear_beta <= 0:
             raise ValueError("SiTU linear beta must be positive")
 
-    _check_route_tensors(x, w.w13_weight, w.w2_weight, topk_ids)
+    _check_route_tensors(
+        x,
+        w.w13_weight,
+        w.w2_weight,
+        topk_ids,
+        gated=activation not in NON_GATED_ACTIVATIONS,
+    )
     _validate_topk(x, topk_weights, topk_ids)
     return topk_weights, topk_ids, activation
 
@@ -148,6 +165,9 @@ def _stage1_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
+    # relu2 experts have no gate: w13 is up alone, [E, I, H].
+    GATED: tl.constexpr = ACTIVATION != "relu2"
+    W13_ROWS: tl.constexpr = 2 * intermediate_size if GATED else intermediate_size
     route_count = num_tokens * top_k
     tile_idx = tl.program_id(0)
     problem_start = 0
@@ -173,6 +193,8 @@ def _stage1_kernel(
             n_offset = tile_n * BLOCK_N
             gate_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
             up_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            # Advance the base in int64: one expert's w13 stride passes 2^31.
+            w13_expert = w13_ptr + expert_id.to(tl.int64) * (W13_ROWS * hidden_size)
 
             for k_offset in range(0, hidden_size, BLOCK_K):
                 x = tl.load(
@@ -183,23 +205,28 @@ def _stage1_kernel(
                     mask=row_mask[:, None],
                     other=0.0,
                 )
-                # Advance the base in int64: one expert's w13 stride passes 2^31.
-                w13_expert = w13_ptr + expert_id.to(tl.int64) * (
-                    2 * intermediate_size * hidden_size
-                )
                 weight_offsets = (
                     (n_offset + tl.arange(0, BLOCK_N))[:, None] * hidden_size
                     + k_offset
                     + tl.arange(0, BLOCK_K)[None, :]
                 )
-                gate = tl.load(w13_expert + weight_offsets)
-                up = tl.load(
-                    w13_expert + weight_offsets + intermediate_size * hidden_size
-                )
-                gate_acc += tl.dot(x, gate.T)
-                up_acc += tl.dot(x, up.T)
+                if GATED:
+                    gate = tl.load(w13_expert + weight_offsets)
+                    up = tl.load(
+                        w13_expert + weight_offsets + intermediate_size * hidden_size
+                    )
+                    gate_acc += tl.dot(x, gate.T)
+                    up_acc += tl.dot(x, up.T)
+                else:
+                    up_acc += tl.dot(x, tl.load(w13_expert + weight_offsets).T)
 
-            if ACTIVATION == "situ":
+            if ACTIVATION == "relu2":
+                # The dense relu2 activation's rounding: the up GEMM output
+                # rounds to the input dtype, relu(up)^2 runs in FP32.
+                up = up_acc.to(inter_ptr.dtype.element_ty).to(tl.float32)
+                up = tl.maximum(up, 0.0)
+                activated = (up * up).to(inter_ptr.dtype.element_ty)
+            elif ACTIVATION == "situ":
                 gate = gate_acc.to(inter_ptr.dtype.element_ty).to(tl.float32)
                 up = up_acc.to(inter_ptr.dtype.element_ty).to(tl.float32)
                 gate = situ_beta * libdevice.tanh(gate / situ_beta) * tl.sigmoid(gate)
@@ -375,8 +402,8 @@ def _route_outputs(
     output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     num_tokens, hidden_size = x.shape
-    num_experts, twice_intermediate_size, _ = w13.shape
-    intermediate_size = twice_intermediate_size // 2
+    num_experts = w13.shape[0]
+    intermediate_size = w2.shape[2]
     top_k = topk_ids.shape[1]
     if num_tokens == 0:
         if output is not None:

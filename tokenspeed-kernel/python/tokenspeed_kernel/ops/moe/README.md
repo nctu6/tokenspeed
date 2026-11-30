@@ -705,6 +705,14 @@ TPOT); the GEMMs are 165 us. Not done: the barrier skew between ranks, which
 is most of the 0.8-1.05 ms the serving trace shows for the two barriers, does
 not shrink with fusion.
 
+## Triton BF16 squared-ReLU experts
+`triton_bf16_precomputed_moe_apply` also runs non-gated `relu2` experts, whose
+`w13_weight` is the up projection alone (`[E, I, H]`, the layout the
+Nemotron-H loaders build). GEMM1 rounds its output to the input dtype and
+computes `relu(up)^2` in FP32, the rounding of the dense `relu2` activation.
+It is the portable path for these experts: the TRT-LLM BF16 ReLU2 kernels
+cover SM100 to SM103 only.
+
 ## Triton FP8 MoE tiles
 `triton_fp8_block_precomputed_moe_apply` (`_triton/fp8.py`) runs both GEMMs
 with 128 weight columns per tile, 8 warps and 3 stages. The row tile is 16

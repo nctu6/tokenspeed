@@ -88,7 +88,7 @@ def test_bf16_route_combine_rounds_before_accumulate_and_scale(graph_replay):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
-@pytest.mark.parametrize("activation", ["silu", "situ", "gelu_tanh"])
+@pytest.mark.parametrize("activation", ["silu", "situ", "gelu_tanh", "relu2"])
 @pytest.mark.parametrize("num_tokens", [4, 48, 80])
 @pytest.mark.parametrize("intermediate", [32, 128])
 @pytest.mark.parametrize("precision_policy", ["default", "bf16_route_accum_fp32"])
@@ -98,17 +98,19 @@ def test_triton_bf16_moe_matches_torch(
     """Four tokens run 16-row tiles; with the deep pipeline 48 tokens spread one
     expert's 24 routes over two 16-row tiles and 80 (40 per expert) take 64-row
     tiles, while a 32-wide intermediate keeps the shallow token-count rule.
-    On SM90 the three counts take the 16-, 32- and 64-row tiles."""
+    On SM90 the three counts take the 16-, 32- and 64-row tiles. relu2 experts
+    are non-gated: w13 holds only the up projection."""
     if activation != "silu" and precision_policy != "default":
         pytest.skip("The opt-in precision policy supports SiLU only")
     generator = torch.Generator(device="cuda").manual_seed(0)
     x = torch.randn(
         num_tokens, 128, device="cuda", dtype=torch.bfloat16, generator=generator
     )
+    gated = activation != "relu2"
     w13 = (
         torch.randn(
             4,
-            2 * intermediate,
+            (2 if gated else 1) * intermediate,
             128,
             device="cuda",
             dtype=torch.bfloat16,
@@ -173,11 +175,19 @@ def test_triton_bf16_moe_matches_torch(
     for expert_id in range(4):
         token_ids, slots = torch.where(topk_ids == expert_id)
         gate_up = F.linear(x[token_ids].float(), w13[expert_id].float())
-        gate, up = gate_up.chunk(2, dim=-1)
+        if not gated:
+            # The dense relu2 rounding: up rounds to BF16, relu(up)^2 in FP32.
+            up = gate_up.to(torch.bfloat16).float()
+            intermediate = (torch.relu(up) ** 2).to(torch.bfloat16)
+            gate = None
+        else:
+            gate, up = gate_up.chunk(2, dim=-1)
         if precision_policy != "default":
             gate = gate.to(torch.bfloat16).float()
             up = up.to(torch.bfloat16).float()
-        if activation == "situ":
+        if not gated:
+            pass
+        elif activation == "situ":
             gate = gate.to(torch.bfloat16).float()
             up = up.to(torch.bfloat16).float()
             gate = 4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)

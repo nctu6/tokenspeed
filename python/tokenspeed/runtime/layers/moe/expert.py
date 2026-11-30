@@ -687,7 +687,8 @@ class MoELayer(torch.nn.Module):
                 that every kernel needs aligned (FP8 block scales).
         """
         backend = get_moe_backend().value
-        # Only the trtllm kernels run non-gated experts, so ``auto`` selects them.
+        # ``auto`` picks the trtllm kernels for non-gated experts where they run;
+        # the padded size also suits the Triton kernels used elsewhere.
         trtllm_only = backend == "auto" and not self._spec.gated
         if not every_backend and backend != "flashinfer_trtllm" and not trtllm_only:
             return

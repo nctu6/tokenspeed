@@ -1742,7 +1742,7 @@ def bf16_moe_routes(
         Route outputs ``[tokens, topk, hidden]`` (a view of ``output`` when
         given); routes to other ranks' experts are zero.
     """
-    _check_bf16_route_tensors(x, w13, w2, topk_ids)
+    _check_bf16_route_tensors(x, w13, w2, topk_ids, gated=True)
     if expert_start < 0:
         raise ValueError("expert_start must be non-negative")
     if output is not None:

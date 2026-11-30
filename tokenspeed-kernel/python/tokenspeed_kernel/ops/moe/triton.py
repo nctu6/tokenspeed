@@ -547,7 +547,7 @@ def triton_bf16_moe_routes(
     output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Triton kernel of :func:`tokenspeed_kernel.ops.moe.bf16_moe_routes`."""
-    _check_bf16_route_tensors(x, w13, w2, topk_ids)
+    _check_bf16_route_tensors(x, w13, w2, topk_ids, gated=True)
     if x.dtype != torch.bfloat16:
         raise TypeError("x must use torch.bfloat16")
     if expert_start < 0:
@@ -574,7 +574,7 @@ def triton_bf16_moe_routes(
     signatures=format_signatures("x", "dense", {torch.float16, torch.bfloat16}),
     traits={
         "weight_dtype": frozenset({"unquant"}),
-        "activation": frozenset({"silu", "situ", "swiglu", "gelu_tanh"}),
+        "activation": frozenset({"silu", "situ", "swiglu", "gelu_tanh", "relu2"}),
         "routing_mode": frozenset({"precomputed_topk"}),
         "supports_deferred_finalize": frozenset({False}),
         "supports_ep": frozenset({False}),
@@ -600,15 +600,16 @@ def triton_bf16_precomputed_moe_apply(
     """Apply an FP16/BF16 Triton MoE using precomputed top-k routing.
 
     Args:
-        plan: MoE plan selecting standard SiLU/SwiGLU, SiTU or tanh-GELU
-            (GeGLU) activation. Opt-in ``precision_policy="bf16_route_accum_fp32"`` rounds GEMM1
+        plan: MoE plan selecting standard SiLU/SwiGLU, SiTU, tanh-GELU
+            (GeGLU) or non-gated squared-ReLU (relu2) activation. Opt-in ``precision_policy="bf16_route_accum_fp32"`` rounds GEMM1
             gate/up outputs to BF16 before FP32 SiLU, rounds every weighted
             BF16 GEMM2 output to BF16, accumulates those routes in FP32, and
             applies the required ``output_scale`` before the final BF16 store.
             Route weights must already be normalized, unscaled FP32 values.
         x: Contiguous hidden states `[tokens, hidden]` in FP16 or BF16.
-        w: Module with contiguous `w13_weight` `[E, 2I, H]` and
-            `w2_weight` `[E, H, I]` tensors matching `x.dtype`.
+        w: Module with contiguous `w13_weight` `[E, 2I, H]` (gate then up;
+            `[E, I, H]` up alone for relu2) and `w2_weight` `[E, H, I]`
+            tensors matching `x.dtype`.
         router_logits: Unused because routing must be precomputed.
         topk_weights: Route weights `[tokens, top_k]`.
         topk_ids: Expert ids `[tokens, top_k]`. Out-of-range ids contribute zero.
