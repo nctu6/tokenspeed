@@ -42,8 +42,9 @@
 #   REASONING_PARSER     default: qwen3 (empty = omit)
 #   SPECULATIVE          default: eagle4 when DRAFT_MODEL_PATH holds an EAGLE-4
 #                        draft, else mtp when the checkpoint ships an MTP layer,
-#                        else off. eagle4 / mtp / dflash / off force one (eagle4 and mtp
-#                        fail when their weights are missing). Any
+#                        else off. eagle4 / mtp / dflash / suffix / off force one
+#                        (eagle4 and mtp fail when their weights are missing;
+#                        suffix needs no draft weights). Any
 #                        --speculative-* flag in EXTRA_SERVE_ARGS replaces it.
 #   EAGLE4_DATA_PATH     default: empty. An EAGLE-Harness run directory measured
 #                        for this setup (see "EAGLE-Harness" below): set, the
@@ -59,6 +60,7 @@
 #                        chain_intensity for chains; EAGLE-Harness only.
 #   EAGLE4_CHAIN_WIDTH_TABLE  default: empty (engine: off); EAGLE-Harness chains.
 #   MTP_NUM_STEPS        default: 3 (SPECULATIVE=mtp)
+#   SUFFIX_NUM_DRAFT_TOKENS  default: 8 (SPECULATIVE=suffix; drafts per round)
 #   DFLASH_MODEL_PATH    default: /models/z-lab/Qwen3.8-27B-DFlash2 (SPECULATIVE=
 #                        dflash; a DFlash/DFlash2 draft, whose block_size fixes
 #                        the verify width: steps = block_size - 1)
@@ -245,9 +247,10 @@ else
             fi
             _spec=dflash
             ;;
+        suffix) _spec=suffix ;;
         off) ;;
         *)
-            echo "ERROR: SPECULATIVE must be auto, eagle4, mtp, dflash or off (got '$SPECULATIVE')." >&2
+            echo "ERROR: SPECULATIVE must be auto, eagle4, mtp, dflash, suffix or off (got '$SPECULATIVE')." >&2
             exit 1
             ;;
     esac
@@ -334,6 +337,12 @@ case "$_spec" in
         MTP_NUM_STEPS="${MTP_NUM_STEPS:-3}"
         cmd+=(--speculative-algorithm MTP --speculative-num-steps "$MTP_NUM_STEPS" --speculative-draft-model-path "$MODEL_PATH")
         echo "[qwen3.8-27b] MTP (steps=${MTP_NUM_STEPS})" >&2
+        ;;
+    suffix)
+        SUFFIX_NUM_DRAFT_TOKENS="${SUFFIX_NUM_DRAFT_TOKENS:-8}"
+        cmd+=(--speculative-algorithm SUFFIX --speculative-num-steps "$SUFFIX_NUM_DRAFT_TOKENS"
+            --speculative-num-draft-tokens "$((SUFFIX_NUM_DRAFT_TOKENS + 1))")
+        echo "[qwen3.8-27b] SUFFIX (${SUFFIX_NUM_DRAFT_TOKENS} drafts)" >&2
         ;;
 esac
 

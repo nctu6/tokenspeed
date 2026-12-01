@@ -68,6 +68,10 @@ from tokenspeed.runtime.execution.drafter.base import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     EagleHarnessConfig,
 )
+from tokenspeed.runtime.execution.drafter.suffix import (
+    SuffixDecodingConfig,
+    SuffixDrafter,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
@@ -486,6 +490,8 @@ class ModelExecutorConfig:
     spec_algo: str | None = None
     # EAGLE-Harness drafting (EAGLE4 with --speculative-exec-mode >= 0), else None.
     eagle_harness: EagleHarnessConfig | None = None
+    # Suffix decoding (--speculative-algorithm SUFFIX), else None.
+    suffix_decoding: SuffixDecodingConfig | None = None
     spec_num_steps: int | None = None
     # Verify window width: spec_num_steps + 1 for a chain, the tree's node budget otherwise.
     spec_num_tokens: int | None = None
@@ -599,6 +605,7 @@ class ModelExecutorConfig:
             eagle_harness=EagleHarnessConfig.from_server_args(
                 server_args, model_config
             ),
+            suffix_decoding=SuffixDecodingConfig.from_server_args(server_args),
             spec_num_steps=server_args.speculative_num_steps,
             spec_num_tokens=server_args.speculative_num_draft_tokens,
             enable_speculative_sampling=server_args.enable_speculative_sampling,
@@ -712,9 +719,14 @@ class ModelExecutor:
                 output_length=config.output_length,
             )
             self.runtime_states.init_ngram_state(ngram_context)
+            # The target model or the suffix drafter reads each request's
+            # committed tokens.
             self.runtime_states.init_request_token_history(
                 config.physical_context_len
-                if model_runner.model_config.requires_request_token_history
+                if (
+                    model_runner.model_config.requires_request_token_history
+                    or config.suffix_decoding is not None
+                )
                 else 0
             )
         # Sized like InputBuffers.max_bs so the padded graph-bucket bs fits.
@@ -737,7 +749,10 @@ class ModelExecutor:
             # already happened in create_model_runner, right after both
             # models loaded. Here only the drafter instance is built and
             # wired to the target.
-            if config.spec_algo != "DUMMY" and draft_model_runner is None:
+            if (
+                config.spec_algo not in ("DUMMY", "SUFFIX")
+                and draft_model_runner is None
+            ):
                 raise ValueError(
                     f"{config.spec_algo} speculative decoding requires a draft model"
                 )
@@ -751,6 +766,8 @@ class ModelExecutor:
                 )
 
                 DrafterImpl = partial(EagleHarness, harness=config.eagle_harness)
+            if config.suffix_decoding is not None:
+                DrafterImpl = partial(SuffixDrafter, config=config.suffix_decoding)
             self.drafter = DrafterImpl(
                 spec_num_tokens=config.spec_num_tokens,
                 spec_num_steps=config.spec_num_steps,
@@ -1659,7 +1676,9 @@ class ModelExecutor:
         # model its request pool indices.
         ib = self.input_buffers
         kwargs["req_pool_indices"] = ib.req_pool_indices_buf[:bs]
-        if self.runtime_states.has_request_token_history:
+        # The history may exist for the drafter alone (SUFFIX); only a model
+        # that reads it takes the view.
+        if self.model_runner.model_config.requires_request_token_history:
             ib = self.input_buffers
             kwargs["request_token_history"] = (
                 self.runtime_states.request_token_history_view(

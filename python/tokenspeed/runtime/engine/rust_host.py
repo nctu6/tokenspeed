@@ -110,6 +110,7 @@ from tokenspeed.runtime.execution.device import (
     build_device_side,
     maybe_control_plane_guard,
 )
+from tokenspeed.runtime.execution.drafter import drafter_reads_request_token_history
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.types import (
     DpForwardMetadata,
@@ -1438,9 +1439,15 @@ class HostBootstrap:
                     decode_input_tokens if spec_algorithm is not None else None
                 ),
                 ngram_context_len=ngram_context_len,
-                request_token_history=model_config.requires_request_token_history,
+                request_token_history=(
+                    model_config.requires_request_token_history
+                    or drafter_reads_request_token_history(spec_algorithm)
+                ),
+                # A drafter reading the history matches against all of it.
                 request_token_history_lookback=(
-                    resolve_history_seed_lookback(
+                    None
+                    if drafter_reads_request_token_history(spec_algorithm)
+                    else resolve_history_seed_lookback(
                         model_config.model_profile,
                         (
                             draft_model_config.model_profile

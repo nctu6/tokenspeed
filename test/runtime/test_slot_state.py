@@ -53,6 +53,10 @@ register_cuda_ci(est_time=20, suite="runtime-1gpu")
 
 from tokenspeed.runtime.execution.drafter.eagle import Eagle  # noqa: E402
 from tokenspeed.runtime.execution.drafter.mtp import Mtp  # noqa: E402
+from tokenspeed.runtime.execution.drafter.suffix import (  # noqa: E402
+    SuffixDecodingConfig,
+    SuffixDrafter,
+)
 from tokenspeed.runtime.execution.model_executor import ModelExecutor  # noqa: E402
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates  # noqa: E402
 from tokenspeed.runtime.execution.slot_state import (  # noqa: E402
@@ -196,6 +200,16 @@ def _eagle(states: RuntimeStates) -> Eagle:
         runtime_states=states,
         input_buffers=_input_buffers(),
         vocab_size=VOCAB,
+    )
+
+
+def _suffix(states: RuntimeStates) -> SuffixDrafter:
+    return SuffixDrafter(
+        spec_num_tokens=SPEC_TOKENS,
+        runtime_states=states,
+        input_buffers=_input_buffers(),
+        vocab_size=VOCAB,
+        config=SuffixDecodingConfig(max_depth=8, corpus_tokens=1024),
     )
 
 
@@ -708,6 +722,13 @@ def test_drafter_slot_state_is_complete():
     _assert_slot_state_complete(mtp, exporter=mtp, slot_domains={POOL_ROWS})
     eagle = _eagle(states)
     _assert_slot_state_complete(eagle, exporter=eagle, slot_domains={POOL_ROWS})
+    suffix = _suffix(states)
+    _assert_slot_state_complete(suffix, exporter=suffix, slot_domains={POOL_ROWS})
+
+
+def test_suffix_drafter_round_trip():
+    states = _runtime_states(draft_probs=False, trees=False, history=True)
+    _round_trip(_suffix(states), src_slot=2, dst_slot=MAX_RESIDENT_REQUESTS)
 
 
 def test_native_block_drafter_slot_state_is_complete(tmp_path):

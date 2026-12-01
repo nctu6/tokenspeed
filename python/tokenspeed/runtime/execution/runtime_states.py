@@ -257,11 +257,12 @@ class RuntimeStates:
     def init_request_token_history(self, capacity: int) -> None:
         """Allocate each slot's committed-token history row.
 
-        ``capacity`` is zero for a model that reads no history, else the
-        physical context length. Row ``s`` holds ``[0, valid_cache_lengths[s])``
-        committed tokens (only the last ones a bounded-lookback model reads,
-        after a reseed); the model's kernels append every forward's inputs
-        past that frontier, and resuming extends are reseeded from host
+        ``capacity`` is zero when neither the model nor the drafter (SUFFIX)
+        reads history, else the physical context length. Row ``s`` holds
+        ``[0, valid_cache_lengths[s])`` committed tokens (only the last ones a
+        bounded-lookback model reads, after a reseed); the reader (the
+        model's kernels, or the SUFFIX drafter after verify) appends every
+        forward's inputs past that frontier, and resuming extends are reseeded from host
         snapshots (:meth:`seed_request_token_history`). Like the n-gram tail,
         this is executor state that follows ``valid_cache_lengths``; it is
         never transferred or prefix-matched as a cache. Returns None.

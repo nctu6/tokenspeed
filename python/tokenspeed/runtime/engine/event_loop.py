@@ -86,6 +86,7 @@ from tokenspeed.runtime.execution.distributed_initializer import (
     DistributedConfig,
     DistributedInitializer,
 )
+from tokenspeed.runtime.execution.drafter import drafter_reads_request_token_history
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.types import (
     DpForwardMetadata,
@@ -286,6 +287,7 @@ class EventLoop:
         self._request_history_rows: RequestHistoryRows | None = (
             RequestHistoryRows()
             if self.model_config.requires_request_token_history
+            or drafter_reads_request_token_history(server_args.speculative_algorithm)
             else None
         )
 

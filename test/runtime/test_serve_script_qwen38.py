@@ -154,6 +154,13 @@ def test_dflash_verify_width_follows_the_checkpoint_block_size(tmp_path):
     assert _flag(args, "--speculative-num-draft-tokens") == "8"
 
 
+def test_suffix_decoding_needs_no_draft_weights(tmp_path):
+    args = _serve_args(tmp_path, SPECULATIVE="suffix", SUFFIX_NUM_DRAFT_TOKENS="6")
+    assert _flag(args, "--speculative-algorithm") == "SUFFIX"
+    assert _flag(args, "--speculative-num-draft-tokens") == "7"
+    assert "--speculative-draft-model-path" not in args
+
+
 @pytest.mark.parametrize("mode", ["eagle4", "mtp", "dflash"])
 def test_forced_mode_requires_its_weights(tmp_path, mode):
     with pytest.raises(subprocess.CalledProcessError) as exc:

@@ -1031,6 +1031,11 @@ Only the most recently used slot can hold a request's current history. Moving
 to another slot invalidates the old ownership claim: a later restore into
 that old slot must seed again, even if no other request has used it.
 
+The rows exist when the target model reads them or the drafter does
+(`SUFFIX`, which seeds full prefixes). Whoever reads them appends each
+forward's committed tokens past the frontier: the model's kernels, or the
+`SUFFIX` drafter after verify.
+
 A model profile may declare `request_token_history_lookback`: the maximum
 number of committed tokens it reads behind its write frontier. Omission
 (`None`) preserves full-prefix seeds; zero permits an empty seed. The host

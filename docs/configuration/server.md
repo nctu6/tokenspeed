@@ -749,7 +749,9 @@ get exactly one BOS from the chat template.
 | Parameter | Purpose |
 | --- | --- |
 | `--speculative-config` | JSON speculative decoding configuration. |
-| `--speculative-algorithm` | Speculative algorithm, such as `EAGLE3`, `EAGLE4`, `MTP`, `DFLASH`, `DSPARK`, or `DUMMY`. `DUMMY` generates deterministic candidates without a draft checkpoint; it tests target multi-token verification, not draft-model quality. Set `--speculative-num-draft-tokens` above 1 and do not pass a draft model path. |
+| `--speculative-algorithm` | Speculative algorithm, such as `EAGLE3`, `EAGLE4`, `MTP`, `DFLASH`, `DSPARK`, `SUFFIX`, or `DUMMY`. `DUMMY` generates deterministic candidates without a draft checkpoint; it tests target multi-token verification, not draft-model quality. `SUFFIX` is model-free suffix decoding (see below). For both, set `--speculative-num-draft-tokens` above 1 and do not pass a draft model path. |
+| `--suffix-decoding-max-tree-depth` | `SUFFIX`: longest suffix of a request's tokens that is matched. Defaults to `24`; must lie within `[1, 64]`. |
+| `--suffix-decoding-corpus-tokens` | `SUFFIX`: tokens of finished responses kept on the GPU for matches across requests. Defaults to `1048576`; `0` matches each request's own history only. Otherwise it must be a power of two of at least `1024`. |
 | `--speculative-draft-model-path` | Draft model path or repo ID. |
 | `--speculative-draft-model-revision` | Branch, tag, or commit of a draft in its own repo. Defaults to the repo's default branch. A draft inside the target checkpoint uses `--revision`. |
 | `--speculative-draft-model-quantization` | Draft model quantization. Defaults to `unquant`. |
@@ -769,6 +771,34 @@ get exactly one BOS from the chat template.
 
 Prefer `--speculative-config` for recipe-style launches because it keeps method,
 draft model, and token count together.
+
+### Suffix decoding
+
+`--speculative-algorithm SUFFIX` drafts without a draft model. It copies the
+tokens that followed the longest earlier match of a request's newest tokens,
+which pays off on repetitive output such as code edits, agent loops and
+templated answers. Each round matches up to
+`--suffix-decoding-max-tree-depth` tokens against two sources and keeps the
+longer match:
+
+* the request's own prompt and output so far;
+* a corpus of the responses of finished requests: a GPU token ring of
+  `--suffix-decoding-corpus-tokens` tokens. A request enters it when it stops
+  on the device (a stop token or its token limit). Requests that end on the
+  host, such as stop strings or aborts, are not added.
+
+Matching runs on the GPU inside the decode CUDA graph, and every tensor
+parallel rank keeps the same corpus without communication. The verify window
+has the fixed width `--speculative-num-draft-tokens`. These two launches are
+equivalent (eight drafts per round):
+
+```bash
+--speculative-algorithm SUFFIX --speculative-num-draft-tokens 9
+--speculative-config '{"method": "suffix", "num_speculative_tokens": 8}'
+```
+
+`SUFFIX` refuses draft trees, `--enable-speculative-sampling` and pipeline
+parallelism.
 
 ### Synthetic acceptance length
 

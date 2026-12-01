@@ -577,6 +577,55 @@ def test_qwen_recipe_sizes_verify_workspace_for_replay_ssm(
     assert linear_attn.draft_tree is (topk > 1)
 
 
+def test_qwen_recipe_replays_verify_windows_of_a_model_free_drafter(monkeypatch):
+    # SUFFIX verifies 3-token windows without a draft model: the verify
+    # staging and ReplaySSM match a drafted chain of the same width.
+    monkeypatch.setattr(
+        "tokenspeed_kernel.ops.attention.gdn.gdn_replay_commit_supported",
+        lambda dtype: True,
+    )
+    target_spec = MHAConfig(
+        backend_name="fa2",
+        num_attention_heads=1,
+        num_kv_heads=1,
+        head_dim=2,
+        attn_tp_size=1,
+        cache_layer_types=(LINEAR_ATTENTION, FULL_ATTENTION),
+    )
+    attn_config = AttnConfig(
+        components=(target_spec, _tiny_linear_attn()),
+        **_model_wide_kwargs(device="cuda", speculative_num_draft_tokens=3),
+    )
+    server_args = SimpleNamespace(
+        kv_offload_config=None,
+        block_size=64,
+        max_total_tokens=None,
+        speculative_num_draft_tokens=3,
+        speculative_eagle_topk=1,
+        speculative_draft_tree=False,
+        enable_replay_ssm=True,
+        mamba_ssm_dtype="float32",
+    )
+
+    setup = prepare_cache_setup(
+        family="qwen_gdn",
+        server_args=server_args,
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(text_config=SimpleNamespace())
+        ),
+        attn_config=attn_config,
+        draft_model_config=None,
+        draft_attn_config=None,
+        cache_budget_bytes=16_384,
+        probe_batch_rows=None,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+    )
+
+    assert setup.fixed_workspace_bytes == 164
+    assert attn_config.component(LinearAttnConfig).replay_ssm
+
+
 @pytest.mark.parametrize("speculative,width", [(False, 1), (True, 1), (True, 3)])
 @pytest.mark.parametrize("ple_enabled", (False, True))
 @pytest.mark.parametrize("role", ("null", "prefill", "decode"))

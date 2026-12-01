@@ -855,6 +855,11 @@ class ServerArgs:
     speculative_compute_intensity: str = "high_intensity"
     # EAGLE-Harness chains: the verify width per live batch size ("MIN_BS:WIDTH,...", or "off").
     speculative_chain_width_table: str = "off"
+    # Suffix decoding (--speculative-algorithm SUFFIX): longest suffix
+    # matched, and tokens of finished responses the cross-request corpus
+    # holds (0: each request's own history only). vLLM's defaults.
+    suffix_decoding_max_tree_depth: int = 24
+    suffix_decoding_corpus_tokens: int = 1 << 20
     # Logprob support flags — all OFF by default. Enabling extends the
     # captured CUDA-graph footprint; requests asking for logprobs on a
     # server started without the matching flag will receive empty logprobs.
@@ -1304,6 +1309,11 @@ class ServerArgs:
             method = config.get("method")
             if method is not None and self.speculative_algorithm is None:
                 self.speculative_algorithm = str(method).upper()
+
+            if "suffix_decoding_max_tree_depth" in config:
+                self.suffix_decoding_max_tree_depth = int(
+                    config["suffix_decoding_max_tree_depth"]
+                )
 
             draft_model = config.get("model")
             if draft_model is not None and self.speculative_draft_model_path is None:
@@ -2056,6 +2066,8 @@ class ServerArgs:
         self.kv_offload_config = dict(options, layers=list(layers))
 
     def resolve_speculative_decoding(self):
+        if self.speculative_algorithm == "SUFFIX":
+            self._validate_suffix_decoding()
         if self.speculative_algorithm == "DUMMY":
             if (
                 self.speculative_draft_model_path is not None
@@ -2261,6 +2273,40 @@ class ServerArgs:
                 )
         if self.enable_speculative_sampling:
             self._validate_speculative_sampling()
+
+    def _validate_suffix_decoding(self) -> None:
+        """SUFFIX: a model-free fixed-width chain over the request history."""
+        if (
+            self.speculative_draft_model_path is not None
+            or self.draft_model_path_use_base
+        ):
+            raise ValueError("SUFFIX drafting does not accept a draft model path")
+        if int(self.speculative_num_draft_tokens) <= 1:
+            raise ValueError(
+                "SUFFIX drafting requires --speculative-num-draft-tokens > 1"
+            )
+        if self.speculative_eagle_topk != 1:
+            raise ValueError(
+                "SUFFIX drafting proposes a chain (--speculative-eagle-topk 1)"
+            )
+        if self.pipeline_parallel_size != 1:
+            raise ValueError(
+                "SUFFIX drafting keeps the request history on the last pipeline "
+                "stage only; it requires --pipeline-parallel-size 1"
+            )
+        depth = self.suffix_decoding_max_tree_depth
+        if type(depth) is not int or not 1 <= depth <= 64:
+            raise ValueError(
+                f"--suffix-decoding-max-tree-depth must be in [1, 64], got {depth}"
+            )
+        corpus = self.suffix_decoding_corpus_tokens
+        if type(corpus) is not int or (
+            corpus != 0 and (corpus < 1024 or corpus & (corpus - 1))
+        ):
+            raise ValueError(
+                "--suffix-decoding-corpus-tokens must be 0 or a power of two of at "
+                f"least 1024, got {corpus}"
+            )
 
     @property
     def _block_verifies_on_triton(self) -> bool:
@@ -4751,14 +4797,29 @@ class ServerArgs:
             "--speculative_config",
             type=str,
             default=ServerArgs.speculative_config,
-            help="JSON speculative decoding configuration. Supported keys are method, model, num_speculative_tokens, synthetic_acceptance_length, rejection_sample_method, and draft_sample_method (vLLM names).",
+            help="JSON speculative decoding configuration. Supported keys are method, model, num_speculative_tokens, synthetic_acceptance_length, rejection_sample_method, draft_sample_method, and suffix_decoding_max_tree_depth (vLLM names).",
         )
         parser.add_argument(
             "--speculative-algorithm",
             type=str,
             help="Speculative algorithm. In-tree: EAGLE3, EAGLE4, MTP, DFLASH, "
-            "DSPARK, DUMMY; plugins may register more (validated after plugin "
-            "discovery).",
+            "DSPARK, DUMMY, SUFFIX; plugins may register more (validated after "
+            "plugin discovery).",
+        )
+        parser.add_argument(
+            "--suffix-decoding-max-tree-depth",
+            type=int,
+            default=ServerArgs.suffix_decoding_max_tree_depth,
+            help="SUFFIX: longest suffix of a request's tokens matched against "
+            "its own history and the corpus.",
+        )
+        parser.add_argument(
+            "--suffix-decoding-corpus-tokens",
+            type=int,
+            default=ServerArgs.suffix_decoding_corpus_tokens,
+            help="SUFFIX: tokens of finished responses kept on the device for "
+            "cross-request matches (a power of two of at least 1024); 0 matches "
+            "each request's own history only.",
         )
         parser.add_argument(
             "--speculative-draft-model-path",

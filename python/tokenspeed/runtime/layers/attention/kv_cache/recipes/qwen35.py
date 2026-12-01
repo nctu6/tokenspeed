@@ -406,12 +406,21 @@ class QwenGDNRecipe(CacheRecipe):
         """Whether verify windows are draft trees (``speculative_draft_tree``)."""
         return bool(self.num_draft_layers) and self.server_args.speculative_draft_tree
 
+    @property
+    def _verifies_windows(self) -> bool:
+        """Whether target forwards verify multi-token windows. A model-free
+        drafter (SUFFIX, DUMMY) has no draft layers but verifies all the same."""
+        return (
+            bool(self.num_draft_layers)
+            or self.attn_config.speculative_num_draft_tokens > 1
+        )
+
     @cached_property
     def replay_ssm(self) -> bool:
         """Whether the GDN backend replays the SSM state instead of staging it."""
         if (
             self.attn_config.component(LinearAttnConfig) is None
-            or not self.num_draft_layers
+            or not self._verifies_windows
         ):
             return False
         if not (
@@ -431,7 +440,7 @@ class QwenGDNRecipe(CacheRecipe):
     @override
     def workspace_bytes(self) -> int:
         """Return bytes needed to stage the GDN verify window."""
-        if not self.num_draft_layers:
+        if not self._verifies_windows:
             return 0
         verify_rows = self.attn_config.max_bs * (
             int(self.server_args.speculative_num_draft_tokens) + 1

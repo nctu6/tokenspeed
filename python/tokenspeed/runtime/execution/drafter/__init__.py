@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
 __all__ = [
+    "drafter_reads_request_token_history",
     "get_drafter_impl",
     "register_drafter",
     "registered_drafter_algorithms",
@@ -49,8 +50,18 @@ __all__ = [
 
 #: Algorithms the in-tree resolution below serves.
 _IN_TREE_ALGORITHMS = frozenset(
-    {"EAGLE3", "EAGLE4", "MTP", "DFLASH", "DSPARK", "DUMMY"}
+    {"EAGLE3", "EAGLE4", "MTP", "DFLASH", "DSPARK", "DUMMY", "SUFFIX"}
 )
+
+
+def drafter_reads_request_token_history(spec_algo: str | None) -> bool:
+    """Whether the algorithm's drafter reads each request's committed tokens.
+
+    The control plane then seeds the executor's history rows as it does for
+    a target model that reads them (``RequestHistoryRows``), with the whole
+    prefix: suffix decoding matches against all of it.
+    """
+    return spec_algo == "SUFFIX"
 
 
 @dataclass
@@ -206,7 +217,8 @@ def get_drafter_impl(
 
     Args:
         spec_algo: The speculative algorithm name from server args.
-        model: The loaded draft model; None for model-free DUMMY drafting.
+        model: The loaded draft model; None for model-free DUMMY and SUFFIX
+            drafting.
 
     Returns:
         The ``BaseDrafter`` subclass to instantiate (not an instance).
@@ -240,6 +252,7 @@ def get_drafter_impl(
     from tokenspeed.runtime.execution.drafter.dummy import DummyDrafter
     from tokenspeed.runtime.execution.drafter.eagle import Eagle
     from tokenspeed.runtime.execution.drafter.eagle_harness.drafter import Eagle4
+    from tokenspeed.runtime.execution.drafter.suffix import SuffixDrafter
     from tokenspeed.runtime.models.inkling_nextn import (
         InklingForConditionalGenerationNextN,
     )
@@ -251,6 +264,7 @@ def get_drafter_impl(
         "DFLASH": DFlash,
         "DSPARK": DSpark,
         "DUMMY": DummyDrafter,
+        "SUFFIX": SuffixDrafter,
     }
 
     if spec_algo == "DFLASH":
