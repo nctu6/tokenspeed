@@ -43,7 +43,7 @@ def test_vllm_speculative_config_spelling_resolves_to_suffix():
     assert args.speculative_num_draft_tokens == 9
     assert args.speculative_draft_model_path is None
     assert SuffixDecodingConfig.from_server_args(args) == SuffixDecodingConfig(
-        max_depth=16, corpus_tokens=1 << 20
+        max_depth=16, corpus_tokens=1 << 20, adaptive_verification=False
     )
 
 
@@ -60,6 +60,10 @@ def test_other_algorithms_have_no_suffix_config():
         (dict(suffix_decoding_max_tree_depth=0), "max-tree-depth"),
         (dict(suffix_decoding_corpus_tokens=3000), "corpus-tokens"),
         (dict(suffix_decoding_corpus_tokens=512), "corpus-tokens"),
+        (
+            dict(suffix_decoding_adaptive_verification=True, enforce_eager=True),
+            "enforce-eager",
+        ),
     ],
 )
 def test_refusals(overrides, message):
@@ -79,3 +83,15 @@ def test_an_own_history_only_launch_resolves():
         suffix_decoding_corpus_tokens=0,
     )
     assert SuffixDecodingConfig.from_server_args(args).corpus_tokens == 0
+
+
+def test_adaptive_verification_reads_the_vllm_key_and_needs_suffix():
+    args = ServerArgs(
+        model="x",
+        speculative_config=json.dumps(
+            {"method": "suffix", "enable_adaptive_verification": True}
+        ),
+    )
+    assert SuffixDecodingConfig.from_server_args(args).adaptive_verification
+    with pytest.raises(ValueError, match="requires --speculative-algorithm SUFFIX"):
+        ServerArgs(model="x", suffix_decoding_adaptive_verification=True)

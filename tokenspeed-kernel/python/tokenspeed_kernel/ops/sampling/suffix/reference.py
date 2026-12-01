@@ -181,6 +181,7 @@ def torch_suffix_propose(
     ingested: torch.Tensor,
     window: torch.Tensor,
     match_lengths: torch.Tensor,
+    sources: torch.Tensor,
     ingest_starts: torch.Tensor,
     ingest_lengths: torch.Tensor,
     max_depth: int,
@@ -200,6 +201,7 @@ def torch_suffix_propose(
         if slot == padding_index:
             window[row] = 0
             match_lengths[row] = 0
+            sources[row] = 2
             continue
         tokens = history[slot, :length].tolist()
         last = tokens[-1] if tokens else 0
@@ -211,6 +213,7 @@ def torch_suffix_propose(
             period = length - start
             draft = [tokens[start + step % period] for step in range(width - 1)]
         best_length = own_length
+        source = 0 if own_length else 2
         if corpus_size:
             pattern = tokens[::-1][:max_depth]
             # (entry, match length) of every distinct verified occurrence.
@@ -245,6 +248,7 @@ def torch_suffix_propose(
                     corpus_length, corpus_score, corpus_draft = min_length, score, chain
             if corpus_length > own_length:
                 draft = corpus_draft
+                source = 1
             best_length = max(best_length, corpus_length)
             begin = min(int(response_start[slot]) - ingest_context, length)
             begin = max(begin, 0, length - corpus_size)
@@ -255,6 +259,7 @@ def torch_suffix_propose(
         window[row, 0] = last
         window[row, 1:] = torch.tensor(draft, dtype=window.dtype)
         match_lengths[row] = best_length
+        sources[row] = source
 
 
 def torch_suffix_ingest(

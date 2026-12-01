@@ -73,6 +73,8 @@ class Qwen2Model(LlamaModel):
 
 class Qwen2ForCausalLM(LlamaForCausalLM):
     model_cls = Qwen2Model
+    # Every sequence mixer is a PagedAttention, which honors ctx.packed_decode.
+    supports_packed_decode = True
 
 
 EntryClass = Qwen2ForCausalLM

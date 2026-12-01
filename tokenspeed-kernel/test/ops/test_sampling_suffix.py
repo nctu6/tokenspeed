@@ -89,6 +89,7 @@ class Suffix:
             "keys": torch.zeros(n, dtype=torch.int64, device=device),
             "window": torch.zeros((n, WIDTH), dtype=torch.int32, device=device),
             "match": torch.zeros(n, dtype=torch.int32, device=device),
+            "sources": torch.zeros(n, dtype=torch.int8, device=device),
             "ingest_starts": torch.zeros(n, dtype=torch.int32, device=device),
             "ingest_lengths": torch.zeros(n, dtype=torch.int32, device=device),
         }
@@ -165,6 +166,7 @@ class Suffix:
             self.ingested,
             rows["window"],
             rows["match"],
+            rows["sources"],
             rows["ingest_starts"],
             rows["ingest_lengths"],
             max_depth=DEPTH,
@@ -221,6 +223,7 @@ def test_drafts_continue_the_longest_newest_earlier_match():
     # "5 6 7" occurs twice before the end; the newest one is followed by 9.
     window = _prefill(suffix, 1, [5, 6, 7, 8, 1, 5, 6, 7, 9, 2, 3, 6], 7)
     assert window[0].tolist() == [7, 9, 2, 3, 6]
+    assert suffix.rows["sources"][0] == 0
     key = int(suffix.rows["keys"][0])
     assert key >> 32 == 2  # "6 7"
     assert key & 0xFFFFFFFF == 7
@@ -238,6 +241,7 @@ def test_no_match_repeats_the_newest_token():
     window = _prefill(suffix, 0, [1, 2, 3], 4)
     assert window[0].tolist() == [4, 4, 4, 4, 4]
     assert suffix.rows["match"][0] == 0
+    assert suffix.rows["sources"][0] == 2
 
 
 def test_a_finished_response_drafts_for_the_next_request():
@@ -258,6 +262,7 @@ def test_a_finished_response_drafts_for_the_next_request():
     window = _prefill(suffix, 3, [7, 42], 50)
     assert window[0].tolist() == [50, 51, 52, 53, 54]
     assert suffix.rows["match"][0] == 2
+    assert suffix.rows["sources"][0] == 1
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda)])
@@ -445,6 +450,7 @@ def test_history_rows_past_two_billion_elements():
         ingested,
         window,
         scratch.clone(),
+        torch.zeros(1, dtype=torch.int8, device=device),
         scratch.clone(),
         scratch.clone(),
         max_depth=4,

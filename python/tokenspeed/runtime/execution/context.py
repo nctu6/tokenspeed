@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.dspark_context import (
         DSparkContextProducer,
     )
+    from tokenspeed.runtime.execution.packed_decode import PackedDecodeRows
     from tokenspeed.runtime.execution.types import DpForwardMetadata
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
@@ -205,6 +206,11 @@ class ForwardContext:
     # means the fixed output_layout.decode_width stride. Proposal/output
     # storage stays fixed-width even when the target queries are packed.
     decode_query_indptr: torch.Tensor | None = None
+    # Set by a drafter that verifies only some of each request's window
+    # (adaptive verification): the token-wise layers run on these packed
+    # rows and the sequence mixers on the native layout
+    # (``execution/packed_decode.py``); None for a native forward.
+    packed_decode: PackedDecodeRows | None = None
 
     # --- spec-decode draft (drafter-attached collaborators, per forward) ---
     # Set on the draft forwards that narrow verify-shaped rows to the

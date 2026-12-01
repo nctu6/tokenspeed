@@ -76,7 +76,9 @@ def _executor_side(corpus_tokens: int):
         runtime_states=states,
         input_buffers=buffers,
         vocab_size=100,
-        config=SuffixDecodingConfig(max_depth=8, corpus_tokens=corpus_tokens),
+        config=SuffixDecodingConfig(
+            max_depth=8, corpus_tokens=corpus_tokens, adaptive_verification=False
+        ),
     )
     return drafter, states, buffers
 
@@ -125,7 +127,9 @@ def test_suffix_is_a_model_free_history_reader():
             draft_model_runner=object(),
             runtime_states=states,
             input_buffers=buffers,
-            config=SuffixDecodingConfig(max_depth=8, corpus_tokens=0),
+            config=SuffixDecodingConfig(
+                max_depth=8, corpus_tokens=0, adaptive_verification=False
+            ),
         )
 
 

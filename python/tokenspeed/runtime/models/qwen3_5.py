@@ -625,6 +625,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
+        packed = ctx.packed_decode
+        if packed is not None:
+            # Packed verify: the recurrence runs on the native layout
+            # (see packed_decode.py); z gates the packed output below.
+            (mixed_qkv,) = packed.expand(mixed_qkv)
+            a, b = packed.expand(a, b)
         kwargs = {
             "mixed_qkv": mixed_qkv,
             "conv_weights": self.conv_weights,
@@ -640,7 +646,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             "A_log": self.A_log,
             "dt_bias": self.dt_bias,
             "layer_id": self.layer_id,
-            "seq_len": seq_len,
+            "seq_len": seq_len if packed is None else packed.native_tokens,
             "z": z,
         }
 
@@ -655,6 +661,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             **kwargs,
         )
 
+        if packed is not None:
+            core_attn_out = packed.gather(
+                core_attn_out.reshape(packed.native_tokens, -1)
+            )
         # Each head normalized on its own, rows kept whole (z may be a strided view).
         core_attn_out = core_attn_out.reshape(seq_len, -1)
         z = z.reshape(seq_len, -1)
@@ -1304,6 +1314,9 @@ class Qwen3_5MoeModel(Qwen3_5ForCausalLM):
 class Qwen3_5ForConditionalGeneration(BaseCausalLM):
     model_cls = Qwen3_5ForCausalLM
     supports_aux_capture = True
+    # Full attention goes through PagedAttention, linear attention through
+    # Qwen3_5GatedDeltaNet; both honor ctx.packed_decode.
+    supports_packed_decode = True
 
     def __init__(
         self,

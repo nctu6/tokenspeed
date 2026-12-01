@@ -860,6 +860,9 @@ class ServerArgs:
     # holds (0: each request's own history only). vLLM's defaults.
     suffix_decoding_max_tree_depth: int = 24
     suffix_decoding_corpus_tokens: int = 1 << 20
+    # Verify only the draft slots worth their cost (decode graphs pack the
+    # target's rows); off verifies every window whole, as vLLM's default.
+    suffix_decoding_adaptive_verification: bool = False
     # Logprob support flags — all OFF by default. Enabling extends the
     # captured CUDA-graph footprint; requests asking for logprobs on a
     # server started without the matching flag will receive empty logprobs.
@@ -1314,6 +1317,11 @@ class ServerArgs:
                 self.suffix_decoding_max_tree_depth = int(
                     config["suffix_decoding_max_tree_depth"]
                 )
+            if "enable_adaptive_verification" in config:
+                adaptive = config["enable_adaptive_verification"]
+                if type(adaptive) is not bool:
+                    raise ValueError("enable_adaptive_verification must be a bool")
+                self.suffix_decoding_adaptive_verification = adaptive
 
             draft_model = config.get("model")
             if draft_model is not None and self.speculative_draft_model_path is None:
@@ -2068,6 +2076,11 @@ class ServerArgs:
     def resolve_speculative_decoding(self):
         if self.speculative_algorithm == "SUFFIX":
             self._validate_suffix_decoding()
+        elif self.suffix_decoding_adaptive_verification:
+            raise ValueError(
+                "--suffix-decoding-adaptive-verification requires "
+                "--speculative-algorithm SUFFIX"
+            )
         if self.speculative_algorithm == "DUMMY":
             if (
                 self.speculative_draft_model_path is not None
@@ -2299,6 +2312,18 @@ class ServerArgs:
             raise ValueError(
                 f"--suffix-decoding-max-tree-depth must be in [1, 64], got {depth}"
             )
+        if self.suffix_decoding_adaptive_verification:
+            if self.enforce_eager:
+                raise ValueError(
+                    "--suffix-decoding-adaptive-verification packs decode CUDA "
+                    "graphs; it cannot run with --enforce-eager"
+                )
+            if self.mapping.world_size != 1 or self.dp_sampling:
+                raise ValueError(
+                    "--suffix-decoding-adaptive-verification chooses each round's "
+                    "capacity from this GPU's measured costs; it requires one GPU "
+                    "(no tensor, data or pipeline parallelism) and no --dp-sampling"
+                )
         corpus = self.suffix_decoding_corpus_tokens
         if type(corpus) is not int or (
             corpus != 0 and (corpus < 1024 or corpus & (corpus - 1))
@@ -4797,7 +4822,7 @@ class ServerArgs:
             "--speculative_config",
             type=str,
             default=ServerArgs.speculative_config,
-            help="JSON speculative decoding configuration. Supported keys are method, model, num_speculative_tokens, synthetic_acceptance_length, rejection_sample_method, draft_sample_method, and suffix_decoding_max_tree_depth (vLLM names).",
+            help="JSON speculative decoding configuration. Supported keys are method, model, num_speculative_tokens, synthetic_acceptance_length, rejection_sample_method, draft_sample_method, suffix_decoding_max_tree_depth, and enable_adaptive_verification (vLLM names).",
         )
         parser.add_argument(
             "--speculative-algorithm",
@@ -4812,6 +4837,13 @@ class ServerArgs:
             default=ServerArgs.suffix_decoding_max_tree_depth,
             help="SUFFIX: longest suffix of a request's tokens matched against "
             "its own history and the corpus.",
+        )
+        parser.add_argument(
+            "--suffix-decoding-adaptive-verification",
+            action="store_true",
+            default=ServerArgs.suffix_decoding_adaptive_verification,
+            help="SUFFIX: verify only the draft slots worth their cost, chosen "
+            "per round from learned acceptance rates and measured graph costs.",
         )
         parser.add_argument(
             "--suffix-decoding-corpus-tokens",

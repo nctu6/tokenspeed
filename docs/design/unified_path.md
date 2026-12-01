@@ -2877,3 +2877,23 @@ The live-row mask must exclude padding from expert-load accounting.
 DP budget metadata uses the global attention host group. Startup's
 authoritative TP packet broadcast uses a TP-local host group: different
 DP groups must not supply different roots to the same global collective.
+
+### Packed verify rows on the native mixer layout
+
+Suffix decoding's adaptive verification (`drafter/adaptive_verify.py`) uses
+the same `variant:queryN` capacities with a different contract from DSpark's:
+nothing below the model changes. Inside the captured forward the drafter
+picks the batch's most confident draft slots (each request keeps a prefix of
+its window) and packs the input rows to the capacity. Token-wise layers
+(projections, MLPs, norms, the LM head) run on the packed rows; every
+sequence mixer expands its inputs back to the native fixed-width rows
+before the backend and gathers its output afterwards
+(`ForwardContext.packed_decode`, `execution/packed_decode.py`). Attention and
+recurrent-state metadata, write locations and state commits therefore stay
+the native ones for every backend. A dropped row repeats its request's last
+computed row; verify accepts at most the rows a request computed, so the
+cache and state written past them are never accepted. A model opts in with
+`BaseCausalLM.supports_packed_decode` only when every mixer it runs honors
+the context field. Sampling reads native-layout logits: the computed rows
+are written into a persistent native buffer whose dropped rows keep older
+finite values.

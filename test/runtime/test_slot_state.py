@@ -209,7 +209,9 @@ def _suffix(states: RuntimeStates) -> SuffixDrafter:
         runtime_states=states,
         input_buffers=_input_buffers(),
         vocab_size=VOCAB,
-        config=SuffixDecodingConfig(max_depth=8, corpus_tokens=1024),
+        config=SuffixDecodingConfig(
+            max_depth=8, corpus_tokens=1024, adaptive_verification=True
+        ),
     )
 
 

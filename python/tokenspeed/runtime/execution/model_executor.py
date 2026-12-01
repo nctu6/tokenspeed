@@ -767,6 +767,15 @@ class ModelExecutor:
 
                 DrafterImpl = partial(EagleHarness, harness=config.eagle_harness)
             if config.suffix_decoding is not None:
+                if (
+                    config.suffix_decoding.adaptive_verification
+                    and not type(model_runner.model).supports_packed_decode
+                ):
+                    raise ValueError(
+                        "--suffix-decoding-adaptive-verification packs the "
+                        "target's decode rows, which "
+                        f"{type(model_runner.model).__name__} does not support"
+                    )
                 DrafterImpl = partial(SuffixDrafter, config=config.suffix_decoding)
             self.drafter = DrafterImpl(
                 spec_num_tokens=config.spec_num_tokens,
@@ -2052,6 +2061,7 @@ class ModelExecutor:
         else:
             with self.drafter.target_forward_context(ctx):
                 logits_output = self._run_target_forward(ctx)
+            logits_output = self.drafter.finish_target_forward(ctx, logits_output)
 
         if getattr(self.config, "is_embedding", False):
             # Pooling forward: the model returned a PoolerOutput, not logits.

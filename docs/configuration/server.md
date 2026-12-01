@@ -751,6 +751,7 @@ get exactly one BOS from the chat template.
 | `--speculative-config` | JSON speculative decoding configuration. |
 | `--speculative-algorithm` | Speculative algorithm, such as `EAGLE3`, `EAGLE4`, `MTP`, `DFLASH`, `DSPARK`, `SUFFIX`, or `DUMMY`. `DUMMY` generates deterministic candidates without a draft checkpoint; it tests target multi-token verification, not draft-model quality. `SUFFIX` is model-free suffix decoding (see below). For both, set `--speculative-num-draft-tokens` above 1 and do not pass a draft model path. |
 | `--suffix-decoding-max-tree-depth` | `SUFFIX`: longest suffix of a request's tokens that is matched. Defaults to `24`; must lie within `[1, 64]`. |
+| `--suffix-decoding-adaptive-verification` | `SUFFIX`: verify only the draft slots worth their cost (see below). Off by default; requires CUDA graphs and a single GPU. |
 | `--suffix-decoding-corpus-tokens` | `SUFFIX`: tokens of finished responses kept on the GPU for matches across requests. Defaults to `1048576`; `0` matches each request's own history only. Otherwise it must be a power of two of at least `1024`. |
 | `--speculative-draft-model-path` | Draft model path or repo ID. |
 | `--speculative-draft-model-revision` | Branch, tag, or commit of a draft in its own repo. Defaults to the repo's default branch. A draft inside the target checkpoint uses `--revision`. |
@@ -799,6 +800,17 @@ equivalent (eight drafts per round):
 
 `SUFFIX` refuses draft trees, `--enable-speculative-sampling` and pipeline
 parallelism.
+
+With `--suffix-decoding-adaptive-verification` (vLLM's
+`enable_adaptive_verification`), each decode CUDA graph is also captured at
+smaller token capacities, and each round the engine verifies only the most
+promising part of every window. A slot's confidence is learned online from
+what the target accepted, per draft source, match length and position. The
+capacity is the one with the most expected tokens per measured millisecond of
+graph replay. Only models whose layers support packed verify rows enable it
+(Qwen2, Qwen2.5-VL, Qwen3.5); others refuse it at startup. It pays off under
+load and on less repetitive traffic, and costs nothing measurable at one
+request.
 
 ### Synthetic acceptance length
 

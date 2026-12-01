@@ -259,10 +259,20 @@ class PagedAttention(nn.Module):
         """
         if k is not None and v is None:
             raise ValueError("v must be provided when k is provided.")
+        packed = ctx.packed_decode
+        if packed is not None:
+            # Packed verify: attend on the native layout (see packed_decode.py).
+            if k is None:
+                (q,) = packed.expand(q)
+            else:
+                q, k, v = packed.expand(q, k, v)
+            if positions is not None:
+                positions = packed.expand_positions(positions)
         if k is not None and not ctx.forward_mode.is_idle():
             out = self.prologue(q, k, v, positions, ctx)
             q, k, v = out.q, out.k, out.v
-        return self.attend(q, k, v, ctx, **kwargs)
+        output = self.attend(q, k, v, ctx, **kwargs)
+        return output if packed is None else packed.gather(output)
 
     @break_point
     def attend(

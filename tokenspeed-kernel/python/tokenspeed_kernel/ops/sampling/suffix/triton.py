@@ -206,6 +206,7 @@ def _suffix_propose_kernel(
     ingested_ptr,
     window_ptr,
     match_lengths_ptr,
+    sources_ptr,
     ingest_starts_ptr,
     ingest_lengths_ptr,
     history_stride,
@@ -242,6 +243,8 @@ def _suffix_propose_kernel(
         other=newest,
     )
     best_length = own_length
+    # 0: own history, 1: corpus, 2: no match (``SUFFIX_SOURCES``).
+    source = tl.where(own_length > 0, 0, 2)
     ingest_start = 0
     ingest_length = 0
 
@@ -329,6 +332,7 @@ def _suffix_propose_kernel(
         use_corpus = corpus_length > own_length
         tokens = tl.where(use_corpus, corpus_draft, tokens)
         best_length = tl.maximum(best_length, corpus_length)
+        source = tl.where(use_corpus, 1, source)
 
         # A request that ended this round goes into the corpus once: its
         # response and the few prompt tokens before it.
@@ -349,6 +353,7 @@ def _suffix_propose_kernel(
         window_ptr + row * DRAFT_WIDTH + columns, tokens, mask=columns < DRAFT_WIDTH
     )
     tl.store(match_lengths_ptr + row, best_length)
+    tl.store(sources_ptr + row, source.to(tl.int8))
 
 
 @triton.jit(do_not_specialize=["history_stride", "padding_index"])
@@ -530,6 +535,7 @@ def triton_suffix_propose(
     ingested,
     window,
     match_lengths,
+    sources,
     ingest_starts,
     ingest_lengths,
     max_depth,
@@ -553,6 +559,7 @@ def triton_suffix_propose(
         ingested,
         window,
         match_lengths,
+        sources,
         ingest_starts,
         ingest_lengths,
         history.stride(0),

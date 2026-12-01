@@ -52,12 +52,16 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
     "SUFFIX_INDEX_WAYS",
+    "SUFFIX_SOURCES",
     "suffix_append_history",
     "suffix_corpus_index",
     "suffix_ingest",
     "suffix_match_history",
     "suffix_propose",
 ]
+
+#: What ``suffix_propose`` drafted from, by its ``sources`` code.
+SUFFIX_SOURCES = ("own history", "corpus", "no match")
 
 #: Occurrences each index bucket keeps: the newest of each of the last
 #: ``SUFFIX_INDEX_WAYS`` documents mapped to it (``document % ways``).
@@ -237,6 +241,7 @@ def suffix_propose(
     ingested: torch.Tensor,
     window: torch.Tensor,
     match_lengths: torch.Tensor,
+    sources: torch.Tensor,
     ingest_starts: torch.Tensor,
     ingest_lengths: torch.Tensor,
     *,
@@ -266,6 +271,8 @@ def suffix_propose(
         ingested: ``[pool]`` int8: set for every row this call plans to ingest.
         window: ``[bs, width]`` int32 out: the next verify window.
         match_lengths: ``[bs]`` int32 out: the chosen match's length.
+        sources: ``[bs]`` int8 out: what the drafts follow, an index into
+            ``SUFFIX_SOURCES`` (padding rows: no match).
         ingest_starts: ``[bs]`` int32 out: first history position to ingest.
         ingest_lengths: ``[bs]`` int32 out: tokens to ingest, 0 for none.
         max_depth: Longest suffix compared (a compile-time constant).
@@ -294,6 +301,7 @@ def suffix_propose(
         ingested,
         window,
         match_lengths,
+        sources,
         ingest_starts,
         ingest_lengths,
         max_depth,

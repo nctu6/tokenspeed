@@ -178,6 +178,10 @@ class BaseCausalLM(nn.Module):
     supports_weight_discard: ClassVar[bool] = False
     # Opt in only when ``self.model`` returns the taps ``layers_to_capture`` names (EAGLE3, DFLASH).
     supports_aux_capture: ClassVar[bool] = False
+    # Opt in only when every sequence mixer of the model honors
+    # ``ForwardContext.packed_decode`` (``execution/packed_decode.py``), so an
+    # adaptive verify forward may pack its token-wise layers.
+    supports_packed_decode: ClassVar[bool] = False
 
     @property
     def routed_experts_weights_of_layer(self) -> dict[int, list[torch.Tensor]]:

@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.sampling.suffix import (
+    SUFFIX_SOURCES,
     suffix_append_history,
     suffix_corpus_index,
     suffix_ingest,
@@ -50,6 +51,7 @@ from tokenspeed_kernel.ops.sampling.suffix import (
 )
 from typing_extensions import override
 
+from tokenspeed.runtime.execution.drafter.adaptive_verify import AdaptiveVerifier
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
@@ -72,10 +74,13 @@ class SuffixDecodingConfig:
         max_depth: Longest suffix matched, in tokens.
         corpus_tokens: Tokens the cross-request corpus ring holds; 0 matches
             each request's own history only.
+        adaptive_verification: Verify only the draft slots worth their cost
+            (``adaptive_verify.py``); False verifies every window whole.
     """
 
     max_depth: int
     corpus_tokens: int
+    adaptive_verification: bool
 
     @staticmethod
     def from_server_args(server_args: ServerArgs) -> SuffixDecodingConfig | None:
@@ -85,6 +90,7 @@ class SuffixDecodingConfig:
         return SuffixDecodingConfig(
             max_depth=server_args.suffix_decoding_max_tree_depth,
             corpus_tokens=server_args.suffix_decoding_corpus_tokens,
+            adaptive_verification=server_args.suffix_decoding_adaptive_verification,
         )
 
 
@@ -142,6 +148,7 @@ class SuffixDrafter(BaseDrafter):
         self.history_lengths = torch.zeros(max_bs, dtype=torch.int32, device=device)
         self.best_keys = torch.full((max_bs,), -1, dtype=torch.int64, device=device)
         self.match_lengths = torch.zeros(max_bs, dtype=torch.int32, device=device)
+        self.sources = torch.zeros(max_bs, dtype=torch.int8, device=device)
         self.ingest_starts = torch.zeros(max_bs, dtype=torch.int32, device=device)
         self.ingest_lengths = torch.zeros(max_bs, dtype=torch.int32, device=device)
         self.window = torch.zeros(
@@ -158,6 +165,17 @@ class SuffixDrafter(BaseDrafter):
         )
         # Ring positions written and documents ingested.
         self.corpus_counts = torch.zeros(2, dtype=torch.int64, device=device)
+        self.adaptive: AdaptiveVerifier | None = (
+            AdaptiveVerifier(
+                width=spec_num_tokens,
+                num_sources=len(SUFFIX_SOURCES),
+                pool_rows=pool_rows,
+                max_bs=max_bs,
+                device=device,
+            )
+            if config.adaptive_verification
+            else None
+        )
 
     @override
     def idle_forward_global_num_tokens(
@@ -172,7 +190,96 @@ class SuffixDrafter(BaseDrafter):
 
     @override
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
-        return [self.response_start[slot], self.ingested[slot]]
+        rows = [self.response_start[slot], self.ingested[slot]]
+        if self.adaptive is not None:
+            # The pending window's source and slot confidences.
+            adaptive = self.adaptive
+            rows += [
+                adaptive.slot_source[slot],
+                adaptive.slot_bucket[slot],
+                adaptive.slot_values[slot],
+            ]
+        return rows
+
+    # ------------------------------------------------------------------
+    # Adaptive verification (adaptive_verify.py)
+    # ------------------------------------------------------------------
+
+    @override
+    def decode_graph_query_capacities(self, bs: int) -> tuple[int, ...]:
+        if self.adaptive is None:
+            return super().decode_graph_query_capacities(bs)
+        return self.adaptive.capacities(bs)
+
+    @override
+    def prepare_decode_graph_token_capture_layout(
+        self, *, bs: int, query_tokens: int
+    ) -> None:
+        if self.adaptive is None:
+            super().prepare_decode_graph_token_capture_layout(
+                bs=bs, query_tokens=query_tokens
+            )
+        elif query_tokens not in self.adaptive.capacities(bs):
+            raise ValueError(f"no {query_tokens}-token capacity at batch {bs}")
+
+    @override
+    def prepare_decode_graph_token_layout(
+        self, ctx: ForwardContext, *, actual_bs: int, padded_bs: int
+    ) -> int:
+        if self.adaptive is None:
+            return super().prepare_decode_graph_token_layout(
+                ctx, actual_bs=actual_bs, padded_bs=padded_bs
+            )
+        return self.adaptive.choose(live_bs=actual_bs, graph_bs=padded_bs)
+
+    @override
+    def set_decode_graph_query_extent(self, num_tokens: int | None) -> None:
+        if self.adaptive is not None:
+            self.adaptive.set_query_extent(num_tokens)
+
+    @override
+    def target_forward_context(self, ctx: ForwardContext):
+        if self.adaptive is None:
+            return super().target_forward_context(ctx)
+        ib = self.input_buffers
+        return self.adaptive.target_forward(
+            ctx,
+            ib,
+            slots=ib.state_write_req_pool_indices_buf[: ctx.bs],
+            padding_index=ib.state_write_padding_pool_index,
+        )
+
+    @override
+    def finish_target_forward(self, ctx: ForwardContext, logits_output):
+        if self.adaptive is None:
+            return logits_output
+        return self.adaptive.unpack(logits_output)
+
+    @override
+    def rewrite_verify_outputs(
+        self,
+        ctx: ForwardContext,
+        output_tokens: torch.Tensor,
+        accept_lengths: torch.Tensor,
+    ) -> None:
+        if self.adaptive is not None:
+            self.adaptive.cut_accepts(
+                accept_lengths, num_extends=ctx.num_extends, bs=ctx.bs
+            )
+
+    @override
+    def replay_decode_graph(
+        self, graph: torch.cuda.CUDAGraph, *, bs: int, graph_bs: int
+    ) -> None:
+        if self.adaptive is None:
+            super().replay_decode_graph(graph, bs=bs, graph_bs=graph_bs)
+        else:
+            self.adaptive.replay(graph)
+
+    @override
+    def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
+        if self.adaptive is not None:
+            self.adaptive.record_summary(ctx.bs)
 
     @override
     def warmup_extend(self, num_tokens: int) -> None:
@@ -205,6 +312,13 @@ class SuffixDrafter(BaseDrafter):
         history = states.request_token_history_ids
         padding = ib.state_write_padding_pool_index
         rows = slice(0, bs)
+        if self.adaptive is not None:
+            self.adaptive.learn(
+                slots,
+                accept_lengths,
+                num_extends=num_extends,
+                padding_index=padding,
+            )
         suffix_append_history(
             slots,
             states.valid_cache_lengths,
@@ -245,6 +359,7 @@ class SuffixDrafter(BaseDrafter):
             self.ingested,
             self.window[rows],
             self.match_lengths[rows],
+            self.sources[rows],
             self.ingest_starts[rows],
             self.ingest_lengths[rows],
             max_depth=self.config.max_depth,
@@ -261,6 +376,13 @@ class SuffixDrafter(BaseDrafter):
             self.corpus_counts,
             padding_index=padding,
         )
+        if self.adaptive is not None:
+            self.adaptive.assign(
+                slots,
+                self.sources[rows],
+                self.match_lengths[rows],
+                padding_index=padding,
+            )
         return self.window[rows]
 
     @override

@@ -362,6 +362,9 @@ class Qwen2_5_VisionTransformer(nn.Module):
 
 class Qwen2_5_VLForConditionalGeneration(BaseCausalLM):
     model_cls = Qwen2_5_VLTextModel
+    # Every language-model sequence mixer is a PagedAttention, which honors
+    # ctx.packed_decode; the vision tower runs in prefill only.
+    supports_packed_decode = True
 
     def __init__(
         self,

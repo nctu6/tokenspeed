@@ -338,6 +338,16 @@ class BaseDrafter:
         """Lend temporary model inputs; restore them before sampling and commit."""
         return nullcontext()
 
+    def finish_target_forward(self, ctx: ForwardContext, logits_output):
+        """The target forward's outputs as sampling reads them (native rows).
+
+        Called right after ``target_forward_context`` exits; a drafter whose
+        context packed the target's rows returns the outputs unpacked. The
+        default returns them unchanged.
+        """
+        del ctx
+        return logits_output
+
     def on_target_weights_updated(self) -> None:
         """Refresh draft-side state derived from shared target weights.
 
