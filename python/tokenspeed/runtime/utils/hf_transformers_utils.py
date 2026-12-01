@@ -541,6 +541,8 @@ def get_config(
         "Glm53FlashForConditionalGeneration",
         "Glm53FlashForConditionalGenerationNextN",
         "Glm53FlashConfig",
+        "Qwen2_5_VLForConditionalGeneration",
+        "Qwen2_5_VLConfig",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5MoeForConditionalGenerationNextN",
         "Qwen3_5MoeConfig",

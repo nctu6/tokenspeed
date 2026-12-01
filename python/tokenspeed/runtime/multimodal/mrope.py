@@ -40,6 +40,7 @@ from tokenspeed.runtime.layers.rotary_embedding import MRotaryEmbedding
 # Architectures whose HF configs follow the Qwen-VL M-RoPE layout
 # (vision_config.spatial_merge_size, image/video/vision_start token ids, etc.).
 _MROPE_ARCHITECTURES = {
+    "Qwen2_5_VLForConditionalGeneration",
     "Qwen3_5ForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
@@ -230,6 +231,89 @@ def _compute_qwen3_omni_mrope_positions(hf_config, input_ids, mm_items):
             "Qwen3-Omni M-RoPE position count does not match the input length"
         )
     delta = torch.tensor([[next_position - input_len]], dtype=torch.long)
+    return positions, delta
+
+
+# Architectures whose image M-RoPE positions the engine derives from the
+# items' placeholder offsets when a request arrives without them (the
+# TokenSpeed ZMQ wire carries none): their rule for an image is the
+# Qwen2-VL one below, and their gateway preprocessing sends images only.
+ENGINE_DERIVED_MROPE_ARCHITECTURES = frozenset({"Qwen2_5_VLForConditionalGeneration"})
+
+
+def engine_derives_mrope_positions(hf_config) -> bool:
+    """Whether the engine derives this model's M-RoPE positions itself."""
+    architectures = getattr(hf_config, "architectures", None) or []
+    return any(arch in ENGINE_DERIVED_MROPE_ARCHITECTURES for arch in architectures)
+
+
+def derive_image_mrope_positions(
+    mm_items, spatial_merge_size: int
+) -> tuple[torch.Tensor, int]:
+    """Image M-RoPE positions from the items' placeholder spans (Qwen2-VL rule).
+
+    Text tokens advance all three axes together. An image span of a
+    ``[t, h, w]`` patch grid holds ``t * (h / m) * (w / m)`` tokens (``m`` the
+    spatial merge size) at positions ``base + (frame, row, column)``; the
+    next text token continues at one past the largest of them.
+
+    Args:
+        mm_items: The request's items, each with ``offsets`` (inclusive
+            placeholder spans) and ``image_grid_thw`` rows, one per span.
+        spatial_merge_size: The vision tower's merge size ``m``.
+
+    Returns:
+        ``(positions, delta)``: ``[3, last_span_end + 1]`` int64 positions
+        of the prompt through its last image (every later prompt or output
+        token ``i`` sits at ``i + delta`` on all axes), and ``delta``.
+
+    Raises:
+        ValueError: A non-image item, or spans that disagree with the grids.
+    """
+    spans = []
+    for item in mm_items:
+        if _modality_name(item) != "image":
+            raise ValueError(
+                "engine-derived M-RoPE positions cover images only, got "
+                f"{_modality_name(item)}"
+            )
+        grids = _as_grid_rows(
+            item.model_specific_data["image_grid_thw"], "image_grid_thw"
+        )
+        offsets = list(item.offsets or [])
+        if len(offsets) != len(grids):
+            raise ValueError(
+                f"{len(offsets)} image placeholder spans but {len(grids)} grid rows"
+            )
+        spans += [(int(s), int(e), grid) for (s, e), grid in zip(offsets, grids)]
+    spans.sort(key=lambda span: span[0])
+    chunks, cursor, delta = [], 0, 0
+    for start, end, grid in spans:
+        if start < cursor:
+            raise ValueError("image placeholder spans overlap")
+        if start > cursor:
+            text = torch.arange(cursor, start, dtype=torch.long) + delta
+            chunks.append(text.unsqueeze(0).expand(3, -1))
+        t, h, w = (int(v) for v in grid)
+        if h % spatial_merge_size or w % spatial_merge_size:
+            raise ValueError("image grids must be divisible by spatial_merge_size")
+        h, w = h // spatial_merge_size, w // spatial_merge_size
+        if end - start + 1 != t * h * w:
+            raise ValueError(
+                f"image placeholder span has {end - start + 1} tokens; the grid "
+                f"needs {t * h * w}"
+            )
+        base = start + delta
+        frame = torch.arange(t).view(-1, 1, 1).expand(t, h, w).flatten()
+        row = torch.arange(h).view(1, -1, 1).expand(t, h, w).flatten()
+        column = torch.arange(w).view(1, 1, -1).expand(t, h, w).flatten()
+        chunks.append(torch.stack((frame, row, column)) + base)
+        # The next token follows the image's largest position.
+        delta = base + max(t, h, w) - (end + 1)
+        cursor = end + 1
+    positions = (
+        torch.cat(chunks, dim=1) if chunks else torch.empty((3, 0), dtype=torch.long)
+    )
     return positions, delta
 
 

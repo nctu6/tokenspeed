@@ -25,6 +25,10 @@ so the wire module that reports them imports no model code.
 
 from __future__ import annotations
 
+# Mirrors ``mrope.ENGINE_DERIVED_MROPE_ARCHITECTURES`` (this module imports no
+# model or torch code); test_qwen2_5_vl.py checks the two agree.
+_ENGINE_DERIVED_MROPE_ARCHITECTURES = frozenset({"Qwen2_5_VLForConditionalGeneration"})
+
 
 def _config_section(config, name: str):
     if isinstance(config, dict):
@@ -70,11 +74,17 @@ def mrope_facts(hf_config) -> dict:
 
     The engine reports them in its ready response (``zmq_wire``); SMG's
     gateway runs the rule for the Qwen3.5 lineage and refuses an item whose
-    positions it cannot compute.
+    positions it cannot compute. A model whose positions the engine derives
+    itself (``mrope.ENGINE_DERIVED_MROPE_ARCHITECTURES``) reports False: the
+    frontend owes none, and its items pass as they are.
     """
     vision = _config_section(hf_config, "vision_config")
+    architectures = _config_section(hf_config, "architectures") or []
+    engine_derived = any(
+        arch in _ENGINE_DERIVED_MROPE_ARCHITECTURES for arch in architectures
+    )
     return {
-        "mrope_positions": _rope_is_mrope(hf_config),
+        "mrope_positions": False if engine_derived else _rope_is_mrope(hf_config),
         "spatial_merge_size": _optional_int(
             _config_section(vision, "spatial_merge_size")
             if vision is not None

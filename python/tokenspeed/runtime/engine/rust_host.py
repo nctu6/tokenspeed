@@ -139,6 +139,10 @@ from tokenspeed.runtime.multimodal.inputs import (
     MultimodalInputs,
     multimodal_context_for_forward,
 )
+from tokenspeed.runtime.multimodal.mrope import (
+    derive_image_mrope_positions,
+    engine_derives_mrope_positions,
+)
 from tokenspeed.runtime.multimodal.shm_transport import prepare_shm_features
 from tokenspeed.runtime.pd.host_peer import build_host_peer, kv_bootstrap_address
 from tokenspeed.runtime.pd.kv_events import KVEventsConfig, kv_events_enabled
@@ -670,8 +674,12 @@ class HostDataPlane:
         attn_tp_cpu_group,
         epd_publisher,
         starting: bool,
+        mrope_spatial_merge_size: int | None,
     ) -> None:
         self._device = handle
+        # The vision merge size of a model whose image M-RoPE positions this
+        # side derives at admission (the wire carries none); None otherwise.
+        self._mrope_spatial_merge_size = mrope_spatial_merge_size
         # The engine serves its own startup requests (``HostConfig``'s
         # ``startup_requests``) until ``finish_startup``.
         self._starting = starting
@@ -749,6 +757,7 @@ class HostDataPlane:
             )
             if carrier is not None:
                 carriers.append(carrier)
+                self._derive_mrope_positions(carrier.multimodal_inputs)
             self._requests[rid] = _AdmittedRequest(
                 admission_id=admission_id,
                 sampling_params=_SAMPLING_PARAMS.decode(encoded),
@@ -763,6 +772,22 @@ class HostDataPlane:
             # Every attention-TP rank admits the same requests in the same
             # order, so the shared-memory reachability exchange pairs up.
             prepare_shm_features(carriers, self._attn_tp_cpu_group)
+
+    def _derive_mrope_positions(self, inputs: MultimodalInputs | None) -> None:
+        """Fill a request's image M-RoPE positions and decode delta, for a
+        model whose positions the engine derives (``mrope.py``)."""
+        if (
+            self._mrope_spatial_merge_size is None
+            or inputs is None
+            or inputs.mrope_positions is not None
+        ):
+            return
+        positions, delta = derive_image_mrope_positions(
+            inputs.mm_items, self._mrope_spatial_merge_size
+        )
+        inputs.mrope_positions = positions
+        inputs.mrope_position_delta = torch.tensor([[delta]], dtype=torch.long)
+        inputs.mrope_position_delta_scalar = delta
 
     def _admission_id(self, rid: str) -> int:
         return self._requests[rid].admission_id
@@ -1619,6 +1644,12 @@ class HostBootstrap:
                     epd_receive.publisher if epd_receive is not None else None
                 ),
                 starting=server_args.enable_startup_requests,
+                mrope_spatial_merge_size=(
+                    int(model_config.hf_config.vision_config.spatial_merge_size)
+                    if model_config.is_multimodal_active
+                    and engine_derives_mrope_positions(model_config.hf_config)
+                    else None
+                ),
             )
             self._device = device.handle
 

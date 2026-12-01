@@ -1766,6 +1766,7 @@ def is_multimodal_model(model_architectures: list[str] | None):
     multimodal_architectures = {
         "Dots3NoteForCausalLM",
         "DeepseekV41ForCausalLM",
+        "Qwen2_5_VLForConditionalGeneration",
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen4ExpForConditionalGeneration",

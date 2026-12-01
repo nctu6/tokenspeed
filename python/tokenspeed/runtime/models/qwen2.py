@@ -47,12 +47,14 @@ class Qwen2Attention(LlamaAttention):
 
 
 class Qwen2DecoderLayer(LlamaDecoderLayer):
+    attention_cls: type[Qwen2Attention] = Qwen2Attention
+
     def resolve_attn(self, prefix: str) -> nn.Module:
         if getattr(self.config, "use_sliding_window", False):
             raise NotImplementedError(
                 "Qwen2 checkpoints with use_sliding_window are not supported"
             )
-        return Qwen2Attention(
+        return self.attention_cls(
             config=self.config,
             mapping=self.mapping,
             hidden_size=self.config.hidden_size,

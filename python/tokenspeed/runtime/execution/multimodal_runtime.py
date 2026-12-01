@@ -225,7 +225,22 @@ class MultimodalRuntime:
             ):
                 start = int(forward_op.extend_prefix_lens[batch_idx])
                 end = start + int(forward_op.input_lengths[batch_idx])
-                positions = mm_input.mrope_positions[:, start:end]
+                table = mm_input.mrope_positions
+                if (
+                    end > table.shape[1]
+                    and mm_input.mrope_position_delta_scalar is not None
+                ):
+                    # An engine-derived table stops at the last image; every
+                    # later token sits at its index plus the delta.
+                    tail = (
+                        torch.arange(max(start, table.shape[1]), end)
+                        + mm_input.mrope_position_delta_scalar
+                    )
+                    positions = torch.cat(
+                        [table[:, start:end], tail.unsqueeze(0).expand(3, -1)], dim=1
+                    )
+                else:
+                    positions = table[:, start:end]
                 if positions.numel() == 0:
                     # The table covers the whole prompt and no prefill chunk
                     # reaches past it (nothing re-prefills generated tokens).
