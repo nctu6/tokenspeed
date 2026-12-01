@@ -377,6 +377,35 @@ def _hopper_tiles(
     )
 
 
+def _small_smem_relu2_tiles(
+    route_count: int, num_experts: int, intermediate_size: int
+) -> tuple[_StageTiles, _StageTiles] | None:
+    """Stage tiles for non-gated relu2 experts where the deep pipeline does not fit.
+
+    Measured on SM120 (101 KB of shared memory per block) with Nemotron-3
+    Nano's (hidden 2688, intermediate 1856, 128 experts, top-6) and Super's
+    latent (hidden 1024, intermediate 2688, 512 experts, top-22) experts.
+    From 64 routes per expert the stages are compute-bound and 128-row tiles
+    win: 1.3-1.6x on the whole MoE at 4096-8192 tokens. The tiling changes
+    neither a program's rows nor the K accumulation order. Returns None
+    where the default tiles stay (fewer routes, or an intermediate size the
+    64-wide tiles do not divide).
+    """
+    routes_per_expert = route_count / num_experts
+    if routes_per_expert < 64 or intermediate_size % 64:
+        return None
+    if routes_per_expert < 256:
+        return (
+            _StageTiles(128, 64, 64, 3, 4, 2),
+            _StageTiles(64, 128, 64, 3, 4, 2),
+        )
+    if intermediate_size % 128 == 0:
+        gate_up = _StageTiles(128, 128, 64, 3, 4, 1)
+    else:
+        gate_up = _StageTiles(128, 64, 64, 3, 4, 2)
+    return gate_up, _StageTiles(128, 128, 64, 4, 4, 1)
+
+
 def _deep_pipeline(device: torch.device, block_m: int) -> bool:
     """Whether the stages may pipeline four slabs per CTA at this tile height."""
     from tokenspeed_kernel.platform import current_platform
@@ -451,6 +480,14 @@ def _route_outputs(
         stage2 = _StageTiles(
             block_m, 128, block_k, num_stages, num_warps, programs_per_sm
         )
+        if (
+            activation in NON_GATED_ACTIVATIONS
+            and current_platform().is_nvidia
+            and not _deep_pipeline(x.device, 16)
+        ):
+            tiles = _small_smem_relu2_tiles(route_count, num_experts, intermediate_size)
+            if tiles is not None:
+                stage1, stage2 = tiles
     num_sms = torch.cuda.get_device_properties(x.device).multi_processor_count
     stage1_programs = min(
         num_sms * stage1.programs_per_sm,

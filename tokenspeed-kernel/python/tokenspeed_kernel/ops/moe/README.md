@@ -712,6 +712,11 @@ Nemotron-H loaders build). GEMM1 rounds its output to the input dtype and
 computes `relu(up)^2` in FP32, the rounding of the dense `relu2` activation.
 It is the portable path for these experts: the TRT-LLM BF16 ReLU2 kernels
 cover SM100 to SM103 only.
+Where the deep pipeline does not fit (SM120's 101 KB per block), prefill
+batches of 64 or more routes per expert take 128-row tiles
+(`_small_smem_relu2_tiles`): on Nemotron-3 Nano and Super experts the whole
+MoE runs 1.2-1.4x faster at 4096-8192 tokens and 1.2-1.4x faster than
+FlashInfer's CUTLASS `Relu2` MoE; decode stays at the weight-read bandwidth.
 
 ## Triton FP8 MoE tiles
 `triton_fp8_block_precomputed_moe_apply` (`_triton/fp8.py`) runs both GEMMs
