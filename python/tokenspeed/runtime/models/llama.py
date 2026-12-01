@@ -88,17 +88,14 @@ class LlamaAttention(nn.Module):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
 
-        # Dense Llama is consistently bias-free (`attention_bias=False` in every
-        # upstream release). Still read it off the config so forks that flip
-        # the flag load without surprises.
-        attention_bias = getattr(config, "attention_bias", False)
+        qkv_bias, o_proj_bias = self.projection_biases(config)
 
         self.qkv_proj = QKVParallelLinear(
             qkv_input_size or hidden_size,
             self.head_dim,
             self.total_num_heads,
             self.total_num_kv_heads,
-            bias=attention_bias,
+            bias=qkv_bias,
             quant_config=quant_config,
             tp_rank=self.attn_tp_rank,
             tp_size=self.attn_tp_size,
@@ -108,7 +105,7 @@ class LlamaAttention(nn.Module):
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             hidden_size,
-            bias=attention_bias,
+            bias=o_proj_bias,
             quant_config=quant_config,
             reduce_results=False,
             tp_rank=self.attn_tp_rank,
@@ -127,6 +124,16 @@ class LlamaAttention(nn.Module):
             rotary_emb=self.rotary_emb,
             qk_norm=None,
         )
+
+    def projection_biases(self, config: LlamaConfig) -> tuple[bool, bool]:
+        """Whether the QKV and the output projections carry a bias.
+
+        Dense Llama is consistently bias-free (``attention_bias=False`` in
+        every upstream release). Still read it off the config so forks that
+        flip the flag load without surprises.
+        """
+        attention_bias = getattr(config, "attention_bias", False)
+        return attention_bias, attention_bias
 
     def resolve_rotary_emb(self, config: LlamaConfig) -> nn.Module | None:
         """The rotary embedding of q and k, or None for attention without one."""
