@@ -84,6 +84,32 @@ def _read_fabric_cluster_uuids() -> list[str] | None:
     return [m.group(1).lower() for m in _UUID_RE.finditer(proc.stdout)]
 
 
+# Intra-node interconnects that expose an NVLink multicast object.
+_MULTICAST_TOPOLOGIES = frozenset({"nvlink_pairs", "nvlink_full", "nvswitch"})
+
+
+def intra_node_multicast_capable() -> bool:
+    """Whether this host's GPU interconnect provides NVLink/NVSwitch multicast.
+
+    Symmetric-memory ``multimem.st``/``multimem.ld`` require an NVLink domain.
+    ``current_platform().interconnect.topology`` is detected once at startup
+    (NVML P2P/NVLink probe); only the NVLink and NVSwitch topologies expose a
+    multicast object. A ``pcie`` or ``single_gpu`` topology -- e.g. the RTX PRO
+    6000 (sm_120) pair, which carries no NVLink -- has no multicast pointer, so
+    a multimem kernel would issue an illegal access. An undetected interconnect
+    (``None``) counts as no multicast: guessing wrong is an illegal memory
+    access, not a slow path.
+    """
+    from tokenspeed_kernel.platform import current_platform
+
+    interconnect = current_platform().interconnect
+    if interconnect is None:
+        return False
+    if interconnect.nvswitch_present:
+        return True
+    return interconnect.topology in _MULTICAST_TOPOLOGIES
+
+
 @lru_cache(maxsize=1)
 def nvls_multicast_mapping_usable() -> bool | None:
     """Whether NVLS multicast bind is expected to work on this host.

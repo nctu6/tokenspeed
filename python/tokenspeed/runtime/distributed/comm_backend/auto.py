@@ -307,7 +307,9 @@ class AutoBackend(CommBackend):
         The world fabric map is gathered during distributed initialization, so
         the group verdict is a local lookup with no dispatch-time collective.
 
-        Intra-node is not unconditionally safe either: some NVSwitch hosts
+        Intra-node is not unconditionally safe either. A PCIe-only NVIDIA node
+        has no multicast object at all, which ``intra_node_multicast_capable``
+        reads from the detected interconnect. And some NVSwitch hosts
         advertise multicast while ``cuMulticastBindMem`` returns ILLEGAL_STATE
         (null multicast_ptr after rendezvous). Those hosts must not take the
         Triton RSAG multimem path or they illegal-memory-access; see
@@ -316,14 +318,35 @@ class AutoBackend(CommBackend):
         from tokenspeed_kernel.ops.communication.fabric import group_has_fabric
 
         from tokenspeed.runtime.distributed.nvls_multicast import (
+            intra_node_multicast_capable,
             nvls_multicast_mapping_usable,
         )
 
         if nvls_multicast_mapping_usable() is False:
             return False
         if not AutoBackend._group_spans_nodes(group):
-            return True
+            # A node-local group needs an NVLink domain: on a PCIe pair the
+            # symmetric handle carries no multicast pointer (AMD routes its
+            # node-local gathers through Iris, which needs none).
+            return not current_platform().is_nvidia or intra_node_multicast_capable()
         return group_has_fabric(group)
+
+    def _node_local_without_multicast(self, group: Group) -> bool:
+        """A node-local NVIDIA group whose gathers take NCCL only because the
+        interconnect has no NVLink domain (a PCIe pair): its peers still map
+        the all-reduce workspace, which needs no multicast."""
+        from tokenspeed.runtime.distributed.nvls_multicast import (
+            intra_node_multicast_capable,
+            nvls_multicast_mapping_usable,
+        )
+
+        return (
+            current_platform().is_nvidia
+            and not self._force_deterministic_rsag()
+            and nvls_multicast_mapping_usable() is not False
+            and not self._group_spans_nodes(group)
+            and not intra_node_multicast_capable()
+        )
 
     def route(
         self, collective: Collective, tensor: torch.Tensor, group: Group
@@ -679,23 +702,25 @@ class AutoBackend(CommBackend):
     def all_gather(
         self, tensor: torch.Tensor, group: Group, dim: int = 0
     ) -> torch.Tensor:
-        if (
-            self.route(Collective.ALL_GATHER, tensor, group) is Route.MULTIMEM
-            and tensor.dim() == 2
-            and dim in (-1, tensor.dim() - 1)
-        ):
+        if tensor.dim() == 2 and dim in (-1, tensor.dim() - 1):
+            route = self.route(Collective.ALL_GATHER, tensor, group)
             if (
-                current_platform().is_cdna4
+                route is Route.MULTIMEM
+                and current_platform().is_cdna4
                 and not self._group_spans_nodes(group)
                 and self._iris_reaches(group)
                 and not self._trtllm_ar.has_trtllm_ar(group)
             ):
                 return self._iris.all_gather(tensor, group, dim)
             # Small rows ride the all-reduce workspace's barrier-free exchange.
-            gathered = self._trtllm_ar.lamport_all_gather(tensor, group)
-            if gathered is not None:
-                return gathered
-            return self._rsag.all_gather(tensor, group, dim)
+            # It needs no multicast, so a PCIe pair keeps it while its larger
+            # gathers leave the multimem kernel for NCCL.
+            if route is Route.MULTIMEM or self._node_local_without_multicast(group):
+                gathered = self._trtllm_ar.lamport_all_gather(tensor, group)
+                if gathered is not None:
+                    return gathered
+            if route is Route.MULTIMEM:
+                return self._rsag.all_gather(tensor, group, dim)
         return self._nccl.all_gather(tensor, group, dim)
 
     def acquire_exchange_input(

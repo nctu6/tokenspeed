@@ -149,32 +149,6 @@ def _force_deterministic_rsag() -> bool:
     return bool(global_server_args_dict.get("force_deterministic_rsag", False))
 
 
-# Intra-node interconnect topologies that back a symmetric-memory multicast
-# pointer (``multimem.*`` PTX). A PCIe or single-GPU topology has none, so the
-# multimem gather must not be selected there.
-_MULTICAST_TOPOLOGIES = frozenset({"nvlink_pairs", "nvlink_full", "nvswitch"})
-
-
-def _intra_node_multicast_capable() -> bool:
-    """Whether this host's GPU interconnect provides NVLink/NVSwitch multicast.
-
-    The symmetric-memory gather's ``multimem.st``/``multimem.ld`` instructions
-    require an NVLink domain. ``current_platform().interconnect.topology`` is
-    detected once at startup (NVML P2P/NVLink probe); only the NVLink and
-    NVSwitch topologies expose a multicast object. A ``pcie`` or ``single_gpu``
-    topology -- e.g. the RTX PRO 6000 (sm_120) workstation pair, which carries
-    no NVLink -- returns False so the caller falls back to the NCCL all-gather.
-    An unknown/undetected interconnect (``None``) is treated as no multicast:
-    guessing wrong here is an illegal memory access, not a slow path.
-    """
-    interconnect = current_platform().interconnect
-    if interconnect is None:
-        return False
-    if interconnect.nvswitch_present:
-        return True
-    return interconnect.topology in _MULTICAST_TOPOLOGIES
-
-
 def _dist_argmax_vetoed() -> bool:
     """Whether the distributed argmax (a cross-rank reduction over symmetric
     memory) stays off: under ``--force-deterministic-rsag`` like every
@@ -654,6 +628,7 @@ class LogitsProcessor(nn.Module):
         )
 
         from tokenspeed.runtime.distributed.nvls_multicast import (
+            intra_node_multicast_capable,
             nvls_multicast_mapping_usable,
         )
         from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -674,7 +649,7 @@ class LogitsProcessor(nn.Module):
         # interconnect is an NVLink domain. A PCIe or single-GPU topology has
         # no multicast pointer, so the multimem gather would issue an illegal
         # access; fall back (return False) to the NCCL all-gather instead.
-        return _intra_node_multicast_capable()
+        return intra_node_multicast_capable()
 
     def _init_all_gather_state(
         self, lm_head: VocabParallelEmbedding, words_per_logit: int

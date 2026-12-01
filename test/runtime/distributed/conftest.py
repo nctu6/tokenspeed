@@ -50,6 +50,19 @@ def _host_independent_nvls_probe(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _host_independent_intra_node_multicast(monkeypatch):
+    """Keep routing unit tests independent of the host's GPU interconnect.
+
+    ``intra_node_multicast_capable`` reads the detected topology, which is
+    PCIe on some test hosts and vetoes every node-local multimem route there.
+    Report an NVLink domain; a test that wants the PCIe verdict patches it.
+    """
+    from tokenspeed.runtime.distributed import nvls_multicast
+
+    monkeypatch.setattr(nvls_multicast, "intra_node_multicast_capable", lambda: True)
+
+
+@pytest.fixture(autouse=True)
 def _host_independent_amd_fabric(monkeypatch):
     """Keep routing tests independent of the host's AMD GPU fabric.
 

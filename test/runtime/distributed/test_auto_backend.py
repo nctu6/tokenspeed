@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.distributed.comm_backend import iris as iris_module
 from tokenspeed.runtime.distributed.comm_backend import nccl as nccl_module
@@ -603,6 +604,29 @@ def test_all_gather_takes_the_workspace_exchange_where_it_serves(routing, monkey
     routing._trtllm_ar.lamport_all_gather.return_value = None
     assert routing.all_gather(ROWS, GROUP, -1) is routing._rsag.all_gather.return_value
     routing._rsag.all_gather.assert_called_once_with(ROWS, GROUP, -1)
+
+
+@pytest.mark.skipif(
+    not current_platform().is_nvidia, reason="the multimem gather is NVIDIA's"
+)
+def test_pcie_pair_gathers_skip_multimem_but_keep_the_workspace_exchange(
+    routing, monkeypatch
+):
+    """A node-local NVIDIA group without an NVLink domain has no multicast
+    pointer, so the multimem gather would fault; the all-reduce workspace's
+    exchange needs none and still serves small rows, the rest take NCCL."""
+    from tokenspeed.runtime.distributed import nvls_multicast
+
+    _switches(monkeypatch, force=False, invariant=False)
+    monkeypatch.setattr(nvls_multicast, "intra_node_multicast_capable", lambda: False)
+    assert routing.route(Collective.ALL_GATHER, ROWS, GROUP) is Route.NCCL
+    assert routing.route(Collective.TOKEN_ALL_GATHER, ROWS, GROUP) is Route.NCCL
+    gathered = torch.empty(4, 32, dtype=torch.bfloat16)
+    routing._trtllm_ar.lamport_all_gather.return_value = gathered
+    assert routing.all_gather(ROWS, GROUP, -1) is gathered
+    routing._trtllm_ar.lamport_all_gather.return_value = None
+    assert routing.all_gather(ROWS, GROUP, -1) is routing._nccl.all_gather.return_value
+    routing._rsag.all_gather.assert_not_called()
 
 
 def test_route_never_reads_the_row_count(routing, monkeypatch):
