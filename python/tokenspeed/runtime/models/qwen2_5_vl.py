@@ -51,7 +51,6 @@ from tokenspeed.runtime.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
-from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.models.base import BaseCausalLM
@@ -424,20 +423,21 @@ class Qwen2_5_VLForConditionalGeneration(BaseCausalLM):
         return self.model.embed_tokens
 
     @torch.no_grad()
-    def forward(
+    def multimodal_input_embeds(
         self,
-        ctx: ForwardContext,
         input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        **kwargs,
-    ) -> torch.Tensor:
-        multimodal_context = kwargs.pop("multimodal_context", None)
+        ctx: ForwardContext,
+        multimodal_context,
+    ) -> torch.Tensor | None:
+        """The prefill's merged text and image embeddings, or None without
+        images: the seam a prefill graph replays from (``prefill_graph.py``)."""
         if (
             multimodal_context is None
+            or self.vision_embedder is None
             or not multimodal_context.has_extend_inputs()
             or ctx.forward_mode.is_decode_or_idle()
         ):
-            return super().forward(ctx, input_ids, positions, **kwargs)
+            return None
         input_embeds, model_kwargs = self.vision_embedder.apply(
             input_ids=input_ids,
             text_embedding=self.model.embed_tokens,
@@ -445,16 +445,29 @@ class Qwen2_5_VLForConditionalGeneration(BaseCausalLM):
             encoders=self.get_multimodal_encoder_specs(),
             multimodal_model=self,
         )
-        hidden_states, aux_hidden_states = self.model(
-            input_ids, positions, ctx, input_embeds=input_embeds, **model_kwargs
+        if model_kwargs:
+            raise RuntimeError("Qwen2.5-VL images must merge into the embeddings only")
+        return input_embeds
+
+    @torch.no_grad()
+    def forward(
+        self,
+        ctx: ForwardContext,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        **kwargs,
+    ) -> torch.Tensor:
+        input_embeds = self.multimodal_input_embeds(
+            input_ids, ctx, kwargs.pop("multimodal_context", None)
         )
-        return self.logits_processor(
-            input_ids,
-            hidden_states,
-            self.lm_head,
-            LogitsMetadata.from_forward_context(ctx),
-            aux_hidden_states,
-        )
+        if input_embeds is not None:
+            if kwargs.get("input_embeds") is not None:
+                raise RuntimeError(
+                    "a prefill with images computes its own input embeddings"
+                )
+            kwargs["input_embeds"] = input_embeds
+        # The base forward keeps only the kwargs the text model takes.
+        return super().forward(ctx, input_ids, positions, **kwargs)
 
     def get_stacked_params_mapping(self) -> list[tuple[str, str, int | str]]:
         # Dots keep the vision tower's qkv_proj from matching v_proj.
