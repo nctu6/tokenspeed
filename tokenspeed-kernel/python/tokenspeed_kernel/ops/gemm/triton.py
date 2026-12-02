@@ -39,8 +39,8 @@ from tokenspeed_kernel.ops.gemm._triton.gemv import (
 )
 from tokenspeed_kernel.ops.gemm._triton.mxfp4 import triton_mm_mxfp4
 from tokenspeed_kernel.ops.gemm._triton.skinny import (
-    SKINNY_BLOCK_M,
     SKINNY_BLOCK_N,
+    SKINNY_MAX_M,
     mm_bf16_skinny,
 )
 from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize
@@ -579,24 +579,25 @@ register_kernel(
 # ===-----------------------------------------------------------------------===#
 
 
-@register_kernel(
-    "gemm",
-    "mm",
-    name="triton_mm_bf16_skinny",
-    solution="triton",
-    # Measured on SM120 only, where cuBLAS serves M = 1 with a GEMV at about
-    # 0.93 TB/s and M = 2..16 with a 16x16-tile tensor-core GEMM at about
-    # 0.73 TB/s; this kernel streams the weight once at about 1.04 TB/s for
-    # every M up to 16 (whisper-large-v3 decoder projections, README).
-    capability=CapabilityRequirement(
-        vendors=frozenset({"nvidia"}),
-        min_arch_version=ArchVersion(12, 0),
-        max_arch_version=ArchVersion(12, 0),
-    ),
-    signatures=format_signatures(("a", "b"), "dense", {torch.bfloat16}),
-    traits={
-        "m_min": frozenset({1}),
-        "m_max": frozenset({SKINNY_BLOCK_M}),
+# Measured on SM120 (CUDA graphs over weights larger than L2, README): cuBLAS
+# serves M = 1 with a GEMV at about 0.93 TB/s and M = 2..16 with a 16x16-tile
+# tensor-core GEMM at about 0.73 TB/s; this kernel streams the weight once at
+# about 1.04 TB/s for every M up to 16 (whisper-large-v3 decoder projections).
+# From 17 to 64 rows (verify windows, mid-size decode batches) it beats cuBLAS
+# 1.4x to 2.7x on Qwen2.5 1.5B attention projections and 1.05x to 1.4x on 7B
+# ones, and matches it within 5% on MLP projections. Past 32 rows a long-K
+# weight (down projections, K 8960) falls to 0.8x for lack of CTAs and a wide
+# one (MLP up projections, N 17920 and 37888) to 0.98x; both keep cuBLAS from
+# 33 rows. From 72 rows the 128-row tile loses.
+SKINNY_SHORT_K_MIN_M = 33
+SKINNY_SHORT_K_MAX_K = 4096
+SKINNY_SHORT_K_MAX_N = 8192
+
+
+def _skinny_traits(m_min: int, m_max: int) -> dict:
+    return {
+        "m_min": frozenset({m_min}),
+        "m_max": frozenset({m_max}),
         "n_align": frozenset({SKINNY_BLOCK_N}),
         "k_align": frozenset({128}),
         "a_inner_stride_one": frozenset({True}),
@@ -609,7 +610,37 @@ register_kernel(
         "b_layout": frozenset({"NK", "KN"}),
         "out_dtype": frozenset({torch.bfloat16}),
         "out_inner_stride_one": frozenset({True}),
-    },
+    }
+
+
+_SKINNY_CAPABILITY = CapabilityRequirement(
+    vendors=frozenset({"nvidia"}),
+    min_arch_version=ArchVersion(12, 0),
+    max_arch_version=ArchVersion(12, 0),
+)
+
+
+def _check_dense_bf16(name, A_scales, B_scales, out_dtype, alpha, block_size) -> None:
+    if (
+        A_scales is not None
+        or B_scales is not None
+        or alpha is not None
+        or block_size is not None
+        or out_dtype != torch.bfloat16
+    ):
+        raise ValueError(
+            f"{name} is a dense BF16 GEMM: no scales, alpha or block_size, BF16 output"
+        )
+
+
+@register_kernel(
+    "gemm",
+    "mm",
+    name="triton_mm_bf16_skinny",
+    solution="triton",
+    capability=_SKINNY_CAPABILITY,
+    signatures=format_signatures(("a", "b"), "dense", {torch.bfloat16}),
+    traits=_skinny_traits(1, SKINNY_SHORT_K_MIN_M - 1),
     priority=Priority.SPECIALIZED,
 )
 def triton_mm_bf16_skinny(
@@ -624,10 +655,10 @@ def triton_mm_bf16_skinny(
     bias: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Dense BF16 ``A @ B.T (+ bias)`` for 1 to 16 rows; see ``_triton/skinny.py``.
+    """Dense BF16 ``A @ B.T (+ bias)`` for 1 to 32 rows; see ``_triton/skinny.py``.
 
     Args:
-        A: ``[M, K]`` BF16 activations, ``1 <= M <= 16``.
+        A: ``[M, K]`` BF16 activations, ``1 <= M <= 32``.
         B: ``[N, K]`` BF16 weight.
         A_scales: Must be None (dense).
         B_scales: Must be None (dense).
@@ -640,16 +671,62 @@ def triton_mm_bf16_skinny(
     Returns:
         ``[M, N]`` BF16 tensor.
     """
-    if (
-        A_scales is not None
-        or B_scales is not None
-        or alpha is not None
-        or block_size is not None
-        or out_dtype != torch.bfloat16
+    _check_dense_bf16(
+        "triton_mm_bf16_skinny", A_scales, B_scales, out_dtype, alpha, block_size
+    )
+    if A.shape[0] >= SKINNY_SHORT_K_MIN_M:
+        raise ValueError("triton_mm_bf16_skinny takes at most 32 rows")
+    return mm_bf16_skinny(A, B, bias, out)
+
+
+@register_kernel(
+    "gemm",
+    "mm",
+    name="triton_mm_bf16_skinny_short_k",
+    solution="triton",
+    capability=_SKINNY_CAPABILITY,
+    signatures=format_signatures(("a", "b"), "dense", {torch.bfloat16}),
+    traits={
+        **_skinny_traits(SKINNY_SHORT_K_MIN_M, SKINNY_MAX_M),
+        "k_max": frozenset({SKINNY_SHORT_K_MAX_K}),
+        "n_max": frozenset({SKINNY_SHORT_K_MAX_N}),
+    },
+    priority=Priority.SPECIALIZED,
+)
+def triton_mm_bf16_skinny_short_k(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    A_scales: torch.Tensor | None,
+    B_scales: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    *,
+    alpha: torch.Tensor | None = None,
+    block_size: list[int] | None = None,
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Dense BF16 ``A @ B.T (+ bias)`` for 33 to 64 rows, ``N <= 8192`` and
+    ``K <= 4096``.
+
+    Same kernel and arguments as ``triton_mm_bf16_skinny``; ``A`` has
+    ``33 <= M <= 64`` rows and ``B`` at most 8192 rows of at most 4096.
+    """
+    _check_dense_bf16(
+        "triton_mm_bf16_skinny_short_k",
+        A_scales,
+        B_scales,
+        out_dtype,
+        alpha,
+        block_size,
+    )
+    if not (
+        SKINNY_SHORT_K_MIN_M <= A.shape[0] <= SKINNY_MAX_M
+        and A.shape[1] <= SKINNY_SHORT_K_MAX_K
+        and B.shape[0] <= SKINNY_SHORT_K_MAX_N
     ):
         raise ValueError(
-            "triton_mm_bf16_skinny is a dense BF16 GEMM: no scales, alpha or "
-            "block_size, BF16 output"
+            "triton_mm_bf16_skinny_short_k takes 33 to 64 rows, N <= 8192 and "
+            "K <= 4096"
         )
     return mm_bf16_skinny(A, B, bias, out)
 

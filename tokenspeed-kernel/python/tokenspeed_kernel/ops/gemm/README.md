@@ -81,22 +81,34 @@ Callers that publish directly into a collective buffer pass that buffer as
 
 ## Skinny dense BF16 (`triton_mm_bf16_skinny`, NVIDIA SM120)
 
-Dense BF16 `mm` with 1 to 16 rows (a decode step) on SM120 selects
-`triton_mm_bf16_skinny` over `torch_mm`. Each CTA owns 16 weight rows and
-streams them once over K (tile 128, or 256 for K >= 4096); the activation rows
-pad to one 16-row `tl.dot` tile, so every M up to 16 runs the same binary (M
-and the row strides are runtime arguments without specialization; N and K
-are the model's static widths). Products accumulate in FP32, the bias is added
-before the single rounding. Traits: `m` 1..16, N a multiple of 16, K a
-multiple of 128, unit inner strides, `NK` weight layout, BF16 output, and a
-2-D A (`a_ndim`: `mm` takes `m` from `A.shape[0]`, which is not the row count
-of a batched N-D A).
+Dense BF16 `mm` with 1 to 32 rows (a decode step, a small verify window) on
+SM120 selects `triton_mm_bf16_skinny` over `torch_mm`, and with 33 to 64 rows,
+N up to 8192 and K up to 4096 `triton_mm_bf16_skinny_short_k`, the same
+kernel. Each CTA
+streams its slice of weight rows once over K; the activation rows pad to one
+`tl.dot` tile of 16, 32 or 64 rows, so every M of a bucket runs the same
+binary (M and the row strides are runtime arguments without specialization;
+N and K are the model's static widths). Up to 16 rows, and up to 32 for
+K >= 4096, a CTA owns 16 weight rows (K tile 128, or 256 for K >= 4096);
+otherwise row tiles take 32 weight rows and a 128 K tile at 4 stages (32
+rows) or 3 (64 rows), which fit SM120's 99 KiB of shared memory. Products accumulate in FP32, the bias is added
+before the single rounding. Traits: N a multiple of 16, K a multiple of 128,
+unit inner strides, `NK` weight layout, BF16 output, and a 2-D A (`a_ndim`:
+`mm` takes `m` from `A.shape[0]`, which is not the row count of a batched N-D
+A).
 
 Measured on an RTX PRO 6000 (SM120) over the 6 x 32 bias projections of a
 whisper-large-v3 decode step (1.47 GB of weights, one CUDA graph): cuBLAS
 1.58 ms at M = 1 (GEMV) and 2.00-2.01 ms at M = 2..16 (16x16-tile tensor-core
-GEMM); this kernel 1.41 ms at every M. Other architectures keep their
-existing choice; it is not measured there.
+GEMM); this kernel 1.41 ms at every M. Per projection in CUDA graphs over
+weights larger than L2, from 17 to 64 rows: Qwen2.5-1.5B q/k/v and o 1.4x to
+2.7x faster than cuBLAS (10.6 us against 3.9 to 8.1 us), Qwen2.5-7B q/k/v and o
+1.05x to 1.4x, MLP and LM-head weights within 1% to 5% either way. Past 32
+rows a long-K weight (1.5B down projection, K 8960) runs 0.8x for lack of
+CTAs and a wide one (MLP up projections, N 17920 and 37888) 0.98x, so the
+33-to-64-row kernel takes N up to 8192 and K up to 4096 only; from 72 rows
+the padded 128-row tile loses, so neither takes more than 64 rows. Other
+architectures keep their existing choice; it is not measured there.
 
 `mv_fp8_weight` projects 16-bit rows through a weight-only FP8 weight: E4M3
 with one FP32 scale per output channel, as a 16-bit checkpoint quantizes at

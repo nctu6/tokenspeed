@@ -18,15 +18,18 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Skinny dense BF16 GEMM for decode-sized row counts (M <= 16)."""
+"""Skinny dense BF16 GEMM for decode- and verify-sized row counts (M <= 64)."""
 
 from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
 
-# Rows of one tile: every M up to this pads to it, so one binary serves them.
+# Rows of the smallest tile: every M up to this pads to it, so one binary
+# serves them.
 SKINNY_BLOCK_M = 16
+# Most rows a launch takes; larger M pad to 32 or 64 rows (one binary each).
+SKINNY_MAX_M = 64
 # Weight rows per CTA: small, so even an N=1280 projection spreads over most
 # SMs (each CTA streams BN x K of the weight once).
 SKINNY_BLOCK_N = 16
@@ -51,8 +54,8 @@ def _triton_mm_bf16_skinny_kernel(
 ):
     """``out[:M] = a[:M] @ b.T (+ bias)`` for one ``BLOCK_N`` slice of ``b``.
 
-    The ``M`` rows pad to ``BLOCK_M`` (masked loads), so a decode step of any
-    size up to 16 rows reads the weight exactly once at full width; products
+    The ``M`` rows pad to ``BLOCK_M`` (masked loads), so a step of any size
+    up to ``BLOCK_M`` rows reads the weight exactly once at full width; products
     accumulate in FP32 and round once to the output dtype. ``M`` is the only
     per-batch value and is not specialized; the row strides are the static
     widths of the operands, so they keep Triton's alignment specialization
@@ -94,16 +97,40 @@ def skinny_block_k(k: int) -> int:
     return 256 if k >= 4096 and k % 256 == 0 else 128
 
 
+def skinny_block_m(m: int) -> int:
+    """The row tile ``m`` pads to: 16, 32 or 64."""
+    return max(SKINNY_BLOCK_M, triton.next_power_of_2(m))
+
+
+def _launch_config(m: int, n: int, k: int) -> tuple[int, int, int, int, int]:
+    """(BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages) for ``m`` rows.
+
+    Up to 16 rows, and up to 32 for long K: 16 weight rows per CTA (more
+    CTAs for a long weight row, whisper-large-v3 and Qwen2.5 down
+    projections, README). Otherwise 32 weight rows when N allows and
+    128-element K steps, which fit SM120's 99 KiB of shared memory at 4
+    stages for 32 rows and at 3 for 64 (measured best at Qwen2.5 1.5B / 7B
+    attention projections, README).
+    """
+    block_m = skinny_block_m(m)
+    if block_m == SKINNY_BLOCK_M or (block_m == 32 and k >= 4096):
+        return block_m, SKINNY_BLOCK_N, skinny_block_k(k), 4, 4
+    block_n = 32 if n % 32 == 0 else SKINNY_BLOCK_N
+    if block_m == 32:
+        return block_m, block_n, 128, 4, 4
+    return block_m, block_n, 128, 8, 3
+
+
 def mm_bf16_skinny(
     A: torch.Tensor,
     B: torch.Tensor,
     bias: torch.Tensor | None,
     out: torch.Tensor | None,
 ) -> torch.Tensor:
-    """``A @ B.T (+ bias)`` for ``1 <= M <= 16`` BF16 rows.
+    """``A @ B.T (+ bias)`` for ``1 <= M <= 64`` BF16 rows.
 
     Args:
-        A: ``[M, K]`` BF16 activations, unit inner stride, ``M <= 16``.
+        A: ``[M, K]`` BF16 activations, unit inner stride, ``M <= 64``.
         B: ``[N, K]`` BF16 weight with unit inner stride, ``N % 16 == 0``,
             ``K % 128 == 0``.
         bias: optional ``[N]`` bias added before the single rounding.
@@ -115,7 +142,7 @@ def mm_bf16_skinny(
     m, k = A.shape
     n = B.shape[0]
     if not (
-        1 <= m <= SKINNY_BLOCK_M
+        1 <= m <= SKINNY_MAX_M
         and A.stride(-1) == 1
         and B.stride(-1) == 1
         and B.shape[1] == k
@@ -127,7 +154,8 @@ def mm_bf16_skinny(
         )
     if out is None:
         out = torch.empty((m, n), dtype=A.dtype, device=A.device)
-    _triton_mm_bf16_skinny_kernel[(n // SKINNY_BLOCK_N,)](
+    block_m, block_n, block_k, num_warps, num_stages = _launch_config(m, n, k)
+    _triton_mm_bf16_skinny_kernel[(n // block_n,)](
         A,
         B,
         bias if bias is not None else B,
@@ -139,10 +167,10 @@ def mm_bf16_skinny(
         N=n,
         K=k,
         HAS_BIAS=bias is not None,
-        BLOCK_M=SKINNY_BLOCK_M,
-        BLOCK_N=SKINNY_BLOCK_N,
-        BLOCK_K=skinny_block_k(k),
-        num_warps=4,
-        num_stages=4,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return out

@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Skinny dense BF16 GEMM (M <= 16): values, selection and compile stability."""
+"""Skinny dense BF16 GEMM (M <= 64): values, selection and compile stability."""
 
 from __future__ import annotations
 
@@ -26,7 +26,10 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.gemm._triton import skinny
-from tokenspeed_kernel.ops.gemm.triton import triton_mm_bf16_skinny
+from tokenspeed_kernel.ops.gemm.triton import (
+    triton_mm_bf16_skinny,
+    triton_mm_bf16_skinny_short_k,
+)
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
@@ -54,13 +57,21 @@ def _ulp(t: torch.Tensor) -> torch.Tensor:
     return torch.exp2(torch.floor(torch.log2(mag)) - 7)
 
 
-@pytest.mark.parametrize("m", [1, 2, 5, 16])
+def _skinny(m: int):
+    """The registered entry point for ``m`` rows."""
+    return triton_mm_bf16_skinny if m <= 32 else triton_mm_bf16_skinny_short_k
+
+
+# Every row tile (16, 32, 64) at its edges.
+@pytest.mark.parametrize("m", [1, 2, 5, 16, 17, 32, 33, 48, 64])
 @pytest.mark.parametrize("n,k", SHAPES)
 @pytest.mark.parametrize("with_bias", [True, False])
 def test_skinny_matches_fp32_reference(m, n, k, with_bias, device):
+    if m > 32 and k > 4096:
+        pytest.skip("33 to 64 rows take K up to 4096")
     a, b, bias = _operands(m, n, k, m * 7 + n, device)
     bias = bias if with_bias else None
-    out = triton_mm_bf16_skinny(a, b, None, None, torch.bfloat16, bias=bias)
+    out = _skinny(m)(a, b, None, None, torch.bfloat16, bias=bias)
     ref = a.float() @ b.float().T
     if bias is not None:
         ref = ref + bias.float()
@@ -85,9 +96,18 @@ def test_skinny_writes_out_and_reads_strided_rows(device):
 
 
 def test_skinny_rejects_unsupported_shapes(device):
-    a, b, _ = _operands(17, 1280, 1280, 0, device)
+    a, b, _ = _operands(33, 1280, 1280, 0, device)
     with pytest.raises(ValueError):
         triton_mm_bf16_skinny(a, b, None, None, torch.bfloat16)
+    a, b, _ = _operands(65, 1280, 1280, 0, device)
+    with pytest.raises(ValueError):
+        triton_mm_bf16_skinny_short_k(a, b, None, None, torch.bfloat16)
+    a, b, _ = _operands(40, 1280, 5120, 0, device)
+    with pytest.raises(ValueError):
+        triton_mm_bf16_skinny_short_k(a, b, None, None, torch.bfloat16)
+    a, b, _ = _operands(40, 8448, 1280, 0, device)
+    with pytest.raises(ValueError):
+        triton_mm_bf16_skinny_short_k(a, b, None, None, torch.bfloat16)
     a, b, _ = _operands(2, 1288, 1280, 0, device)
     with pytest.raises(ValueError):
         triton_mm_bf16_skinny(a, b, None, None, torch.bfloat16)
@@ -101,16 +121,26 @@ def test_skinny_rejects_unsupported_shapes(device):
     ),
     reason="registered for NVIDIA SM120 only",
 )
-@pytest.mark.parametrize("m,expected", [(1, True), (16, True), (17, False)])
+@pytest.mark.parametrize(
+    "m,k,expected",
+    [
+        (1, 1280, "triton_mm_bf16_skinny"),
+        (32, 5120, "triton_mm_bf16_skinny"),
+        (33, 1280, "triton_mm_bf16_skinny_short_k"),
+        (64, 4096, "triton_mm_bf16_skinny_short_k"),
+        (33, 5120, None),
+        (65, 1280, None),
+    ],
+)
 @pytest.mark.parametrize("n", [1280, 3840])
-def test_mm_selects_skinny_for_decode_rows_on_sm120(m, expected, n, device):
-    a, b, bias = _operands(m, n, 1280, 1, device)
+def test_mm_selects_skinny_for_decode_rows_on_sm120(m, k, expected, n, device):
+    a, b, bias = _operands(m, n, k, 1, device)
     traits = {
         "m": m,
         "n": n,
-        "k": 1280,
+        "k": k,
         # mm's label for this B: a square [N, K] weight reads as "KN".
-        "b_layout": "KN" if n == 1280 else "NK",
+        "b_layout": "KN" if n == k else "NK",
         "a_inner_stride_one": True,
         "a_ndim": 2,
         "is_cuda": True,
@@ -130,8 +160,13 @@ def test_mm_selects_skinny_for_decode_rows_on_sm120(m, expected, n, device):
         ),
         traits=traits,
     )
-    assert (kernel.name == "triton_mm_bf16_skinny") is expected
-    # The public mm gives the same values either way.
+    if expected is None:
+        assert not kernel.name.startswith("triton_mm_bf16_skinny")
+    else:
+        assert kernel.name == expected
+    if expected is None:
+        return
+    # The public mm runs the selected kernel.
     got = mm(a, b, bias=bias)
     ref = a.float() @ b.float().T + bias.float()
     assert ((got.float() - ref).abs() <= _ulp(ref) + 1e-3 * ref.abs().max()).all()
@@ -157,11 +192,14 @@ def test_mm_with_cpu_operands_does_not_take_the_device_kernel():
 
 
 def test_skinny_compiles_nothing_new_across_decode_rows(device):
-    operands = {(n, k): _operands(16, n, k, n + k, device) for n, k in SHAPES[:4]}
-    for (n, k), (a, b, bias) in operands.items():  # one warm-up per shape
-        triton_mm_bf16_skinny(a[:3], b, None, None, torch.bfloat16, bias=bias)
+    # Short-K shapes, so every row count up to 64 has a kernel.
+    shapes = [(n, k) for n, k in SHAPES[:4] if k <= 4096]
+    operands = {(n, k): _operands(64, n, k, n + k, device) for n, k in shapes}
+    for (n, k), (a, b, bias) in operands.items():  # one warm-up per row tile
+        for m in (3, 20, 40):
+            _skinny(m)(a[:m], b, None, None, torch.bfloat16, bias=bias)
     with assert_no_triton_compile(skinny._triton_mm_bf16_skinny_kernel):
-        for m in range(1, 17):
+        for m in range(1, 65):
             for (n, k), (a, b, bias) in operands.items():
-                triton_mm_bf16_skinny(a[:m], b, None, None, torch.bfloat16, bias=bias)
+                _skinny(m)(a[:m], b, None, None, torch.bfloat16, bias=bias)
         torch.cuda.synchronize()
