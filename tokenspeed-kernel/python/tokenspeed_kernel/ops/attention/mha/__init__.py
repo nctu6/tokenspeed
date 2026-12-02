@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import math
 from collections.abc import Callable
 
@@ -453,15 +455,20 @@ def mha_extend_with_kvcache(
             **scale_kwargs,
         )
         # host_meta is FA2-only; other kernels omit the parameter.
-        try:
-            import inspect
-
-            impl = getattr(kernel, "impl", kernel)
-            if "host_meta" in inspect.signature(impl).parameters:
-                call_kwargs["host_meta"] = host_meta
-        except (TypeError, ValueError):
-            pass
+        if _takes_host_meta(getattr(kernel, "impl", kernel)):
+            call_kwargs["host_meta"] = host_meta
         return kernel(**call_kwargs)
+
+
+@functools.cache
+def _takes_host_meta(impl: Callable) -> bool:
+    """Whether a kernel implementation declares ``host_meta``. Cached: the
+    signature lookup costs about 18 us per call, and the extend dispatch runs
+    once per layer of every eager prefill."""
+    try:
+        return "host_meta" in inspect.signature(impl).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 # Feature of decode kernels that take a split schedule (mha_decode_schedule).
