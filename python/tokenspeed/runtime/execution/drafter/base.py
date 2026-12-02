@@ -339,11 +339,11 @@ class BaseDrafter:
         return nullcontext()
 
     def finish_target_forward(self, ctx: ForwardContext, logits_output):
-        """The target forward's outputs as sampling reads them (native rows).
+        """The target forward's outputs as sampling reads them.
 
-        Called right after ``target_forward_context`` exits; a drafter whose
-        context packed the target's rows returns the outputs unpacked. The
-        default returns them unchanged.
+        Called right after ``target_forward_context`` exits. Logits rows are
+        native, or packed as ``verify_query_start_loc`` describes when the
+        context packed the target's rows. The default returns them unchanged.
         """
         del ctx
         return logits_output
@@ -483,6 +483,14 @@ class BaseDrafter:
         accept_lengths: torch.Tensor,
     ) -> torch.Tensor:
         raise NotImplementedError
+
+    def verify_query_start_loc(self, ctx: ForwardContext) -> torch.Tensor | None:
+        """The ``[bs + 1]`` CSR of the rows a packed target forward computed
+        per request, which verify reads its packed logits by; None when the
+        forward computed every row of the window. The default never packs.
+        """
+        del ctx
+        return None
 
     def rewrite_verify_outputs(
         self,

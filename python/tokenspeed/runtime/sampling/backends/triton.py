@@ -61,6 +61,7 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackendConfig,
     SpeculativeSamplingPools,
 )
+from tokenspeed.runtime.sampling.backends.greedy import verify_packed_chain_greedy
 from tokenspeed.runtime.sampling.registry import register_backend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.sampling_params import _SAMPLING_EPS, _TOP_K_DISABLED
@@ -172,11 +173,26 @@ def block_target_probs(
     return kept
 
 
+def _packed_row_coordinates(
+    query_start_loc: torch.Tensor, rows: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each packed row's request and its column in the request's window."""
+    starts = query_start_loc.to(torch.int64)
+    request = torch.repeat_interleave(
+        torch.arange(starts.shape[0] - 1, device=starts.device),
+        starts.diff(),
+        output_size=rows,
+    )
+    column = torch.arange(rows, device=starts.device) - starts[request]
+    return request, column
+
+
 class TritonSamplingBackend(SamplingBackend):
     """TokenSpeed pool-state backend using Triton Gumbel-Max kernels."""
 
     _HAS_POOL_STATE = True
     supports_tree_verify = True
+    supports_packed_verify = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
 
     def __init__(self, config: SamplingBackendConfig) -> None:
@@ -990,6 +1006,40 @@ class TritonSamplingBackend(SamplingBackend):
             )
         return target_sampled
 
+    def _sample_packed_verify_targets(
+        self,
+        logits: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        offsets_pool: torch.Tensor,
+        packed: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        """The target's pick per packed row, the draw its native row gets.
+
+        Each packed row samples as a one-row request carrying its request's
+        parameters, keyed by its request's offset plus its window column, so
+        it draws what the native layout draws at the same position.
+        """
+        rows = logits.shape[0]
+        device = logits.device
+        request, column = packed
+        pool = req_pool_indices.to(torch.int64)[request]
+        offsets = (offsets_pool.to(torch.int64)[pool] + column).to(offsets_pool.dtype)
+        target_sampled = self._sample_verify_targets(
+            logits,
+            None,
+            torch.arange(rows, dtype=torch.int32, device=device),
+            (
+                self._temperature_pool[pool],
+                self._top_k_pool[pool],
+                self._top_p_pool[pool],
+                self._seed_pool[pool],
+            ),
+            offsets,
+            rows,
+            1,
+        )
+        return target_sampled.to(torch.int64)
+
     def _sample_tree_targets(
         self,
         logits: torch.Tensor | None,
@@ -1177,9 +1227,24 @@ class TritonSamplingBackend(SamplingBackend):
         candidates: torch.Tensor,
         *,
         tree: TreeVerifyBatch | None,
+        query_start_loc: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``query_start_loc`` ([bs + 1] CSR) marks packed logits: request
+        ``i`` computed rows ``query_start_loc[i]:query_start_loc[i + 1]``,
+        the first ones of its window."""
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
+        if query_start_loc is not None and (
+            tree is not None
+            or self._block_verify
+            or sampling_info.draft_q is not None
+            or self.config.enable_output_logprobs
+            or self._selects_from_vocab_shard(logits_output)
+        ):
+            raise ValueError(
+                "packed verification supports the target-only chain rule on whole "
+                "logit rows, without output logprobs"
+            )
 
         predict = self._predict_buf[: bs * num_tokens_per_req]
         accept_index = (
@@ -1197,7 +1262,7 @@ class TritonSamplingBackend(SamplingBackend):
                 "block verification on this backend requires recorded draft "
                 "probabilities"
             )
-        logits = selected = None
+        logits = selected = packed = None
         if not block and self._selects_from_vocab_shard(logits_output):
             # The top-k routes read each row's presorted best candidates only;
             # the shard selection applies the vocabulary mask itself.
@@ -1208,11 +1273,17 @@ class TritonSamplingBackend(SamplingBackend):
             logits = nan_guard_logits(
                 self._whole_logits(logits_output), self.config.enable_nan_detection
             )
+            if query_start_loc is not None:
+                packed = _packed_row_coordinates(query_start_loc, logits.shape[0])
             if sampling_info.vocab_mask is not None:
-                sampling_info.apply_vocab_mask(
-                    logits=logits,
-                    vocab_mask=sampling_info.vocab_mask,
-                )
+                vocab_mask = sampling_info.vocab_mask
+                if packed is not None:
+                    # The mask holds a row per window position.
+                    request, column = packed
+                    vocab_mask = vocab_mask.index_select(
+                        0, request * num_tokens_per_req + column
+                    )
+                sampling_info.apply_vocab_mask(logits=logits, vocab_mask=vocab_mask)
 
         # Greedy verifies through the same pool route (top_k=1); see sample().
         offsets_pool = self._prepare_sampling_offsets(sampling_info)
@@ -1266,6 +1337,19 @@ class TritonSamplingBackend(SamplingBackend):
                 row_token=row_token,
             )
             accept_length += 1
+        elif query_start_loc is not None:
+            target_sampled = self._sample_packed_verify_targets(
+                logits, req_pool_indices, offsets_pool, packed
+            )
+            # Lengths include the bonus and stop at each request's computed rows.
+            verify_packed_chain_greedy(
+                predict,
+                accept_index,
+                accept_length,
+                candidates,
+                target_sampled,
+                query_start_loc,
+            )
         else:
             # Without a draft q, and on the routes with no exact filtered
             # distribution (top-p only, mixed), every row keeps the

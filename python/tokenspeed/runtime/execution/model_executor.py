@@ -1866,16 +1866,18 @@ class ModelExecutor:
             return sampled
         if num_extends == 0:
             packed_kwargs = {}
-            if ctx.decode_query_indptr is not None:
-                from tokenspeed.runtime.sampling.backends.greedy import (
-                    GreedySamplingBackend,
-                )
-
-                if not isinstance(self.sampling_backend, GreedySamplingBackend):
+            # Packed logits: a varlen decode batch, or a drafter that packed
+            # the target forward's rows.
+            query_start_loc = ctx.decode_query_indptr
+            if query_start_loc is None and self.drafter is not None:
+                query_start_loc = self.drafter.verify_query_start_loc(ctx)
+            if query_start_loc is not None:
+                if not self.sampling_backend.supports_packed_verify:
                     raise ValueError(
-                        "packed decode requires the greedy sampling backend"
+                        "packed decode requires a sampling backend with packed "
+                        "verification (greedy or triton)"
                     )
-                packed_kwargs["query_start_loc"] = ctx.decode_query_indptr
+                packed_kwargs["query_start_loc"] = query_start_loc
             output_tokens, accept_lengths = self.sampling_backend.verify(
                 logits_output,
                 sampling_info,

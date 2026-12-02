@@ -40,8 +40,8 @@ tail costs more target compute than it returns. Each round:
 3. Plan (device, inside the graph). The capacity's extra rows go to the
    most confident slots of the batch; a request keeps a prefix of its
    window. The target's token-wise layers run on the packed rows
-   (``execution/packed_decode.py``), the logits return to the native
-   layout, and verify cuts each request's accepted length at the rows it
+   (``execution/packed_decode.py``), and verify samples only those rows
+   (``packed_query_start_loc``), accepting at most the rows each request
    computed.
 
 Only decode graphs pack; eager forwards and small batches verify the whole
@@ -135,6 +135,9 @@ class AdaptiveVerifier:
         # Per batch row: the rows this forward computes for the request
         # (anchor included), and the round's confidences for the summary.
         self.verified = torch.full((max_bs,), width, dtype=torch.int64, device=device)
+        # CSR of the rows a packed forward computed, which verify reads its
+        # packed logits by.
+        self.query_start_loc = torch.zeros(max_bs + 1, dtype=torch.int32, device=device)
         self.row_values = torch.zeros(
             (max_bs, drafts), dtype=torch.float32, device=device
         )
@@ -159,9 +162,6 @@ class AdaptiveVerifier:
         )
         # (graph batch, query tokens) -> (mean replay ms, samples).
         self.costs: dict[tuple[int, int], tuple[float, int]] = {}
-        # The native-layout logits a packed forward's rows are written into;
-        # rows it drops keep older finite values that verify never reads.
-        self._native_logits: torch.Tensor | None = None
         self._timings: deque = deque()
         self._chosen: tuple[int, int] | None = None
         # (graph batch, query tokens) -> the decision count it was last chosen at.
@@ -388,7 +388,9 @@ class AdaptiveVerifier:
         )
         counts = chosen.view(bs, self.width - 1).sum(dim=1) + 1
         self.verified[:bs].copy_(counts)
-        starts = torch.cumsum(counts, dim=0) - counts
+        ends = torch.cumsum(counts, dim=0)
+        self.query_start_loc[1 : bs + 1].copy_(ends)
+        starts = ends - counts
         request = torch.repeat_interleave(
             torch.arange(bs, device=slots.device), counts, output_size=q
         )
@@ -431,43 +433,26 @@ class AdaptiveVerifier:
             self._saved = []
 
     def unpack(self, logits_output):
-        """The packed forward's outputs on the native rows."""
+        """The packed forward's outputs as verify reads them.
+
+        Logits and next-token ids stay on the packed rows: verify reads them
+        through ``packed_query_start_loc`` and accepts at most the rows each
+        request computed. Hidden states return to the native rows.
+        """
         if self._packed is None:
             return logits_output
-        logits = logits_output.next_token_logits
-        if logits is not None:
-            native = self._packed.native_tokens
-            if (
-                self._native_logits is None
-                or self._native_logits.shape[0] < native
-                or self._native_logits.shape[1:] != logits.shape[1:]
-                or self._native_logits.dtype != logits.dtype
-            ):
-                if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError(
-                        "the native logits buffer must exist before graph capture"
-                    )
-                self._native_logits = logits.new_zeros(
-                    (self.verified.shape[0] * self.width, *logits.shape[1:])
-                )
-            out = self._native_logits[:native]
-            # Only the computed rows: a dropped row is never accepted from.
-            out.index_copy_(0, self._packed.rows, logits)
-            logits_output.next_token_logits = out
-        for name in ("next_token_ids", "hidden_states"):
-            value = getattr(logits_output, name)
-            if value is not None:
-                setattr(logits_output, name, value.index_select(0, self._fill))
+        if logits_output.hidden_states is not None:
+            logits_output.hidden_states = logits_output.hidden_states.index_select(
+                0, self._fill
+            )
         return logits_output
 
-    def cut_accepts(
-        self, accept_lengths: torch.Tensor, *, num_extends: int, bs: int
-    ) -> None:
-        """Accept at most the rows each request computed."""
+    def packed_query_start_loc(self, bs: int) -> torch.Tensor | None:
+        """The CSR of this round's packed rows, or None for a native forward."""
         if self._packed is None:
-            return
-        rows = slice(num_extends, bs)
-        accept_lengths[rows] = torch.minimum(
-            accept_lengths[rows], self.verified[rows].to(accept_lengths.dtype)
-        )
+            return None
+        return self.query_start_loc[: bs + 1]
+
+    def finish_verify(self) -> None:
+        """End the round's packed forward once verify has read it."""
         self._packed = None

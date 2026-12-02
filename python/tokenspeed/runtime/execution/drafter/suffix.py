@@ -256,6 +256,12 @@ class SuffixDrafter(BaseDrafter):
         return self.adaptive.unpack(logits_output)
 
     @override
+    def verify_query_start_loc(self, ctx: ForwardContext) -> torch.Tensor | None:
+        if self.adaptive is None:
+            return None
+        return self.adaptive.packed_query_start_loc(ctx.bs)
+
+    @override
     def rewrite_verify_outputs(
         self,
         ctx: ForwardContext,
@@ -263,9 +269,7 @@ class SuffixDrafter(BaseDrafter):
         accept_lengths: torch.Tensor,
     ) -> None:
         if self.adaptive is not None:
-            self.adaptive.cut_accepts(
-                accept_lengths, num_extends=ctx.num_extends, bs=ctx.bs
-            )
+            self.adaptive.finish_verify()
 
     @override
     def replay_decode_graph(

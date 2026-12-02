@@ -2894,6 +2894,11 @@ the native ones for every backend. A dropped row repeats its request's last
 computed row; verify accepts at most the rows a request computed, so the
 cache and state written past them are never accepted. A model opts in with
 `BaseCausalLM.supports_packed_decode` only when every mixer it runs honors
-the context field. Sampling reads native-layout logits: the computed rows
-are written into a persistent native buffer whose dropped rows keep older
-finite values.
+the context field. Verify reads the logits on the packed rows, through the
+`[bs + 1]` CSR of the rows each request computed
+(`ModelDrafter.verify_query_start_loc`), the contract DSpark's varlen
+decode already uses; each packed row draws with its native row's
+`(seed, position)` key and a grammar mask row of its window position, and
+acceptance stops at the request's computed rows. Only backends with
+`supports_packed_verify` take it, so the server requires
+`--sampling-backend triton`.

@@ -2324,6 +2324,17 @@ class ServerArgs:
                     "capacity from this GPU's measured costs; it requires one GPU "
                     "(no tensor, data or pipeline parallelism) and no --dp-sampling"
                 )
+            if self.sampling_backend != "triton":
+                raise ValueError(
+                    "--suffix-decoding-adaptive-verification verifies only the rows "
+                    "a packed forward computes; it requires --sampling-backend "
+                    f"triton, got {self.sampling_backend}"
+                )
+            if self.enable_output_logprobs or self.enable_output_cumulative_probs:
+                raise ValueError(
+                    "--suffix-decoding-adaptive-verification keeps verify logits on "
+                    "the packed rows; it cannot output logprobs or cumulative probs"
+                )
         corpus = self.suffix_decoding_corpus_tokens
         if type(corpus) is not int or (
             corpus != 0 and (corpus < 1024 or corpus & (corpus - 1))

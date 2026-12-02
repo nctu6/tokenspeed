@@ -119,19 +119,20 @@ def test_a_packed_forward_verifies_the_most_confident_prefixes():
     assert torch.equal(ib.input_ids_buf[:8], native)
     assert v.verified[:2].tolist() == [3, 2]
     ids = torch.arange(5, dtype=torch.int32)
+    hidden = torch.arange(5, dtype=torch.float32)[:, None]
     out = v.unpack(
         SimpleNamespace(
-            next_token_logits=logits, next_token_ids=ids, hidden_states=None
+            next_token_logits=logits, next_token_ids=ids, hidden_states=hidden
         )
     )
-    # Computed rows land at their native rows; dropped rows (row 0 column 3,
-    # row 1 columns 2-3) keep the buffer's older values.
-    assert out.next_token_logits.flatten().tolist() == [0, 1, 2, 0, 3, 4, 0, 0]
-    # Token ids are small: a dropped row reads its request's last row.
-    assert out.next_token_ids.tolist() == [0, 1, 2, 2, 3, 4, 4, 4]
-    accepts = torch.tensor([4, 4], dtype=torch.int32)
-    v.cut_accepts(accepts, num_extends=0, bs=2)
-    assert accepts.tolist() == [3, 2]
+    # Verify reads the logits and ids on the packed rows, by the CSR.
+    assert out.next_token_logits is logits and out.next_token_ids is ids
+    assert v.packed_query_start_loc(2).tolist() == [0, 3, 5]
+    # Hidden states return to the native rows; a dropped row reads its
+    # request's last computed row.
+    assert out.hidden_states.flatten().tolist() == [0, 1, 2, 2, 3, 4, 4, 4]
+    v.finish_verify()
+    assert v.packed_query_start_loc(2) is None
 
 
 def test_native_forwards_keep_the_whole_window():
@@ -153,9 +154,7 @@ def test_native_forwards_keep_the_whole_window():
     with v.target_forward(ctx, ib, slots=torch.tensor([1, 2]), padding_index=PADDING):
         assert ctx.packed_decode is None
     assert v.verified[:2].tolist() == [WIDTH, WIDTH]
-    accepts = torch.tensor([4, 3], dtype=torch.int32)
-    v.cut_accepts(accepts, num_extends=0, bs=2)
-    assert accepts.tolist() == [4, 3]
+    assert v.packed_query_start_loc(2) is None
 
 
 def test_budget_tries_each_graph_once_then_maximizes_tokens_per_ms():

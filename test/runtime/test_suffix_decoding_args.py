@@ -64,6 +64,21 @@ def test_other_algorithms_have_no_suffix_config():
             dict(suffix_decoding_adaptive_verification=True, enforce_eager=True),
             "enforce-eager",
         ),
+        (
+            dict(
+                suffix_decoding_adaptive_verification=True,
+                sampling_backend="flashinfer",
+            ),
+            "requires --sampling-backend triton",
+        ),
+        (
+            dict(
+                suffix_decoding_adaptive_verification=True,
+                sampling_backend="triton",
+                enable_output_logprobs=True,
+            ),
+            "logprobs",
+        ),
     ],
 )
 def test_refusals(overrides, message):
@@ -91,6 +106,7 @@ def test_adaptive_verification_reads_the_vllm_key_and_needs_suffix():
         speculative_config=json.dumps(
             {"method": "suffix", "enable_adaptive_verification": True}
         ),
+        sampling_backend="triton",
     )
     assert SuffixDecodingConfig.from_server_args(args).adaptive_verification
     with pytest.raises(ValueError, match="requires --speculative-algorithm SUFFIX"):

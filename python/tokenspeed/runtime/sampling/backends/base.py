@@ -821,6 +821,9 @@ class SamplingBackend(ABC):
 
     # Backends whose verify() takes draft trees (tree=TreeVerifyBatch).
     supports_tree_verify: bool = False
+    # Backends whose verify() takes packed logits (query_start_loc=, the
+    # [bs + 1] CSR of the rows each request computed).
+    supports_packed_verify: bool = False
 
     @abstractmethod
     def sample(
