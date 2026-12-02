@@ -281,6 +281,30 @@ def test_corpus_drafts_follow_the_majority_continuation(device):
     assert suffix.rows["match"][0] == 2
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda)])
+def test_corpus_chains_score_by_path_probability(device):
+    suffix = Suffix(device, corpus_tokens=1024)
+    # Three responses after "6 8 9", then two after "7 8 9" that split at
+    # their third token (the last one is the newest).
+    stored = [
+        ([6, 8], [20, 21, 22, 23]),
+        ([6, 8], [20, 21, 22, 23]),
+        ([6, 8], [20, 21, 22, 23]),
+        ([7, 8], [30, 31, 32, 33]),
+        ([7, 8], [30, 31, 34, 35]),
+    ]
+    for slot, (prompt, reply) in enumerate(stored):
+        _prefill(suffix, slot, prompt, 9)
+        suffix.stopped[slot] = True
+        _decode(suffix, slot, [9, 0, 0, 0, 0], reply)
+    window = _prefill(suffix, 5, [5, 7, 8], 9)
+    # Matching "7 8 9" (2 occurrences) scores (2 + 2 + 1 + 1) / 2 = 3; matching
+    # "8 9" (5 occurrences, 3 agreeing) scores 4 * 3 / 5 = 2.4. Summed per-step
+    # vote shares would rank them the other way (3.5 against 3.6).
+    assert window[0].tolist() == [9, 30, 31, 34, 35]
+    assert suffix.rows["match"][0] == 3
+
+
 def test_padding_rows_write_nothing():
     suffix = Suffix("cpu", corpus_tokens=1024)
     per_slot = [suffix.history, suffix.response_start, suffix.ingested]

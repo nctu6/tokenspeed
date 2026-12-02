@@ -102,9 +102,10 @@ last 2 tokens. Each bucket keeps 8 ways, one per recent document
 A probe yields at most 16 candidates; each is verified backwards against
 the request, so collisions and overwritten entries drop out. Corpus
 candidates of match length at least 2 vote token by token on the draft
-(most votes, newest on ties; integer vote-share score, longer match on
-ties), and the corpus draft replaces the own-history draft only when its
-match is longer.
+(most votes, newest on ties). A chain scores its summed path probability,
+every step's winning votes over the first step's voters, as in the
+SuffixDecoding paper; the best score wins, the longer match on ties. The
+corpus draft replaces the own-history draft only when its match is longer.
 
 Results do not depend on program order: cross-program writes are
 `atomic_max` updates, and ring spans and document numbers follow row order

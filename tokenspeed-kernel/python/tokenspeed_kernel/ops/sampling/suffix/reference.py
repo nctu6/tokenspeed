@@ -142,11 +142,13 @@ def _vote(
 
     Step by step, the occurrences agreeing with the draft so far vote for
     their next token; the most votes win, the newest occurrence on ties. The
-    score sums each step's vote share in 1/65536 units.
+    score is the chain's summed path probability (each step's winning votes
+    over the occurrences voting at the first step) in 1/65536 units.
     """
     corpus_size = len(corpus)
     agreeing = list(entries)
-    score, chain = 0, []
+    votes_total, chain = 0, []
+    first_voters = 0
     for step in range(steps):
         following = {
             e: corpus[(e + 1 + step) % corpus_size]
@@ -162,10 +164,11 @@ def _vote(
         top = max(votes.values())
         winner = max(e for e, v in votes.items() if v == top)
         choice = following[winner]
-        score += top * 65536 // len(following)
+        votes_total += top
+        first_voters = first_voters or len(following)
         chain.append(choice)
         agreeing = [e for e, tok in following.items() if tok == choice]
-    return score, chain
+    return votes_total * 65536 // max(first_voters, 1), chain
 
 
 def torch_suffix_propose(

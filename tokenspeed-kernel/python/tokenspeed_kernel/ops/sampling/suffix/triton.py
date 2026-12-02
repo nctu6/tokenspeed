@@ -298,36 +298,46 @@ def _suffix_propose_kernel(
         # Frequency vote: for each candidate match length L, the candidates
         # matching at least L tokens choose the draft token by token (most
         # votes, then the newest occurrence) among those agreeing so far. A
-        # chain scores the sum of its vote shares in 1/65536 units; the best
-        # score wins, the longer L on ties.
-        corpus_length = 0
-        corpus_score = -1
+        # chain scores its summed path probability, the winning votes of
+        # every step over the first step's voters, in 1/65536 units; the
+        # best score wins, the longer L on ties.
+        corpus_length = own_length * 0
         corpus_draft = tokens
-        for candidate in tl.static_range(2 * WAYS):
-            min_length = tl.sum(tl.where(lanes == candidate, matched, 0), axis=0)
-            agreeing = (matched >= min_length) & (min_length > 0)
-            score = 0
-            chain = tl.full([WIDTH_PAD], 0, tl.int32) + newest
-            for step in tl.static_range(1, DRAFT_WIDTH):
-                token = tl.max(tl.where(columns[None, :] == step, follow_tokens, -1), 1)
-                voting = agreeing & (token >= 0)
-                same = (token[:, None] == token[None, :]) & voting[None, :]
-                votes = tl.where(voting, tl.sum(same.to(tl.int32), 1), 0)
-                voters = tl.sum(voting.to(tl.int32), 0)
-                top = tl.max(votes, 0)
-                won = voting & (votes == top)
-                winner = tl.max(tl.where(won, entry, -1), 0)
-                choice = tl.max(tl.where(won & (entry == winner), token, -1), 0)
-                score += tl.where(voters > 0, top * 65536 // tl.maximum(voters, 1), 0)
-                chain = tl.where((columns == step) & (voters > 0), choice, chain)
-                agreeing = agreeing & (token == choice)
-            better = (min_length > 0) & (
-                (score > corpus_score)
-                | ((score == corpus_score) & (min_length > corpus_length))
-            )
-            corpus_score = tl.where(better, score, corpus_score)
-            corpus_length = tl.where(better, min_length, corpus_length)
-            corpus_draft = tl.where(better, chain, corpus_draft)
+        # Only a candidate longer than the own match can win: most rows skip
+        # the vote.
+        if tl.max(matched, axis=0) > own_length:
+            corpus_score = corpus_length - 1
+            for candidate in tl.static_range(2 * WAYS):
+                min_length = tl.sum(tl.where(lanes == candidate, matched, 0), axis=0)
+                agreeing = (matched >= min_length) & (min_length > 0)
+                votes_total = 0
+                first_voters = 0
+                chain = tl.full([WIDTH_PAD], 0, tl.int32) + newest
+                for step in tl.static_range(1, DRAFT_WIDTH):
+                    token = tl.max(
+                        tl.where(columns[None, :] == step, follow_tokens, -1), 1
+                    )
+                    voting = agreeing & (token >= 0)
+                    same = (token[:, None] == token[None, :]) & voting[None, :]
+                    votes = tl.where(voting, tl.sum(same.to(tl.int32), 1), 0)
+                    voters = tl.sum(voting.to(tl.int32), 0)
+                    top = tl.max(votes, 0)
+                    won = voting & (votes == top)
+                    winner = tl.max(tl.where(won, entry, -1), 0)
+                    choice = tl.max(tl.where(won & (entry == winner), token, -1), 0)
+                    votes_total += tl.where(voters > 0, top, 0)
+                    if step == 1:
+                        first_voters = voters
+                    chain = tl.where((columns == step) & (voters > 0), choice, chain)
+                    agreeing = agreeing & (token == choice)
+                score = votes_total * 65536 // tl.maximum(first_voters, 1)
+                better = (min_length > 0) & (
+                    (score > corpus_score)
+                    | ((score == corpus_score) & (min_length > corpus_length))
+                )
+                corpus_score = tl.where(better, score, corpus_score)
+                corpus_length = tl.where(better, min_length, corpus_length)
+                corpus_draft = tl.where(better, chain, corpus_draft)
         # Own history wins ties: its occurrence belongs to this request.
         use_corpus = corpus_length > own_length
         tokens = tl.where(use_corpus, corpus_draft, tokens)
