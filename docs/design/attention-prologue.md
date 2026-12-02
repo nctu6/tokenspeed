@@ -289,7 +289,9 @@ every row of the forward has its slot. A forward wider than the buffer never
 replays a graph, so it gets a fresh padded tensor containing both the extend and decode
 rows.
 Padding costs only the masked programs of the tile past the real tokens. Core
-attention stays the eager break (`PagedAttention.attend`). A model that overlaps
+attention stays the eager break (`PagedAttention.attend`), unless the backend
+prepared the forward at a captured prefill shape and runs it inline
+(`unified_path.md`, "Full attention inside the prefill graph"). A model that overlaps
 work on an auxiliary stream runs `prologue` inside its fork scope and calls
 `attend` after the join, so the norm and the store hide under the branch:
 Inkling's QK norm sat there before the refactor, and moving it after the join

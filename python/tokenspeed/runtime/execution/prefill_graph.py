@@ -39,7 +39,8 @@ it captures the whole step), prefill & captured replays here (:meth:`can_run`
 Ordinary captures keep attention at eager breaks (see
 :mod:`tokenspeed.runtime.execution.breakable_cuda_graph`) and reuse the
 token-shaped segments across batch sizes. Inline captures include compatible
-KDA at a fitting request capacity; full attention keeps its breaks. Mixed batches,
+KDA (or, in an all-MHA model, full attention) at a fitting request capacity; a hybrid
+model's full attention keeps its breaks. Mixed batches,
 request counts beyond captured capacity, layerwise transfer and DP retain
 the ordinary route, subject to its admission rules. Both routes finish with
 the model's eager logits tail.

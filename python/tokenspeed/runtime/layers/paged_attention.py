@@ -274,7 +274,6 @@ class PagedAttention(nn.Module):
         output = self.attend(q, k, v, ctx, **kwargs)
         return output if packed is None else packed.gather(output)
 
-    @break_point
     def attend(
         self,
         q: torch.Tensor,
@@ -283,10 +282,45 @@ class PagedAttention(nn.Module):
         ctx: ForwardContext,
         **kwargs,
     ) -> torch.Tensor:
-        """Core attention over prepared inputs, the eager break: the prologue's
-        query and, for a forward that is not a decode, its returned key and
-        value rows. A model that runs :meth:`prologue` inside its own stream
-        scope calls this afterwards."""
+        """Core attention over prepared inputs: the prologue's query and, for
+        a forward that is not a decode, its returned key and value rows. A
+        model that runs :meth:`prologue` inside its own stream scope calls
+        this afterwards.
+
+        It is an eager break of a prefill graph, unless the backend prepared
+        this forward's metadata at a captured shape's fixed addresses and
+        runs the layer's attention there (capacity prefill): then the graph
+        records it inline."""
+        mode = ctx.forward_mode
+        if (
+            mode is not None
+            and mode.is_extend()
+            and ctx.attn_backend.runs_attention_inline(
+                self, sinks=kwargs.get("sinks") is not None
+            )
+        ):
+            return self._attend(q, k, v, ctx, **kwargs)
+        return self._attend_at_break(q, k, v, ctx, **kwargs)
+
+    @break_point
+    def _attend_at_break(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        ctx: ForwardContext,
+        **kwargs,
+    ) -> torch.Tensor:
+        return self._attend(q, k, v, ctx, **kwargs)
+
+    def _attend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        ctx: ForwardContext,
+        **kwargs,
+    ) -> torch.Tensor:
         if k is not None:
             k = k.view(-1, self.tp_k_head_num, self.qk_head_dim)
             v = v.view(-1, self.tp_v_head_num, self.v_head_dim)

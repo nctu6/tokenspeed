@@ -2224,12 +2224,37 @@ live metadata.
 
 For retained shapes, the hybrid wrapper can omit the KDA attention break and
 capture neighboring projections, KDA kernels, and post-attention compute together.
-Full-attention layers keep their breaks. Before execution, the common preparation
+A hybrid model's full-attention layers keep their breaks. Before execution, the common preparation
 step validates live lengths and refreshes boundaries, convolution maps and
 state-block indices. All KDA layers read this same storage. Token lengths may
 vary within the bucket; live request counts may fill part of a capture. Output
 padding is cleared by the recurrent forward, replacing the attention break's
 handoff copy and tail scrub when the layer is captured.
+
+### Full attention inside the prefill graph
+
+A model whose attention is all paged MHA (the `CacheGroupRouter` over `mha`
+leaves) captures its full-attention layers inline too, at the same (token
+capacity, request capacity) shapes. The prologue has already written the new
+K/V when core attention runs, so one cached-KV extend kernel serves a prefill
+with or without a cached prefix. The leaf keeps one fixed-address copy of its
+extend metadata per captured shape (`MHAExtendMetadata.capacity`): every
+request slot of the shape, an unused one with no query rows and an empty
+cache, and the token capacity as the query bound. `prepare_prefill_metadata`
+copies the live metadata into it before each use, the same seam the recurrent
+backends use; an uncaptured shape keeps the live metadata and its breaks. The
+kernel reads every per-request bound on the device and sizes its launch only
+from the token capacity (`mha_extend_with_kvcache_capturable` names such
+kernels; the Triton one skips tiles past a request's rows), and rows past the
+live tokens come back zero, as an eager break's handoff leaves them. Whether a
+layer runs inline is decided where its break would be
+(`AttentionBackend.runs_attention_inline`, asked by `PagedAttention.attend` and
+the router's `forward`), so a forward over live metadata still breaks there.
+Only pure target extends over a dense cache of the query dtype are admitted:
+drafts (whose extends can carry the target's MIXED rows), FP8 and MXFP8
+caches, PD layerwise transfer and KV offloading keep their breaks. A captured
+prefix and a fresh prefill can therefore round differently from the eager
+fresh-prefill kernel (FA4 on SM120), within the attention numerics contract.
 
 The ordinary outer capture is retained for mixed batches and other request
 counts beyond captured capacity. All variants share the outer pool and execute serially, as existing

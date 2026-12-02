@@ -30,6 +30,7 @@ from tokenspeed_kernel.ops.attention.mha import (
     mha_decode_takes_schedule,
     mha_decode_with_kvcache,
     mha_extend_with_kvcache,
+    mha_extend_with_kvcache_capturable,
     mha_plan,
     mha_prefill,
 )
@@ -117,6 +118,10 @@ class MHAExtendMetadata:
     max_extend_prefix_len: int = 0
     # FlashInfer FA2 plan cache: lifecycle = one forward (cleared next init).
     plan_cache: dict = field(default_factory=dict)
+    # A captured prefill shape's fixed-address storage (capacity prefill):
+    # every request slot of the shape, an unused one with no query rows, and
+    # max_extend_seq_len the shape's token capacity.
+    capacity: bool = False
 
 
 @dataclass(kw_only=True)
@@ -207,6 +212,14 @@ class MHAAttnBackend(PagedAttentionBackend):
         self.decode_schedule_buf: torch.Tensor | None = None
         self._schedule_stale = True
         self._layer_reads_schedule: dict[tuple[int, int], bool] = {}
+        # Capacity prefill: the extend metadata init_forward_metadata built
+        # for this forward, each captured (token capacity, requests) shape's
+        # fixed-address copy of it, the pool those were captured against, and
+        # which layer configurations' extend kernel a graph can record.
+        self._live_extend_metadata: MHAExtendMetadata | None = None
+        self._capacity_extend: dict[tuple[int, int], MHAExtendMetadata] = {}
+        self._capacity_pool: CachePool | None = None
+        self._extend_capturable: dict[tuple[int, bool, bool, bool], bool] = {}
 
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         super()._publish_cache_pool(cache_pool)
@@ -214,6 +227,10 @@ class MHAAttnBackend(PagedAttentionBackend):
         self.forward_extend_metadata = None
         self.mixed_decode_metadata = None
         self.decode_schedule_buf = None
+        self._live_extend_metadata = None
+        # Captured shapes belong to the old pool's graphs.
+        self._capacity_extend = {}
+        self._capacity_pool = None
 
     def init_cuda_graph_state(self, max_bs: int) -> None:
         super().init_cuda_graph_state(max_bs)
@@ -379,6 +396,158 @@ class MHAAttnBackend(PagedAttentionBackend):
                 extend_prefix_lens_cpu[:num_extends].max().item()
             ),
             plan_cache={},
+        )
+        self._live_extend_metadata = self.forward_extend_metadata
+
+    # ------------------------------------------------------------------
+    # Capacity prefill (docs/design/unified_path.md, "Full attention inside
+    # the prefill graph")
+    # ------------------------------------------------------------------
+
+    def _extend_kernel_capturable(
+        self, head_dim: int, window_left: int, logit_cap: float, sinks: bool
+    ) -> bool:
+        key = (head_dim, window_left >= 0, logit_cap != 0.0, sinks)
+        capturable = self._extend_capturable.get(key)
+        if capturable is None:
+            capturable = mha_extend_with_kvcache_capturable(
+                q_dtype=self.qkv_dtype,
+                kv_dtype=self.kv_cache_dtype,
+                head_dim=head_dim,
+                page_size=self.kernel_page_size,
+                is_causal=True,
+                logit_cap=key[2],
+                sinks=sinks,
+                sliding_window=key[1],
+                solution=self.kernel_solution,
+            )
+            self._extend_capturable[key] = capturable
+        return capturable
+
+    def admits_prefill_graph(
+        self, token_capacity: int, bs: int, forward_mode: ForwardMode
+    ) -> bool:
+        # Pure target extends over a dense cache of the query dtype: FP8
+        # caches add scale planes and query casts, and a draft's extend can
+        # carry the target's MIXED rows.
+        del token_capacity, bs
+        return (
+            forward_mode.is_extend()
+            and not self.is_draft
+            and self.step_counter is None
+            and not self.is_mxfp8
+            and not self.is_fp8
+            and self._extend_kernel_capturable(self.head_dim, -1, 0.0, False)
+        )
+
+    def prepare_prefill_metadata(
+        self, token_capacity: int, bs: int, forward_mode: ForwardMode, *, capture: bool
+    ) -> bool:
+        if not self.admits_prefill_graph(token_capacity, bs, forward_mode):
+            return False
+        if (
+            self._capacity_pool is not None
+            and self._capacity_pool is not self.cache_pool
+        ):
+            raise RuntimeError("cache pool changed without graph release/recapture")
+        key = (token_capacity, bs)
+        target = self._capacity_extend.get(key)
+        if target is None and not capture:
+            # An uncaptured shape keeps its live metadata and eager breaks.
+            return True
+        source = self._live_extend_metadata
+        if source is None:
+            raise RuntimeError("prepare_prefill_metadata before init_forward_metadata")
+        live_bs = source.seq_lens.shape[0]
+        if live_bs > bs or source.cu_extend_seq_lens_cpu[-1] > token_capacity:
+            raise ValueError(
+                f"a ({source.cu_extend_seq_lens_cpu[-1]} tokens, {live_bs} requests) "
+                f"extend exceeds the ({token_capacity}, {bs}) capacity"
+            )
+        if target is None:
+            # Only startup capture grows retained storage.
+            target = self._allocate_capacity_extend(token_capacity, bs, source)
+            self._capacity_extend[key] = target
+            self._capacity_pool = self.cache_pool
+        self._refresh_capacity_extend(target, source)
+        self.forward_extend_metadata = target
+        return True
+
+    def _allocate_capacity_extend(
+        self, token_capacity: int, bs: int, source: MHAExtendMetadata
+    ) -> MHAExtendMetadata:
+        def rows(tensor: torch.Tensor, n: int) -> torch.Tensor:
+            return tensor.new_zeros((n, *tensor.shape[1:]))
+
+        return MHAExtendMetadata(
+            page_table=rows(source.page_table, bs),
+            seq_lens=rows(source.seq_lens, bs),
+            extend_seq_lens=rows(source.extend_seq_lens, bs),
+            cu_extend_seq_lens=rows(source.cu_extend_seq_lens, bs + 1),
+            cu_seqlens_kv=rows(source.cu_seqlens_kv, bs + 1),
+            extend_prefix_lens=rows(source.extend_prefix_lens, bs),
+            extend_seq_lens_cpu=[],
+            cu_extend_seq_lens_cpu=[0],
+            cache_seqlens_cpu=[],
+            max_extend_seq_len=token_capacity,
+            # The kernel bounds its key loop by each request's own length;
+            # this bound only sizes work, so the context limit serves all.
+            max_seqlen_k=self.max_context_len,
+            is_mixed=False,
+            capacity=True,
+        )
+
+    def _refresh_capacity_extend(
+        self, target: MHAExtendMetadata, source: MHAExtendMetadata
+    ) -> None:
+        """Copy this forward's live metadata into a shape's storage, in place.
+
+        Unused request slots get no query rows and an empty cache, so the
+        captured kernel skips them; the host mirrors describe the live
+        requests for host-side readers outside the graph.
+        """
+        live_bs = source.seq_lens.shape[0]
+        for dst, src in (
+            (target.page_table, source.page_table),
+            (target.seq_lens, source.seq_lens),
+            (target.extend_seq_lens, source.extend_seq_lens),
+            (target.extend_prefix_lens, source.extend_prefix_lens),
+        ):
+            dst[:live_bs].copy_(src)
+            dst[live_bs:].zero_()
+        for dst, src in (
+            (target.cu_extend_seq_lens, source.cu_extend_seq_lens),
+            (target.cu_seqlens_kv, source.cu_seqlens_kv),
+        ):
+            dst[: live_bs + 1].copy_(src)
+            if dst.shape[0] > live_bs + 1:
+                dst[live_bs + 1 :].copy_(
+                    src[live_bs:].expand(dst.shape[0] - live_bs - 1)
+                )
+        target.extend_seq_lens_cpu = source.extend_seq_lens_cpu
+        target.cu_extend_seq_lens_cpu = source.cu_extend_seq_lens_cpu
+        target.cache_seqlens_cpu = source.cache_seqlens_cpu
+        target.max_extend_prefix_len = source.max_extend_prefix_len
+        target.plan_cache = {}
+
+    @property
+    def prefill_metadata_is_capture_ready(self) -> bool:
+        metadata = self.forward_extend_metadata
+        return (
+            metadata is not None
+            and metadata.capacity
+            and self.mixed_decode_metadata is None
+        )
+
+    def runs_attention_inline(self, layer: PagedAttention, *, sinks: bool) -> bool:
+        return (
+            self.prefill_metadata_is_capture_ready
+            and self._extend_kernel_capturable(
+                int(layer.qk_head_dim),
+                int(layer.sliding_window_size),
+                float(layer.logit_cap),
+                sinks,
+            )
         )
 
     def _decode_views(self, bs: int) -> MHADecodeMetadata:
@@ -765,6 +934,10 @@ class MHAAttnBackend(PagedAttentionBackend):
 
         metadata = self.forward_extend_metadata
         sinks = kwargs.get("sinks")
+        if metadata.capacity:
+            return self._forward_extend_capacity(
+                q, layer, token_to_kv_pool, metadata, sinks
+            )
         decode = self.mixed_decode_metadata
         if decode is not None:
             # MIXED: extend tokens first, then each decode request's
@@ -832,6 +1005,46 @@ class MHAAttnBackend(PagedAttentionBackend):
             skip_softmax_threshold=self.skip_softmax_threshold,
             solution=self.kernel_solution,
         )
+        return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+    def _forward_extend_capacity(
+        self,
+        q: torch.Tensor,
+        layer: PagedAttention,
+        token_to_kv_pool,
+        metadata: MHAExtendMetadata,
+        sinks: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """A captured shape's extend: one cached-KV kernel over every row the
+        forward carries, read through the shape's fixed-address metadata.
+
+        No host value of this forward enters the launch: the prologue already
+        wrote the new K/V, every bound is on the device, and the grid comes
+        from the token capacity. Rows past the live tokens belong to no
+        request; they come back zero, as an eager break's handoff leaves
+        them.
+        """
+        k_cache, v_cache = self._get_kv_cache(layer, token_to_kv_pool)
+        output = mha_extend_with_kvcache(
+            q=q,
+            cu_seqlens_q=metadata.cu_extend_seq_lens,
+            cu_seqlens_kv=metadata.cu_seqlens_kv,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=metadata.page_table,
+            cache_seqlens=metadata.seq_lens,
+            max_seqlen_q=metadata.max_extend_seq_len,
+            max_seqlen_k=metadata.max_seqlen_k,
+            is_causal=True,
+            window_left=layer.sliding_window_size,
+            logit_cap=layer.logit_cap,
+            softmax_scale=layer.scaling,
+            sinks=sinks,
+            solution=self.kernel_solution,
+        )
+        rows = torch.arange(output.shape[0], device=output.device)
+        live = (rows < metadata.cu_extend_seq_lens[-1])[:, None, None]
+        output = torch.where(live, output, output.new_zeros(()))
         return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def _forward_extend(

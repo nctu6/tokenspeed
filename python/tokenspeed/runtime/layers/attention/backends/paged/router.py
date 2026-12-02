@@ -772,6 +772,47 @@ class CacheGroupRouter(AttentionBackend):
             )
             leaf.set_request_slots(req_pool_indices[:bs])
 
+    # ------------------------------------------------------------------
+    # Capacity prefill: attention inside a prefill graph when every leaf can
+    # run it there (docs/design/unified_path.md)
+    # ------------------------------------------------------------------
+
+    def admits_prefill_graph(
+        self, token_capacity: int, bs: int, forward_mode: ForwardMode
+    ) -> bool:
+        return (
+            self.step_counter is None
+            and self._offload_adapter is None
+            and all(
+                leaf.admits_prefill_graph(token_capacity, bs, forward_mode)
+                for leaf in self.leaves.values()
+            )
+        )
+
+    def prepare_prefill_metadata(
+        self, token_capacity: int, bs: int, forward_mode: ForwardMode, *, capture: bool
+    ) -> bool:
+        if not self.admits_prefill_graph(token_capacity, bs, forward_mode):
+            return False
+        for leaf in self.leaves.values():
+            if not leaf.prepare_prefill_metadata(
+                token_capacity, bs, forward_mode, capture=capture
+            ):
+                raise RuntimeError(
+                    f"{type(leaf).__name__} admitted ({token_capacity}, {bs}) and "
+                    "then refused to prepare it"
+                )
+        return True
+
+    @property
+    def prefill_metadata_is_capture_ready(self) -> bool:
+        return all(
+            leaf.prefill_metadata_is_capture_ready for leaf in self.leaves.values()
+        )
+
+    def runs_attention_inline(self, layer: PagedAttention, *, sinks: bool) -> bool:
+        return self._leaf_for(layer).runs_attention_inline(layer, sinks=sinks)
+
     def refresh_decode_metadata(
         self,
         bs: int,
@@ -1034,8 +1075,33 @@ class CacheGroupRouter(AttentionBackend):
     def query_dtype(self, layer, forward_mode, activation):
         return self._leaf_for(layer).query_dtype(layer, forward_mode, activation)
 
-    @break_point
     def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: PagedAttention,
+        token_to_kv_pool: CachePool,
+        forward_mode: ForwardMode,
+        bs: int,
+        save_kv_cache: bool,
+        record_kv_cache: bool | None = None,
+        **kwargs,
+    ):
+        """One layer's attention: an eager break of a prefill graph, unless
+        the layer's leaf runs it inside the graph (capacity prefill)."""
+        args = (q, k, v, layer, token_to_kv_pool, forward_mode, bs, save_kv_cache)
+        if forward_mode.is_extend() and self.runs_attention_inline(
+            layer, sinks=kwargs.get("sinks") is not None
+        ):
+            return self._forward(*args, record_kv_cache=record_kv_cache, **kwargs)
+        return self._forward_at_break(*args, record_kv_cache=record_kv_cache, **kwargs)
+
+    @break_point
+    def _forward_at_break(self, *args, **kwargs):
+        return self._forward(*args, **kwargs)
+
+    def _forward(
         self,
         q: torch.Tensor,
         k: torch.Tensor,

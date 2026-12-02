@@ -89,6 +89,10 @@ def _fwd_kernel(
 
     cur_seq_extend_start_idx = tl.load(cu_seqlens_q + cur_seq)
     cur_seq_len_extend = tl.load(cu_seqlens_q + cur_seq + 1) - cur_seq_extend_start_idx
+    # A tile past this request's query rows has nothing to store; a launch
+    # sized from a token capacity (a captured prefill) carries many of them.
+    if cur_block_m * BLOCK_M >= cur_seq_len_extend:
+        return
     if HAS_KV_CACHE:
         cur_seq_len = tl.load(cache_seqlens + cur_seq)
     else:

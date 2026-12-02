@@ -434,6 +434,14 @@ class AttentionBackend(CachePoolBinding, ABC):
         """Whether the current execution metadata supports a captured forward."""
         return False
 
+    def runs_attention_inline(self, layer, *, sinks: bool) -> bool:
+        """Whether a paged attention layer's core attention runs inside the
+        graph being recorded instead of at its eager break
+        (``PagedAttention.attend``). Backends that do not prepare capacity
+        metadata for that layer keep the break."""
+        del layer, sinks
+        return False
+
     def admits_prefill_graph(
         self, token_capacity: int, bs: int, forward_mode: ForwardMode
     ) -> bool:

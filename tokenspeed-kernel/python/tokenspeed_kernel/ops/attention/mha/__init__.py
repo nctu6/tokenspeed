@@ -460,6 +460,69 @@ def mha_extend_with_kvcache(
         return kernel(**call_kwargs)
 
 
+# Extend kernels that read every per-request bound (query and cache lengths,
+# page table) from the device and size their launch only from tensor shapes and
+# ``max_seqlen_q``: a CUDA graph can record one at a token capacity and replay
+# it for any lengths within it.
+_CAPTURABLE_EXTEND_KERNELS = frozenset({"triton_mha_extend_with_kvcache"})
+
+
+def mha_extend_with_kvcache_capturable(
+    *,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    head_dim: int,
+    page_size: int,
+    is_causal: bool,
+    logit_cap: bool,
+    sinks: bool,
+    sliding_window: bool,
+    solution: str | None,
+) -> bool:
+    """Whether the kernel ``mha_extend_with_kvcache`` selects for these
+    operands can be captured at a token capacity.
+
+    Args:
+        q_dtype: Query dtype.
+        kv_dtype: Dense KV cache dtype.
+        head_dim: Query/key head dimension.
+        page_size: KV cache page size.
+        is_causal: Whether queries are a causal suffix of the cached KV.
+        logit_cap: Whether a logit soft cap is applied.
+        sinks: Whether attention sinks are passed.
+        sliding_window: Whether a sliding window is applied.
+        solution: Kernel solution the caller pins, or None.
+
+    Returns:
+        True when the selected kernel reads every per-request bound on the
+        device and sizes its launch from tensor shapes and ``max_seqlen_q``
+        only, so a graph replay at that ``max_seqlen_q`` serves any lengths
+        within it.
+    """
+    signature = format_signature(
+        q=dense_tensor_format(q_dtype),
+        k_cache=dense_tensor_format(kv_dtype),
+        v_cache=dense_tensor_format(kv_dtype),
+    )
+    traits = {
+        "head_dim": head_dim,
+        "page_size": page_size,
+        "is_causal": is_causal,
+        "logit_cap": logit_cap,
+        "return_lse": False,
+        "sinks": sinks,
+        "sliding_window": sliding_window,
+    }
+    kernel = select_kernel(
+        "attention",
+        "mha_extend_with_kvcache",
+        signature,
+        traits=traits,
+        solution=solution,
+    )
+    return kernel.name in _CAPTURABLE_EXTEND_KERNELS
+
+
 @functools.cache
 def _takes_host_meta(impl: Callable) -> bool:
     """Whether a kernel implementation declares ``host_meta``. Cached: the
@@ -944,6 +1007,7 @@ __all__ = [
     "mha_plan",
     "mha_prefill",
     "mha_extend_with_kvcache",
+    "mha_extend_with_kvcache_capturable",
     "mha_decode_with_kvcache",
     "mha_decode_schedule",
     "mha_decode_takes_schedule",

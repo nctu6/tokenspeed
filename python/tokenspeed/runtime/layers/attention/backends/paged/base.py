@@ -235,6 +235,38 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         """Allocate static buffers the breakable prefill graphs bake; most
         leaves keep attention eager at the break points and need none."""
 
+    # Capacity prefill (attention inside a prefill graph, docs/design/
+    # unified_path.md): the router asks every leaf; a leaf that does not opt
+    # in keeps its layers at their eager breaks.
+
+    def admits_prefill_graph(
+        self, token_capacity: int, bs: int, forward_mode: ForwardMode
+    ) -> bool:
+        """Whether a prefill graph of this shape can run this leaf's
+        attention inside it. Reads no forward context and changes nothing."""
+        del token_capacity, bs, forward_mode
+        return False
+
+    def prepare_prefill_metadata(
+        self, token_capacity: int, bs: int, forward_mode: ForwardMode, *, capture: bool
+    ) -> bool:
+        """Move this forward's metadata to a shape's fixed-address storage
+        when it has some (``capture`` creates it); same answer as
+        :meth:`admits_prefill_graph`."""
+        del capture
+        return self.admits_prefill_graph(token_capacity, bs, forward_mode)
+
+    @property
+    def prefill_metadata_is_capture_ready(self) -> bool:
+        """Whether this forward's metadata is a captured shape's storage."""
+        return False
+
+    def runs_attention_inline(self, layer: PagedAttention, *, sinks: bool) -> bool:
+        """Whether ``layer``'s core attention runs inside the graph being
+        recorded instead of at an eager break."""
+        del layer, sinks
+        return False
+
     @property
     def verify_floor(self) -> int:
         """Minimum per-request cache seq_len decode metadata must present.

@@ -226,3 +226,55 @@ def test_cross_read_compiles_nothing_new_across_batch_sizes():
         triton_prefill._fwd_kernel,
     ):
         sweep(1000)
+
+
+def test_extend_at_a_token_capacity_matches_the_exact_launch():
+    """A captured prefill launches the extend kernel from its token capacity,
+    with empty trailing request slots: each request's rows match the launch
+    sized to the batch, and the Triton kernel declares that capturable."""
+    from tokenspeed_kernel.ops.attention.mha import mha_extend_with_kvcache_capturable
+
+    assert mha_extend_with_kvcache_capturable(
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.bfloat16,
+        head_dim=HEAD_DIM,
+        page_size=PAGE_SIZE,
+        is_causal=True,
+        logit_cap=False,
+        sinks=False,
+        sliding_window=False,
+        solution="triton",
+    )
+    k_pages, v_pages = _cross_kv(11)
+    slots = _slots(3, 11)
+    q_lens = [37, 5, 130]
+    cache_lens = torch.tensor([400, 64, ENCODER_LEN], dtype=torch.int32, device="cuda")
+    q = _queries(sum(q_lens), 11)
+    cu = torch.tensor([0, 37, 42, 172], dtype=torch.int32, device="cuda")
+
+    def run(q, cu, cache_lens, page_table, max_seqlen_q):
+        return mha_extend_with_kvcache(
+            q=q,
+            cu_seqlens_q=cu,
+            cu_seqlens_kv=cu,
+            k_cache=k_pages,
+            v_cache=v_pages,
+            page_table=page_table,
+            cache_seqlens=cache_lens,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=ENCODER_LEN,
+            is_causal=True,
+            softmax_scale=SCALE,
+            solution="triton",
+        )
+
+    exact = run(q, cu, cache_lens, _page_table(slots), max(q_lens))
+    capacity = 512
+    q_pad = q.new_zeros((capacity, *q.shape[1:]))
+    q_pad[: q.shape[0]] = q
+    # Two unused slots: no query rows, an empty cache.
+    cu_pad = torch.cat([cu, cu[-1:].expand(2)])
+    lens_pad = torch.cat([cache_lens, cache_lens.new_zeros(2)])
+    table_pad = torch.cat([_page_table(slots), _page_table([0, 0])])
+    padded = run(q_pad, cu_pad, lens_pad, table_pad, capacity)
+    torch.testing.assert_close(padded[: q.shape[0]], exact, atol=0, rtol=0)

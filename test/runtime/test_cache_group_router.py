@@ -1809,6 +1809,8 @@ class TestPagedLeafRebindTest:
         self._check(
             MHAAttnBackend,
             [
+                "_capacity_pool",
+                "_live_extend_metadata",
                 "decode_schedule_buf",
                 "forward_decode_metadata",
                 "forward_extend_metadata",
