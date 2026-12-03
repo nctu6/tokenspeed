@@ -95,6 +95,16 @@ MIXED_BATCH_LARGE_CHUNK = 8192
 MIXED_BATCH_LARGE_CHUNK_ARCHITECTURES = frozenset(
     {"Gemma4ForConditionalGeneration", "Gemma4ForCausalLM"}
 )
+# Paged-MHA architectures whose SUFFIX-speculation rounds (verify windows
+# beside prompt chunks) run mixed by default, as vLLM's scheduler mixes
+# prefill and decode in every step; they take the 8192-token chunk.
+MIXED_BATCH_SPECULATIVE_ARCHITECTURES = frozenset(
+    {"Qwen2ForCausalLM", "Qwen2_5_VLForConditionalGeneration"}
+)
+# Speculative algorithms whose mixed rounds are validated end to end; with
+# mixed batches on, their prefill graphs capture request counts up to
+# max_num_seqs (×4 apart), since a mixed round carries every running decode.
+MIXED_BATCH_SPECULATIVE_ALGORITHMS = frozenset({"SUFFIX"})
 
 logger = get_colorful_logger(__name__)
 # Workstation Blackwell (compute capability 12.x, e.g. RTX PRO 6000, 96 GB)
@@ -1376,9 +1386,16 @@ class ServerArgs:
         validated end to end opt in. Features that reject mixed rounds
         (PD disaggregation, prefill context parallel) keep the old default,
         and so does speculative decoding, whose mixed rounds (verify windows
-        beside prompt chunks) are opt-in with --enable-mixed-batch.
+        beside prompt chunks) are opt-in with --enable-mixed-batch, except
+        MIXED_BATCH_SPECULATIVE_ALGORITHMS on
+        MIXED_BATCH_SPECULATIVE_ARCHITECTURES.
         """
-        if self.disaggregation_mode != "null" or self.speculative_algorithm:
+        if self.disaggregation_mode != "null":
+            return False
+        if (
+            self.speculative_algorithm
+            and self.speculative_algorithm not in MIXED_BATCH_SPECULATIVE_ALGORITHMS
+        ):
             return False
         attn = getattr(self.mapping, "attn", None)
         if getattr(attn, "qcp_size", 1) > 1:
@@ -1394,6 +1411,9 @@ class ServerArgs:
         except Exception:
             return False
         archs = getattr(config, "architectures", None) or []
+        if self.speculative_algorithm:
+            self._mixed_batch_chunk = MIXED_BATCH_LARGE_CHUNK
+            return any(a in MIXED_BATCH_SPECULATIVE_ARCHITECTURES for a in archs)
         self._mixed_batch_chunk = (
             MIXED_BATCH_LARGE_CHUNK
             if any(a in MIXED_BATCH_LARGE_CHUNK_ARCHITECTURES for a in archs)
@@ -1436,6 +1456,7 @@ class ServerArgs:
             self.chunked_prefill_size = 8192
         platform = current_platform()
         is_sm12x = bool(platform.is_nvidia and platform.arch_version.major == 12)
+        auto_prefill_graph_max_tokens = False
         if (
             is_sm12x
             and self.prefill_graph_max_tokens is None
@@ -1445,6 +1466,7 @@ class ServerArgs:
             and not self.is_embedding
             and self.disaggregation_mode != "decode"
         ):
+            auto_prefill_graph_max_tokens = True
             self.prefill_graph_max_tokens = min(
                 SM12X_PREFILL_GRAPH_MAX_TOKENS, self.chunked_prefill_size
             )
@@ -1487,6 +1509,31 @@ class ServerArgs:
                 # the cache is sized, so the larger ladder costs KV pages
                 # rather than headroom.
                 self.max_cudagraph_capture_size = self.max_num_seqs
+        if (
+            self.enable_mixed_batch
+            and self.speculative_algorithm in MIXED_BATCH_SPECULATIVE_ALGORITHMS
+            and self.prefill_graph_capture_batch_sizes is None
+        ):
+            # A mixed round carries every running decode: capture request
+            # counts up to the per-rank request limit.
+            limit = self.max_num_seqs // self.mapping.attn.dp_size
+            sizes = []
+            size = 4
+            while size < limit:
+                sizes.append(size)
+                size *= 4
+            self.prefill_graph_capture_batch_sizes = sizes + [limit]
+            if auto_prefill_graph_max_tokens:
+                # Every running decode's verify window rides in a mixed round:
+                # the token ladder reaches them, plus a reference prompt chunk.
+                windows = limit * self.speculative_num_draft_tokens
+                self.prefill_graph_max_tokens = min(
+                    self.chunked_prefill_size,
+                    max(
+                        self.prefill_graph_max_tokens,
+                        -(-(windows + SM12X_PREFILL_GRAPH_MAX_TOKENS) // 1024) * 1024,
+                    ),
+                )
         if self.disaggregation_decode_extra_slots is None:
             self.disaggregation_decode_extra_slots = (
                 self.max_num_seqs // self.mapping.attn.dp_size
