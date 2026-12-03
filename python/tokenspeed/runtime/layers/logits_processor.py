@@ -1300,11 +1300,11 @@ class LogitsProcessor(nn.Module):
                 lm_head, hidden_states.to(lm_head.weight.dtype), embedding_bias
             )
         cast_hidden = hidden_states.to(lm_head.weight.dtype)
-        if current_platform().is_amd:
-            return kernel_mm(cast_hidden, lm_head.weight)
-        if self._use_fused_lm_head:
+        if self._use_fused_lm_head and not current_platform().is_amd:
             return _lm_head_matmul(cast_hidden, lm_head.weight)
-        return torch.matmul(cast_hidden, lm_head.weight.T)
+        # The registry picks the LM-head GEMM per row count (cuBLAS through
+        # torch, or a specialized kernel where one was measured faster).
+        return kernel_mm(cast_hidden, lm_head.weight)
 
     def _get_logits(
         self,

@@ -110,6 +110,25 @@ CTAs and a wide one (MLP up projections, N 17920 and 37888) 0.98x, so the
 the padded 128-row tile loses, so neither takes more than 64 rows. Other
 architectures keep their existing choice; it is not measured there.
 
+## Wide dense BF16 (`triton_mm_bf16_wide`, NVIDIA SM120)
+
+Dense BF16 `mm` with 97 to 192 rows (a packed or fixed-width verify batch)
+over a weight of at least 32768 rows (MLP up projections, LM heads) selects
+`triton_mm_bf16_wide`: 64 x 128 output tiles with a 64-element K step, the row
+tiles of one weight tile on consecutive programs so they share it through L2,
+3 stages up to 128 rows and 4 past them, 4 warps. M is a runtime argument
+without specialization (two binaries, one per stage count). Traits: N a
+multiple of 128, K a multiple of 64, unit inner strides, BF16 output, a 2-D A.
+
+Measured on an RTX PRO 6000 in CUDA graphs over weights larger than L2:
+cuBLAS steps up at 129 rows (a second 128-row tile) and runs a slow LM-head
+tile at 128. Against it, the Qwen2.5-7B LM head runs 1.14x at 128 rows and
+1.05x at 160 to 192, the 1.5B one 1.07x to 1.08x at 160 to 192, and the 7B
+MLP up projection 1.09x to 1.10x at 160 to 192 (within 2% from 97 to 128).
+The 1.5B up projection (N 17920) gains nothing, and past 192 rows cuBLAS's
+256-row tiles win, so neither is taken. The LM head goes through `mm` too
+(`LogitsProcessor._project_logits`).
+
 `mv_fp8_weight` projects 16-bit rows through a weight-only FP8 weight: E4M3
 with one FP32 scale per output channel, as a 16-bit checkpoint quantizes at
 load. Activations stay 16-bit, so the only roundings past the weight's are

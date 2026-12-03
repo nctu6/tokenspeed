@@ -43,6 +43,14 @@ from tokenspeed_kernel.ops.gemm._triton.skinny import (
     SKINNY_MAX_M,
     mm_bf16_skinny,
 )
+from tokenspeed_kernel.ops.gemm._triton.wide import (
+    WIDE_BLOCK_K,
+    WIDE_BLOCK_N,
+    WIDE_MAX_M,
+    WIDE_MIN_M,
+    WIDE_MIN_N,
+    mm_bf16_wide,
+)
 from tokenspeed_kernel.ops.quantization.triton import mxfp4_quantize
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement, Platform
 from tokenspeed_kernel.registry import Priority, register_kernel
@@ -729,6 +737,62 @@ def triton_mm_bf16_skinny_short_k(
             "K <= 4096"
         )
     return mm_bf16_skinny(A, B, bias, out)
+
+
+# Measured on SM120 (CUDA graphs over weights larger than L2, README): over
+# wide weights cuBLAS steps up at 129 rows (a second 128-row tile) and runs a
+# slow LM-head tile at 128. From 97 to 192 rows this kernel is 1.05x to 1.16x
+# faster on the Qwen2.5 1.5B / 7B LM heads and 1.1x on the 7B MLP up
+# projection past 128 rows; narrower weights (N 17920) and more rows lose.
+@register_kernel(
+    "gemm",
+    "mm",
+    name="triton_mm_bf16_wide",
+    solution="triton",
+    capability=_SKINNY_CAPABILITY,
+    signatures=format_signatures(("a", "b"), "dense", {torch.bfloat16}),
+    traits={
+        **_skinny_traits(WIDE_MIN_M, WIDE_MAX_M),
+        "n_align": frozenset({WIDE_BLOCK_N}),
+        "k_align": frozenset({WIDE_BLOCK_K}),
+        "n_min": frozenset({WIDE_MIN_N}),
+    },
+    priority=Priority.SPECIALIZED,
+)
+def triton_mm_bf16_wide(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    A_scales: torch.Tensor | None,
+    B_scales: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    *,
+    alpha: torch.Tensor | None = None,
+    block_size: list[int] | None = None,
+    bias: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Dense BF16 ``A @ B.T (+ bias)`` for 97 to 192 rows over a weight of
+    at least 32768 rows; see ``_triton/wide.py``.
+
+    Args:
+        A: ``[M, K]`` BF16 activations, ``97 <= M <= 192``.
+        B: ``[N, K]`` BF16 weight, ``N >= 32768``, ``N % 128 == 0``,
+            ``K % 64 == 0``.
+        A_scales: Must be None (dense).
+        B_scales: Must be None (dense).
+        out_dtype: Must be BF16.
+        alpha: Must be None.
+        block_size: Must be None.
+        bias: Optional ``[N]`` bias, fused before the single rounding.
+        out: Optional ``[M, N]`` output buffer.
+
+    Returns:
+        ``[M, N]`` BF16 tensor.
+    """
+    _check_dense_bf16(
+        "triton_mm_bf16_wide", A_scales, B_scales, out_dtype, alpha, block_size
+    )
+    return mm_bf16_wide(A, B, bias, out)
 
 
 def _fp32_rowcta_k_fits(m: int, n: int, k: int) -> bool:
