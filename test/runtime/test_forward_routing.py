@@ -119,6 +119,7 @@ def _planned(*, num_extends=0):
         sampled_top_k=0,
         stop_criteria=(),
         admission_ids=(1,),
+        lora_ids=(0,),
     )
 
 

@@ -686,6 +686,7 @@ class DeviceHandle:
                 sampled_top_k=planned.sampled_top_k,
                 stop_criteria=planned.stop_criteria,
                 admission_ids=planned.admission_ids,
+                lora_ids=planned.lora_ids,
             )
 
     def poll_cache_results(self) -> list:

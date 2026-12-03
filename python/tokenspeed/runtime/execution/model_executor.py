@@ -144,6 +144,8 @@ from tokenspeed.runtime.layers.paged_attention import (
     bind_cache_groups,
     check_block_drafter_storage,
 )
+from tokenspeed.runtime.lora.manager import LoraManager, load_lora_manager
+from tokenspeed.runtime.models.base.causal_lm import BaseCausalLM
 from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 from tokenspeed.runtime.sampling.diagnostics import sample_with_diagnostics
 from tokenspeed.runtime.sampling.dp_sampling_config import (
@@ -510,6 +512,12 @@ class ModelExecutorConfig:
     # parity-testing the captured-grammar path.
     disable_capturable_grammar: bool = False
 
+    # ====== LORA =========
+    # (name, path) PEFT adapters attached at startup; empty serves no LoRA.
+    lora_modules: tuple[tuple[str, str], ...] = ()
+    # GPU adapter slots / largest slot rank; None sizes them to lora_modules.
+    max_loras: int | None = None
+    max_lora_rank: int | None = None
     # ====== PREFILL CUDA GRAPH (breakable) =========
     disable_prefill_graph: bool = False
     # Opt-in: > 0 enables the prefill graph and caps the largest token bucket.
@@ -579,6 +587,13 @@ class ModelExecutorConfig:
             autotune_cache_key=_autotune_cache_key(server_args, model_config),
             enable_cudagraph_gc=server_args.enable_cudagraph_gc,
             max_cudagraph_capture_size=server_args.max_cudagraph_capture_size,
+            lora_modules=(
+                tuple(server_args.lora_module_paths())
+                if server_args.enable_lora
+                else ()
+            ),
+            max_loras=server_args.max_loras,
+            max_lora_rank=server_args.max_lora_rank,
             disable_prefill_graph=disable_prefill_graph,
             prefill_graph_max_tokens=_resolve_prefill_graph_max_tokens(server_args),
             prefill_graph_capture_sizes=server_args.prefill_graph_capture_sizes,
@@ -710,6 +725,26 @@ class ModelExecutor:
                 ),
                 config.input_vocab_size,
             )
+        # LoRA attaches to the target's linears before any graph owner is
+        # built, so every captured graph records the delta kernels.
+        self.lora_manager: LoraManager | None = None
+        if config.lora_modules:
+            model = model_runner.model
+            with self.memory_saver_adapter.named_region("lora"):
+                self.lora_manager = load_lora_manager(
+                    model=model,
+                    lora_modules=config.lora_modules,
+                    max_loras=config.max_loras,
+                    max_lora_rank=config.max_lora_rank,
+                    max_num_segments=max_bs,
+                    stacked_params=(
+                        model.get_stacked_params_mapping()
+                        if isinstance(model, BaseCausalLM)
+                        else ()
+                    ),
+                    device=torch.device(self.device),
+                )
+            model_runner.lora_manager = self.lora_manager
         with self.memory_saver_adapter.named_region("runtime_states"):
             self.runtime_states = RuntimeStates(
                 req_pool_size=config.max_req_pool_size,
@@ -1156,6 +1191,9 @@ class ModelExecutor:
         captures every graph.
         """
         workspace_pool(self.device).freeze()
+        if self.lora_manager is not None:
+            # Dummy capture batches must not read a served batch's segments.
+            self.lora_manager.clear()
 
         if not self.forward_step.disable:
             self.forward_step.capture(entries=entries, observer=observer)
@@ -1329,6 +1367,9 @@ class ModelExecutor:
                 ib.fill_dummy_decode_buffers(
                     batch_size=ib.max_bs, total_tokens=ib.max_num_tokens
                 )
+                if self.lora_manager is not None:
+                    # Nor a served batch's LoRA segments.
+                    self.lora_manager.clear()
                 if decode_only:
                     # This role never runs an extend forward; the decode step
                     # reaches the target and, through the speculative forward,
@@ -2679,6 +2720,7 @@ class ModelExecutor:
         sampled_top_k: int,
         stop_criteria: Sequence[StopCriteria],
         admission_ids: Sequence[int],
+        lora_ids: Sequence[int],
     ) -> ModelExecutionResult:
         self._reset_valid_cache_length(forward_op)
         self.log_step += 1
@@ -2741,6 +2783,10 @@ class ModelExecutor:
                 runtime_states=self.runtime_states,
                 total_tokens=total_tokens,
             )
+            if self.lora_manager is not None:
+                self.lora_manager.prepare(lora_ids, forward_op.input_lengths)
+            elif any(lora_ids):
+                raise ValueError("a request selects a LoRA adapter, but none is loaded")
             state_group_ids = self._state_group_ids()
             if (
                 self.config.overlap_schedule_depth > 0

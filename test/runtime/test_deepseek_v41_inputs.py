@@ -1201,6 +1201,7 @@ def test_the_forward_reads_a_snapshot_that_does_not_alias_request_state():
         sampled_top_k=0,
         stop_criteria=(),
         admission_ids=(1,),
+        lora_ids=(0,),
     )
     handle._launch_forward(planned, capture_next_input_ids=False)
     # Later edits to the request's state cannot reach what the forward read.

@@ -255,6 +255,8 @@ class PlannedForward:
             among the extend slots, 0 for none. A plain int.
         stop_criteria: Per-slot stop tokens and token limits, gathered by the
             loop. Frozen values fixed for the request's lifetime.
+        lora_ids: Each request's LoRA adapter id, 0 for the base model.
+            Fixed at admission.
     """
 
     forward_op: Any
@@ -268,6 +270,7 @@ class PlannedForward:
     input_logprob_plan: InputLogprobPlan | None
     sampled_top_k: int
     stop_criteria: tuple[StopCriteria, ...]
+    lora_ids: tuple[int, ...]
 
 
 @dataclass

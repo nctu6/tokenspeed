@@ -61,11 +61,16 @@ _PREFILL_SHRINK_CONFIGS = [
 ]
 
 
-_PREFILL_SHRINK_DEFAULT_CONFIG = triton.Config({"BLOCK_S": 32, "BLOCK_N": 32, "BLOCK_K": 128}, num_warps=4, num_stages=3)
+_PREFILL_SHRINK_DEFAULT_CONFIG = triton.Config(
+    {"BLOCK_S": 32, "BLOCK_N": 32, "BLOCK_K": 128}, num_warps=4, num_stages=3
+)
 
 
-@triton.autotune(configs=_PREFILL_SHRINK_CONFIGS,
-    prune_configs_by=default_config_prune(_PREFILL_SHRINK_DEFAULT_CONFIG), key=["N", "K", "NUM_SLICES"])
+@triton.autotune(
+    configs=_PREFILL_SHRINK_CONFIGS,
+    prune_configs_by=default_config_prune(_PREFILL_SHRINK_DEFAULT_CONFIG),
+    key=["N", "K", "NUM_SLICES"],
+)
 @triton.jit
 def _lora_shrink_prefill_kernel(
     x,

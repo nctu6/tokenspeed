@@ -879,6 +879,14 @@ class ServerArgs:
     enable_output_logprobs: bool = False
     # Optional diagnostics over the same distribution as output logprobs.
     enable_output_cumulative_probs: bool = False
+    # LoRA adapter serving: adapters loaded at startup ("name=path" each),
+    # selected per request by name. Every adapter stays GPU-resident.
+    enable_lora: bool = False
+    lora_modules: list[str] | None = None
+    # GPU adapter slots and the largest rank one holds; None sizes them to
+    # the adapters in --lora-modules.
+    max_loras: int | None = None
+    max_lora_rank: int | None = None
     # Sizing knob for prompt (input) logprobs: prompt rows pushed through the
     # LM head per chunk, bounding the transient [rows, vocab] logits
     # (chunk x vocab x (2 + 2 + 4) bytes: bf16 shard, bf16 gathered, fp32
@@ -1046,7 +1054,52 @@ class ServerArgs:
         self.resolve_disaggregation()
         self.validate_output_cumulative_probs()
         self.validate_dsv41_adaptive_dspark()
+        self.validate_lora()
         self.validate()
+
+    def lora_module_paths(self) -> list[tuple[str, str]]:
+        """``--lora-modules`` as ``(name, path)`` pairs, in order."""
+        pairs = []
+        for item in self.lora_modules or []:
+            name, sep, path = item.partition("=")
+            if not sep or not name or not path:
+                raise ValueError(f"--lora-modules entry {item!r} is not NAME=PATH")
+            pairs.append((name, path))
+        return pairs
+
+    def validate_lora(self):
+        if not self.enable_lora:
+            given = [
+                flag
+                for flag, value in (
+                    ("--lora-modules", self.lora_modules),
+                    ("--max-loras", self.max_loras),
+                    ("--max-lora-rank", self.max_lora_rank),
+                )
+                if value is not None
+            ]
+            if given:
+                raise ValueError(f"{', '.join(given)} require --enable-lora")
+            return
+        pairs = self.lora_module_paths()
+        if not pairs:
+            raise ValueError("--enable-lora requires --lora-modules NAME=PATH ...")
+        names = [name for name, _ in pairs]
+        if len(set(names)) != len(names):
+            raise ValueError(f"--lora-modules names must be unique: {names}")
+        if self.max_loras is not None and self.max_loras < len(pairs):
+            raise ValueError(
+                f"--max-loras {self.max_loras} is below the {len(pairs)} adapters "
+                "in --lora-modules (every adapter stays GPU-resident)"
+            )
+        if self.max_lora_rank is not None and self.max_lora_rank < 1:
+            raise ValueError("--max-lora-rank must be positive")
+        # Each attention-DP rank or pipeline stage would need its own adapter
+        # rows and layer subset; neither is wired yet.
+        if self.mapping.attn.dp_size > 1:
+            raise ValueError("--enable-lora does not support attention DP yet")
+        if self.mapping.has_pp:
+            raise ValueError("--enable-lora does not support pipeline parallelism yet")
 
     def validate_dsv41_adaptive_dspark(self):
         if (
@@ -5062,6 +5115,33 @@ class ServerArgs:
             action="store_true",
             default=ServerArgs.enable_output_logprobs,
             help="Enable per-token sampled-token logprobs. OFF by default; enabling extends the captured CUDA-graph footprint. Requests asking for logprobs on a server without this flag receive empty logprobs.",
+        )
+        parser.add_argument(
+            "--enable-lora",
+            action="store_true",
+            default=ServerArgs.enable_lora,
+            help="Serve LoRA adapters from --lora-modules, selected per request.",
+        )
+        parser.add_argument(
+            "--lora-modules",
+            nargs="+",
+            default=ServerArgs.lora_modules,
+            metavar="NAME=PATH",
+            help="PEFT LoRA adapter directories to load at startup; a request "
+            "selects one by NAME.",
+        )
+        parser.add_argument(
+            "--max-loras",
+            type=int,
+            default=ServerArgs.max_loras,
+            help="GPU LoRA adapter slots (default: the number of --lora-modules).",
+        )
+        parser.add_argument(
+            "--max-lora-rank",
+            type=int,
+            default=ServerArgs.max_lora_rank,
+            help="Largest LoRA rank a slot holds (default: the largest rank in "
+            "--lora-modules).",
         )
         parser.add_argument(
             "--enable-output-cumulative-probs",

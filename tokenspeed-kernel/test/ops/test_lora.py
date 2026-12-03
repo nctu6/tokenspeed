@@ -103,7 +103,9 @@ def make_segments(
 
 def add_decode_groups(seg: Segments, slots: list[int]) -> None:
     """Fill the adapter-group fields for one-token-per-request decode."""
-    order = sorted((i for i, s in enumerate(slots) if s != NO_LORA), key=slots.__getitem__)
+    order = sorted(
+        (i for i, s in enumerate(slots) if s != NO_LORA), key=slots.__getitem__
+    )
     group_slots, group_starts, group_sizes = [], [], []
     for pos, i in enumerate(order):
         if group_slots and group_slots[-1] == slots[i]:
@@ -145,7 +147,9 @@ def ref_expand(lora_a, b, base, rows, ranks, scalings, slices):
         r = ranks[slot]
         for i in range(len(slices) - 1):
             lo, hi = slices[i], slices[i + 1]
-            delta = lora_a[t, i * r : (i + 1) * r].float() @ b[slot, lo:hi, :r].float().T
+            delta = (
+                lora_a[t, i * r : (i + 1) * r].float() @ b[slot, lo:hi, :r].float().T
+            )
             # The kernel rounds the scaled delta to bf16, then adds in bf16.
             delta = (delta * scalings[slot]).to(DTYPE)
             out[t, lo:hi] = base[t, lo:hi] + delta
@@ -236,7 +240,11 @@ def test_qkv_expand(q, kv):
     seg = make_segments(SEG_LENS, SLOTS, RANKS, SCALINGS)
     rows = row_slots(SEG_LENS, SLOTS)
     slices = [0, q, q + kv, q + 2 * kv]
-    lora_a, b, base = _lora_a(len(rows), 3), _b(slices[-1]), _base(len(rows), slices[-1])
+    lora_a, b, base = (
+        _lora_a(len(rows), 3),
+        _b(slices[-1]),
+        _base(len(rows), slices[-1]),
+    )
     expected = ref_expand(lora_a, b, base, rows, RANKS, SCALINGS, slices)
     offsets = torch.tensor(slices, dtype=torch.int32, device="cuda")
     out = lora_qkv_expand_fwd(
@@ -256,9 +264,7 @@ def test_gate_up_expand(inter):
     _check_expand(out, expected, base, rows)
 
 
-@pytest.mark.parametrize(
-    "slices", [[0, 1536], [0, 1000, 2000], [0, 1536, 1792, 2048]]
-)
+@pytest.mark.parametrize("slices", [[0, 1536], [0, 1000, 2000], [0, 1536, 1792, 2048]])
 def test_expand_prefill(slices):
     seg = make_segments(SEG_LENS, SLOTS, RANKS, SCALINGS)
     rows = row_slots(SEG_LENS, SLOTS)
@@ -322,7 +328,9 @@ def test_expand_slot_offset_past_int32():
     weights = torch.empty((n_slots, out_dim, rank), device="cuda", dtype=DTYPE)
     assert 2 * out_dim * rank > 2**31
     g = torch.Generator(device="cuda").manual_seed(4)
-    weights[2] = (torch.randn((out_dim, rank), device="cuda", generator=g) / 4).to(DTYPE)
+    weights[2] = (torch.randn((out_dim, rank), device="cuda", generator=g) / 4).to(
+        DTYPE
+    )
     seg = make_segments([1], [2], [rank] * n_slots, [1.0] * n_slots)
     lora_a = _lora_a(1, 1)[:, :rank].contiguous()
     base = torch.zeros((1, out_dim), device="cuda", dtype=DTYPE)

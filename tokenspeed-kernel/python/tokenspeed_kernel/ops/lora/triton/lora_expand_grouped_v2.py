@@ -63,7 +63,9 @@ _GROUPED_V2_CONFIGS = [
 ]
 
 
-_GROUPED_V2_DEFAULT_CONFIG = triton.Config({"BLOCK_S": 16, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4, num_stages=2)
+_GROUPED_V2_DEFAULT_CONFIG = triton.Config(
+    {"BLOCK_S": 16, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4, num_stages=2
+)
 
 
 @triton.autotune(

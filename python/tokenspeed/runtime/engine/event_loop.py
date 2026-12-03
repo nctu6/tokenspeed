@@ -1340,6 +1340,9 @@ class EventLoop:
                         planned = PlannedForward(
                             forward_op=forward_op,
                             admission_ids=planned_admission_ids,
+                            # The in-process engine admits no LoRA requests;
+                            # adapters are selected on the ts-host path.
+                            lora_ids=(0,) * len(forward_op.request_ids),
                             sampling_params_list=sampling_params_list,
                             dp_metadata=dp_metadata,
                             grammar_inputs=grammar_inputs,

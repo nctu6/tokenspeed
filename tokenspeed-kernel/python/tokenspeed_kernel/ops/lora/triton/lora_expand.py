@@ -64,11 +64,17 @@ _EXPAND_CONFIGS = [
 ]
 
 
-_EXPAND_DEFAULT_CONFIG = triton.Config({"BLOCK_S": 16, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4, num_stages=2)
+_EXPAND_DEFAULT_CONFIG = triton.Config(
+    {"BLOCK_S": 16, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4, num_stages=2
+)
 
 
-@triton.autotune(configs=_EXPAND_CONFIGS,
-    prune_configs_by=default_config_prune(_EXPAND_DEFAULT_CONFIG), key=["N", "K"], restore_value=["output"])
+@triton.autotune(
+    configs=_EXPAND_CONFIGS,
+    prune_configs_by=default_config_prune(_EXPAND_DEFAULT_CONFIG),
+    key=["N", "K"],
+    restore_value=["output"],
+)
 @triton.jit
 def _lora_expand_kernel(
     x,

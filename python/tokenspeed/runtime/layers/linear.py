@@ -89,6 +89,7 @@ logger = get_colorful_logger(__name__)
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.lora.layer import LoraLinear
 
 # These methods create parameters implementing the V2 sharded-loading protocol.
 # Subclasses must preserve that contract; other methods retain the legacy loader.
@@ -183,6 +184,9 @@ class LinearBase(torch.nn.Module):
         self.prefix = prefix
         self.override_kernel_name = override_kernel_name
         self.interleave_linear_and_gate = interleave_linear_and_gate
+        # LoRA adapter deltas this linear adds to its output; set by
+        # LoraManager after loading, None without adapters on this layer.
+        self.lora: LoraLinear | None = None
 
         self.quant_config = quant_config
         if quant_config is None or should_ignore_quant_layer(
@@ -230,6 +234,14 @@ class LinearBase(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError
+
+    def _require_unquantized_lora_input(self, quantized_input: bool) -> None:
+        # The LoRA shrink reads the activation itself; a pre-quantized input
+        # (fused all-reduce + quant) has no activation to read.
+        if self.lora is not None and quantized_input:
+            raise NotImplementedError(
+                f"LoRA on {self.prefix} with a pre-quantized input"
+            )
 
 
 class ReplicatedLinear(LinearBase):
@@ -326,12 +338,15 @@ class ReplicatedLinear(LinearBase):
         # ctx keeps the DP Linear call interface; replicated GEMM needs no owner counts.
         bias = self.bias if not self.skip_bias_add else None
         assert self.quant_method is not None
+        self._require_unquantized_lora_input(block_scale is not None)
         if block_scale is not None:
             # Note: block_scale is not None means flashinfer reduce-scatter fusion is used for fp8 block quant
             # in this case, the input_ is already quantized to a fp8 tensor
             output = self.quant_method.apply(self, x, bias, block_scale, output_dtype)
         else:
             output = self.quant_method.apply(self, x, bias)
+        if self.lora is not None:
+            self.lora.add_delta(x, output)
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
 
@@ -339,6 +354,9 @@ class ReplicatedLinear(LinearBase):
         self, input_: torch.Tensor, activation: torch.nn.Module
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Apply ``activation`` before this linear, fusing when prepared."""
+        if self.lora is not None:
+            # The LoRA shrink needs the activated input itself.
+            return self.forward(activation(input_))
         bias = self.bias if not self.skip_bias_add else None
         assert self.quant_method is not None
         apply_with_activation = getattr(
@@ -516,6 +534,7 @@ class ColumnParallelLinear(LinearBase):
 
         # Matrix multiply.
         assert self.quant_method is not None
+        self._require_unquantized_lora_input(block_scale is not None)
         if block_scale is not None:
             # Note: block_scale is not None means flashinfer all-reduce fusion is used for fp8 block quant
             # in this case, the input_ is already quantized to a fp8 tensor
@@ -524,6 +543,9 @@ class ColumnParallelLinear(LinearBase):
             )
         else:
             output_parallel = self.quant_method.apply(self, input_, bias)
+        if self.lora is not None:
+            # This rank's output columns: B is sharded like the weight.
+            self.lora.add_delta(input_, output_parallel)
         if self.gather_output and self.tp_size > 1:
             # All-gather across the partitions.
             output = all_gather(output_parallel, self.tp_group, dim=-1)
@@ -1339,6 +1361,11 @@ class RowParallelLinear(LinearBase):
             )
         else:
             output_parallel = self.quant_method.apply(self, input_parallel, bias=bias_)
+        if self.lora is not None:
+            self._require_unquantized_lora_input(scale is not None)
+            # Before the all-reduce: each rank adds B @ (A_r @ x_r), and the
+            # reduction that sums the partial outputs sums the delta too.
+            self.lora.add_delta(input_parallel, output_parallel)
         if self.reduce_results and self.tp_size > 1:
             output = all_reduce(output_parallel, self.tp_group)
         else:
@@ -1352,7 +1379,8 @@ class RowParallelLinear(LinearBase):
         self, input_: torch.Tensor, activation: torch.nn.Module
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Apply ``activation`` before this linear, fusing when prepared."""
-        if not self.input_is_parallel:
+        if not self.input_is_parallel or self.lora is not None:
+            # The LoRA shrink needs the activated input itself.
             return self.forward(activation(input_))
         input_parallel = input_
 

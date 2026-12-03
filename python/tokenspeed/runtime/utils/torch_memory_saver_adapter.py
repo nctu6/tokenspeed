@@ -32,6 +32,9 @@ _NAMED_REGION_POOLS = {
     "runtime_states": "persistent_buffers",
     "attention_state": "persistent_buffers",
     "workspace": "persistent_buffers",
+    # LoRA adapter weights and segment metadata, kept across sleep like the
+    # model weights they extend.
+    "lora": "persistent_buffers",
 }
 
 try:

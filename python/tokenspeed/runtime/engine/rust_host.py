@@ -640,6 +640,8 @@ class _AdmittedRequest:
     stop_criteria: StopCriteria
     # Read by ``multimodal_context_for_forward``; None for a text request.
     multimodal_inputs: MultimodalInputs | None
+    # The LoRA adapter id the control plane resolved; 0 for the base model.
+    lora_id: int
     # Its grammar's matcher in the host, once compiled; None without one.
     grammar: HostGrammar | None = None
 
@@ -733,10 +735,10 @@ class HostDataPlane:
 
     def admit(
         self,
-        requests: list[tuple[str, int, bytes, list[int], int, list | None]],
+        requests: list[tuple[str, int, bytes, list[int], int, list | None, int]],
     ) -> None:
         """Register requests: ``(rid, admission id, sampling params, stop token ids, token
-        limit, multimodal frames)`` each. The control plane already resolved
+        limit, multimodal frames, LoRA adapter id)`` each. The control plane already resolved
         the parameters (``is_normalized`` is set), so decoding them changes
         nothing. The multimodal frames are a generate request on the wire
         carrying only the request's multimodal inputs, whose features this
@@ -749,6 +751,7 @@ class HostDataPlane:
             stop_token_ids,
             token_limit,
             multimodal,
+            lora_id,
         ) in requests:
             carrier = (
                 zmq_wire.decode_request_frames(multimodal)[0]
@@ -767,6 +770,7 @@ class HostDataPlane:
                 multimodal_inputs=(
                     carrier.multimodal_inputs if carrier is not None else None
                 ),
+                lora_id=lora_id,
             )
         if carriers:
             # Every attention-TP rank admits the same requests in the same
@@ -846,6 +850,7 @@ class HostDataPlane:
             planned = PlannedForward(
                 forward_op=forward_op,
                 admission_ids=planned_admission_ids,
+                lora_ids=tuple(request.lora_id for request in requests),
                 sampling_params_list=[request.sampling_params for request in requests],
                 dp_metadata=dp_metadata,
                 grammar_inputs=(

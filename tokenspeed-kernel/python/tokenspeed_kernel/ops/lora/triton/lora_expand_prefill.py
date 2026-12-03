@@ -72,7 +72,9 @@ _PREFILL_EXPAND_CONFIGS = [
 ]
 
 
-_PREFILL_EXPAND_DEFAULT_CONFIG = triton.Config({"BLOCK_S": 32, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4, num_stages=2)
+_PREFILL_EXPAND_DEFAULT_CONFIG = triton.Config(
+    {"BLOCK_S": 32, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4, num_stages=2
+)
 
 
 @triton.autotune(
@@ -150,9 +152,9 @@ def _lora_expand_prefill_kernel(
         + slice_id * K * x_stride_1
         + (s_physical[:, None] * x_stride_0 + k_offset[None, :] * x_stride_1)
     )
-    w_ptrs = (weights + w_index.to(tl.int64) * w_stride_0 + slice_start * w_stride_1) + (
-        k_offset[:, None] * w_stride_2 + n_offset[None, :] * w_stride_1
-    )
+    w_ptrs = (
+        weights + w_index.to(tl.int64) * w_stride_0 + slice_start * w_stride_1
+    ) + (k_offset[:, None] * w_stride_2 + n_offset[None, :] * w_stride_1)
 
     n_mask = n_offset[None, :] < n_size
     partial_sum = tl.zeros((BLOCK_S, BLOCK_N), dtype=tl.float32)
