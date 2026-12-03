@@ -137,8 +137,9 @@ def torch_suffix_match_history(
 
 def _vote(
     corpus: list[int], cursor: int, entries: list[int], steps: int, filler: int
-) -> tuple[int, list[int]]:
-    """The draft the occurrences ``entries`` vote for, and its score.
+) -> tuple[int, list[int], int]:
+    """The draft the occurrences ``entries`` vote for, its score and how many
+    of its tokens are real (the rest is ``filler``).
 
     Step by step, the occurrences agreeing with the draft so far vote for
     their next token; the most votes win, the newest occurrence on ties. The
@@ -149,14 +150,16 @@ def _vote(
     agreeing = list(entries)
     votes_total, chain = 0, []
     first_voters = 0
+    drafts = steps
     for step in range(steps):
         following = {
             e: corpus[(e + 1 + step) % corpus_size]
             for e in agreeing
-            if e + 1 + step < cursor
+            if e + 1 + step < cursor and corpus[(e + 1 + step) % corpus_size] >= 0
         }
         if not following:
             chain += [filler] * (steps - step)
+            drafts = step
             break
         votes = {
             e: sum(t == tok for t in following.values()) for e, tok in following.items()
@@ -168,7 +171,7 @@ def _vote(
         first_voters = first_voters or len(following)
         chain.append(choice)
         agreeing = [e for e, tok in following.items() if tok == choice]
-    return votes_total * 65536 // max(first_voters, 1), chain
+    return votes_total * 65536 // max(first_voters, 1), chain, drafts
 
 
 def torch_suffix_propose(
@@ -185,6 +188,7 @@ def torch_suffix_propose(
     window: torch.Tensor,
     match_lengths: torch.Tensor,
     sources: torch.Tensor,
+    draft_lengths: torch.Tensor,
     ingest_starts: torch.Tensor,
     ingest_lengths: torch.Tensor,
     max_depth: int,
@@ -205,6 +209,7 @@ def torch_suffix_propose(
             window[row] = 0
             match_lengths[row] = 0
             sources[row] = 2
+            draft_lengths[row] = 0
             continue
         tokens = history[slot, :length].tolist()
         last = tokens[-1] if tokens else 0
@@ -215,6 +220,10 @@ def torch_suffix_propose(
             start = (key & 0x7FFFFFFF) + 1
             period = length - start
             draft = [tokens[start + step % period] for step in range(width - 1)]
+            # The history's continuation; the period repeats past it are filler.
+            drafts = min(period, width - 1)
+        else:
+            drafts = 0
         best_length = own_length
         source = 0 if own_length else 2
         if corpus_size:
@@ -239,8 +248,9 @@ def torch_suffix_propose(
                     if match >= 2:
                         candidates.setdefault(entry, match)
             corpus_length, corpus_score, corpus_draft = 0, -1, draft
+            corpus_drafts = 0
             for min_length in sorted(set(candidates.values())):
-                score, chain = _vote(
+                score, chain, chain_drafts = _vote(
                     corpus,
                     cursor,
                     [e for e, m in candidates.items() if m >= min_length],
@@ -249,8 +259,10 @@ def torch_suffix_propose(
                 )
                 if (score, min_length) > (corpus_score, corpus_length):
                     corpus_length, corpus_score, corpus_draft = min_length, score, chain
+                    corpus_drafts = chain_drafts
             if corpus_length > own_length:
                 draft = corpus_draft
+                drafts = corpus_drafts
                 source = 1
             best_length = max(best_length, corpus_length)
             begin = min(int(response_start[slot]) - ingest_context, length)
@@ -263,6 +275,7 @@ def torch_suffix_propose(
         window[row, 1:] = torch.tensor(draft, dtype=window.dtype)
         match_lengths[row] = best_length
         sources[row] = source
+        draft_lengths[row] = drafts
 
 
 def torch_suffix_ingest(
@@ -283,13 +296,15 @@ def torch_suffix_ingest(
         count = int(ingest_lengths[row])
         slot = int(slots[row])
         row_prefix = prefix
-        prefix += count
+        # Each document is followed by one separator position.
+        prefix += count + (count > 0)
         way = documents % ways
         documents += count > 0
-        if count == 0 or slot == padding_index or row_prefix + count > corpus_size:
+        if count == 0 or slot == padding_index or row_prefix + count + 1 > corpus_size:
             continue
         begin = int(ingest_starts[row])
         tokens = history[slot].tolist()
+        corpus_tokens[(cursor + row_prefix + count) % corpus_size] = -1
         for i in range(count):
             position = cursor + row_prefix + i
             source = begin + i

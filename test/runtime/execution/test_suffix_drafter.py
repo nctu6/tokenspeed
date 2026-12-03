@@ -183,8 +183,10 @@ def test_a_stopped_request_drafts_for_the_next_one():
         num_extends=0,
         num_prefill_outputs=0,
     )
-    # Prompt 1 2 (fewer than INGEST_CONTEXT tokens), response 30..34.
-    assert drafter.corpus_counts.tolist() == [7, 1]
+    # Prompt 1 2 (fewer than INGEST_CONTEXT tokens), response 30..34, then
+    # the document separator.
+    assert drafter.corpus_counts.tolist() == [7 + 1, 1]
+    assert int(drafter.corpus_tokens[7]) == -1
     _admit(states, 3)
     window = _forward(
         drafter,

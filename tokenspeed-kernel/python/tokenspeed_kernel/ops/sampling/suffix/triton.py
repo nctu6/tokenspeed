@@ -207,6 +207,7 @@ def _suffix_propose_kernel(
     window_ptr,
     match_lengths_ptr,
     sources_ptr,
+    draft_lengths_ptr,
     ingest_starts_ptr,
     ingest_lengths_ptr,
     history_stride,
@@ -245,6 +246,9 @@ def _suffix_propose_kernel(
     best_length = own_length
     # 0: own history, 1: corpus, 2: no match (``SUFFIX_SOURCES``).
     source = tl.where(own_length > 0, 0, 2)
+    # Real drafts: the continuation the history holds; the period repeats
+    # past it are filler.
+    drafts = tl.where(own_length > 0, tl.minimum(period, DRAFT_WIDTH - 1), 0)
     ingest_start = 0
     ingest_length = 0
 
@@ -303,6 +307,7 @@ def _suffix_propose_kernel(
         # best score wins, the longer L on ties.
         corpus_length = own_length * 0
         corpus_draft = tokens
+        corpus_drafts = own_length * 0
         # Only a candidate longer than the own match can win: most rows skip
         # the vote.
         if tl.max(matched, axis=0) > own_length:
@@ -321,6 +326,7 @@ def _suffix_propose_kernel(
                     agreeing = matched >= min_length
                     votes_total = 0
                     first_voters = 0
+                    chain_drafts = 0
                     chain = tl.full([WIDTH_PAD], 0, tl.int32) + newest
                     for step in tl.static_range(1, DRAFT_WIDTH):
                         token = tl.max(
@@ -335,12 +341,15 @@ def _suffix_propose_kernel(
                         winner = tl.max(tl.where(won, entry, -1), 0)
                         choice = tl.max(tl.where(won & (entry == winner), token, -1), 0)
                         votes_total += tl.where(voters > 0, top, 0)
+                        chain_drafts += (voters > 0).to(tl.int32)
                         if step == 1:
                             first_voters = voters
                         chain = tl.where(
                             (columns == step) & (voters > 0), choice, chain
                         )
-                        agreeing = agreeing & (token == choice)
+                        # Only lanes that voted for the choice continue; a
+                        # separator ends a lane for good.
+                        agreeing = voting & (token == choice)
                     score = votes_total * 65536 // tl.maximum(first_voters, 1)
                     better = (score > corpus_score) | (
                         (score == corpus_score) & (min_length > corpus_length)
@@ -348,11 +357,13 @@ def _suffix_propose_kernel(
                     corpus_score = tl.where(better, score, corpus_score)
                     corpus_length = tl.where(better, min_length, corpus_length)
                     corpus_draft = tl.where(better, chain, corpus_draft)
+                    corpus_drafts = tl.where(better, chain_drafts, corpus_drafts)
         # Own history wins ties: its occurrence belongs to this request.
         use_corpus = corpus_length > own_length
         tokens = tl.where(use_corpus, corpus_draft, tokens)
         best_length = tl.maximum(best_length, corpus_length)
         source = tl.where(use_corpus, 1, source)
+        drafts = tl.where(use_corpus, corpus_drafts, drafts)
 
         # A request that ended this round goes into the corpus once: its
         # response and the few prompt tokens before it.
@@ -374,6 +385,7 @@ def _suffix_propose_kernel(
     )
     tl.store(match_lengths_ptr + row, best_length)
     tl.store(sources_ptr + row, source.to(tl.int8))
+    tl.store(draft_lengths_ptr + row, tl.where(live, drafts, 0))
 
 
 @triton.jit(do_not_specialize=["history_stride", "padding_index"])
@@ -404,17 +416,20 @@ def _suffix_ingest_kernel(
     for first in range(0, row, ROW_BLOCK):
         rows = first + tl.arange(0, ROW_BLOCK)
         lengths = tl.load(ingest_lengths_ptr + rows, mask=rows < row, other=0)
-        earlier += lengths.to(tl.int64)
+        # A document's span ends with one separator position.
+        earlier += lengths.to(tl.int64) + (lengths > 0).to(tl.int64)
         earlier_docs += (lengths > 0).to(tl.int64)
     prefix = tl.sum(earlier, axis=0)
     document = tl.load(counts_ptr + 1) + tl.sum(earlier_docs, axis=0)
     # One way per recent document: a long response cannot evict the others.
     way = document & (WAYS - 1)
     # A round finishing more tokens than the ring holds keeps the earlier rows.
-    count = tl.where(prefix + count <= CORPUS_TOKENS, count, 0)
+    count = tl.where(prefix + count + 1 <= CORPUS_TOKENS, count, 0)
     base = tl.load(counts_ptr) + prefix
     begin = tl.load(ingest_starts_ptr + row)
     row_base = history_ptr + slot * history_stride
+    # The separator after the document: no match or continuation crosses it.
+    tl.store(corpus_ptr + ((base + count) & (CORPUS_TOKENS - 1)), -1, mask=count > 0)
     for offset in range(0, count, BLOCK):
         index = offset + tl.arange(0, BLOCK)
         mask = index < count
@@ -556,6 +571,7 @@ def triton_suffix_propose(
     window,
     match_lengths,
     sources,
+    draft_lengths,
     ingest_starts,
     ingest_lengths,
     max_depth,
@@ -580,6 +596,7 @@ def triton_suffix_propose(
         window,
         match_lengths,
         sources,
+        draft_lengths,
         ingest_starts,
         ingest_lengths,
         history.stride(0),
@@ -632,6 +649,8 @@ def triton_suffix_ingest(
         ROW_BLOCK=_ROW_BLOCK,
         num_warps=4,
     )
-    # Every program has read the counts; advance them past this round.
-    corpus_counts[0].add_(ingest_lengths.sum())
-    corpus_counts[1].add_((ingest_lengths > 0).sum())
+    # Every program has read the counts; advance them past this round (each
+    # document and its separator).
+    documents = (ingest_lengths > 0).sum()
+    corpus_counts[0].add_(ingest_lengths.sum() + documents)
+    corpus_counts[1].add_(documents)

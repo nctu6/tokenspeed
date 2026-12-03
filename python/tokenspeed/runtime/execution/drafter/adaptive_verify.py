@@ -70,8 +70,9 @@ REPORT_INTERVAL = 2000
 PACKED_ROWS_PER_REQUEST = (2, 3, 5)
 # Smallest batch whose decode graphs get packed capacities.
 MIN_PACKED_BATCH = 4
-# Match-length buckets of the confidence counters: 0, 1, 2, 3-4, 5-8, 9-16, 17+.
-LENGTH_BUCKET_BOUNDS = (1, 2, 3, 5, 9, 17)
+# Match-length buckets of the confidence counters (vLLM's): 0, each of 1 to 6,
+# 7-10, 11-20, 21+.
+LENGTH_BUCKET_BOUNDS = (1, 2, 3, 4, 5, 6, 7, 11, 21)
 # Counters halve every this many decode rounds, so the rates track drift.
 HALVING_ROUNDS = 1024
 # The confidence summary a budget decision reads is this many rounds old.
@@ -125,10 +126,12 @@ class AdaptiveVerifier:
         self.bucket_bounds = torch.tensor(
             LENGTH_BUCKET_BOUNDS, dtype=torch.int32, device=device
         )
-        # Per slot: what its pending window was drafted from, and each draft
-        # slot's confidence.
+        # Per slot: what its pending window was drafted from, how many of its
+        # leading drafts follow the match (the rest is filler), and each
+        # draft slot's confidence.
         self.slot_source = torch.zeros(pool_rows, dtype=torch.int64, device=device)
         self.slot_bucket = torch.zeros(pool_rows, dtype=torch.int64, device=device)
+        self.slot_drafts = torch.zeros(pool_rows, dtype=torch.int64, device=device)
         self.slot_values = torch.zeros(
             (pool_rows, drafts), dtype=torch.float32, device=device
         )
@@ -147,6 +150,11 @@ class AdaptiveVerifier:
         # Native row -> packed row its logits come from (a dropped row reads
         # its request's last computed row), set by a packed forward.
         self._fill: torch.Tensor | None = None
+        # Decode requests of the packed forward (all of a decode graph's, the
+        # trailing ones of a MIXED round), and the map of a MIXED round's
+        # gathered rows to the packed ones.
+        self._packed_decodes = 0
+        self._gathered_fill: torch.Tensor | None = None
         self._saved: list[tuple[torch.Tensor, torch.Tensor]] = []
         self._summaries: deque[_Summary] = deque(
             _Summary(
@@ -168,6 +176,8 @@ class AdaptiveVerifier:
         self._last_chosen: dict[tuple[int, int], int] = {}
         # Rows per request each decision chose since the last report.
         self._report: dict[float, int] = {}
+        # graph batch -> rows per request the policy last chose there.
+        self._policy_rows: dict[int, int] = {}
         self._decisions = 0
 
     # ------------------------------------------------------------------
@@ -204,6 +214,9 @@ class AdaptiveVerifier:
         else:
             gains = self.expected_tokens(capacities, live_bs=live_bs, graph_bs=graph_bs)
             q = max(capacities, key=lambda q: gains[q] / self.costs[(graph_bs, q)][0])
+            # The policy's own choice (not a measurement), which a MIXED
+            # round of about this many decodes packs to.
+            self._policy_rows[graph_bs] = q // graph_bs
         self._chosen = (graph_bs, q)
         self._last_chosen[(graph_bs, q)] = self._decisions
         self._log_decision(graph_bs, q, live_bs, capacities)
@@ -256,8 +269,24 @@ class AdaptiveVerifier:
             gains[q] = live_bs + scale * float(prefix[whole])
         return gains
 
+    def mixed_rows_per_request(self, num_decodes: int) -> int | None:
+        """Rows per decode request a MIXED round of ``num_decodes`` decodes
+        verifies: the policy's last choice at the smallest decode graph batch
+        that holds them (the largest one past them), or None before it chose
+        any or when that is the whole window."""
+        if num_decodes < MIN_PACKED_BATCH or not self._policy_rows:
+            return None
+        fitting = [bs for bs in self._policy_rows if bs >= num_decodes]
+        graph_bs = min(fitting) if fitting else max(self._policy_rows)
+        rows = self._policy_rows[graph_bs]
+        return rows if rows < self.width else None
+
     def record_summary(self, live_bs: int) -> None:
-        """Copy this round's confidences to the host behind the forward."""
+        """Copy this round's confidences to the host behind the forward.
+
+        Called after rounds with decode requests: a budget sizes a decode
+        batch from the confidences of a recent one.
+        """
         oldest = self._summaries.popleft()
         oldest.values.copy_(self.row_values, non_blocking=True)
         oldest.live = live_bs
@@ -306,7 +335,8 @@ class AdaptiveVerifier:
 
         A row that computed ``n`` rows and accepted ``a`` tokens (the bonus
         included) tried draft positions ``j < min(a, n - 1)`` and accepted
-        those ``j < a - 1``.
+        those ``j < a - 1``. Filler positions past the window's real drafts
+        are not counted.
         """
         bs = slots.shape[0]
         if num_extends >= bs:
@@ -317,7 +347,12 @@ class AdaptiveVerifier:
         accepted = accept_lengths[rows].to(torch.int64)[:, None]
         computed = self.verified[rows][:, None]
         positions = torch.arange(self.width - 1, device=slots.device)[None, :]
-        tried = (positions < torch.minimum(accepted, computed - 1)) & live[:, None]
+        drafts = self.slot_drafts[decode_slots][:, None]
+        tried = (
+            (positions < torch.minimum(accepted, computed - 1))
+            & (positions < drafts)
+            & live[:, None]
+        )
         hit = (positions < accepted - 1) & tried
         cell = (
             self.slot_source[decode_slots] * self.trials.shape[1]
@@ -339,20 +374,26 @@ class AdaptiveVerifier:
         slots: torch.Tensor,
         sources: torch.Tensor,
         match_lengths: torch.Tensor,
+        draft_lengths: torch.Tensor,
         *,
         padding_index: int,
     ) -> None:
-        """Record each row's new window: its source, bucket and slot confidences."""
+        """Record each row's new window: its source, bucket, real draft count
+        and slot confidences (0 for filler slots past ``draft_lengths``)."""
         source = sources.to(torch.int64)
         bucket = self.length_buckets(match_lengths).to(torch.int64)
+        drafts = draft_lengths.to(torch.int64)
         rates = (self.accepts + 1).to(torch.float32) / (self.trials + 2).to(
             torch.float32
         )
         values = torch.cumprod(rates, dim=-1)[source, bucket]
+        positions = torch.arange(self.width - 1, device=slots.device)[None, :]
+        values = torch.where(positions < drafts[:, None], values, 0.0)
         live = (slots != padding_index)[:, None]
         values = torch.where(live, values, -1.0)
         self.slot_source.index_copy_(0, slots, source)
         self.slot_bucket.index_copy_(0, slots, bucket)
+        self.slot_drafts.index_copy_(0, slots, drafts)
         self.slot_values.index_copy_(0, slots, values)
         bs = slots.shape[0]
         self.row_values[:bs].copy_(torch.where(live, values, 0.0))
@@ -369,40 +410,89 @@ class AdaptiveVerifier:
     def target_forward(
         self, ctx, input_buffers, *, slots: torch.Tensor, padding_index: int
     ):
-        """Pack the decode forward's inputs to the captured capacity, if smaller."""
+        """Pack the forward's verify rows to fewer rows, if the policy chose so.
+
+        A decode graph packs to its captured capacity; its mixers expand to
+        the native rows. A MIXED round (prompt rows first, then each decode
+        request's window) packs its decode rows to the rows per request the
+        policy last chose at about that many decodes, and the attention
+        backend attends the kept rows themselves (``pack_mixed_verify``), so
+        the round can replay a prefill graph; its prompt rows stay as they
+        are.
+        """
         bs = ctx.bs
-        native = bs * self.width
-        q = self._query_tokens
+        num_extends = ctx.num_extends
+        num_decodes = bs - num_extends
         self.verified[:bs].fill_(self.width)
-        if q is None or ctx.num_extends != 0 or q >= native:
-            self._packed = None
+        self._packed = None
+        self._packed_decodes = 0
+        self._gathered_fill = None
+        decode_rows = num_decodes * self.width
+        if num_extends == 0:
+            prompt_rows = 0
+            q = self._query_tokens
+            packed_decode_rows = None if q is None or q >= decode_rows else q
+        elif (
+            ctx.forward_mode.is_mixed()
+            and num_decodes > 0
+            and ctx.attn_backend.supports_packed_mixed_verify()
+        ):
+            prompt_rows = ctx.input_num_tokens - decode_rows
+            rows_per_request = self.mixed_rows_per_request(num_decodes)
+            packed_decode_rows = (
+                None if rows_per_request is None else num_decodes * rows_per_request
+            )
+        else:
+            packed_decode_rows = None
+        if packed_decode_rows is None:
             yield
             return
-        values = self.slot_values[slots]
-        values = torch.where((slots != padding_index)[:, None], values, -2.0)
+        device = slots.device
+        decode_slots = slots[num_extends:bs]
+        values = self.slot_values[decode_slots]
+        values = torch.where((decode_slots != padding_index)[:, None], values, -2.0)
         chosen = torch.zeros(
-            bs * (self.width - 1), dtype=torch.int64, device=slots.device
+            num_decodes * (self.width - 1), dtype=torch.int64, device=device
         )
         chosen.index_fill_(
-            0, torch.topk(values.flatten(), q - bs, sorted=False).indices, 1
+            0,
+            torch.topk(
+                values.flatten(), packed_decode_rows - num_decodes, sorted=False
+            ).indices,
+            1,
         )
-        counts = chosen.view(bs, self.width - 1).sum(dim=1) + 1
-        self.verified[:bs].copy_(counts)
+        counts = chosen.view(num_decodes, self.width - 1).sum(dim=1) + 1
+        self.verified[num_extends:bs].copy_(counts)
         ends = torch.cumsum(counts, dim=0)
-        self.query_start_loc[1 : bs + 1].copy_(ends)
+        self.query_start_loc[1 : num_decodes + 1].copy_(ends)
         starts = ends - counts
         request = torch.repeat_interleave(
-            torch.arange(bs, device=slots.device), counts, output_size=q
+            torch.arange(num_decodes, device=device),
+            counts,
+            output_size=packed_decode_rows,
         )
-        column = torch.arange(q, device=slots.device) - starts[request]
-        rows = request * self.width + column
-        # Native rows keep a finite logit: a dropped row reads its request's
+        column = torch.arange(packed_decode_rows, device=device) - starts[request]
+        prompt = torch.arange(prompt_rows, device=device)
+        kept_decode_rows = request * self.width + column
+        rows = torch.cat((prompt, prompt_rows + kept_decode_rows))
+        # Native rows keep a finite value: a dropped row reads its request's
         # last computed row.
-        native_index = torch.arange(native, device=slots.device)
+        native_index = torch.arange(decode_rows, device=device)
         last = torch.minimum(
             native_index % self.width, (counts - 1)[native_index // self.width]
         )
-        self._fill = starts[native_index // self.width] + last
+        decode_fill = starts[native_index // self.width] + last
+        self._fill = torch.cat((prompt, prompt_rows + decode_fill))
+        # The gathered rows' map: prompts' last rows keep their places.
+        self._gathered_fill = (
+            None
+            if num_extends == 0
+            else torch.cat(
+                (torch.arange(num_extends, device=device), num_extends + decode_fill)
+            )
+        )
+        native = prompt_rows + decode_rows
+        q = prompt_rows + packed_decode_rows
         packed = PackedDecodeRows(rows=rows, fill=self._fill, native_tokens=native)
         self._saved = []
         for view in (
@@ -417,16 +507,34 @@ class AdaptiveVerifier:
         self._saved.append((mrope, saved))
         mrope[:, :q].copy_(saved.index_select(1, rows))
         original_tokens, original_global = ctx.input_num_tokens, ctx.global_num_tokens
+        original_gather = ctx.gather_ids
         ctx.input_num_tokens = q
         if original_global is not None:
             ctx.global_num_tokens = [q] * len(original_global)
-        ctx.packed_decode = packed
+        if original_gather is not None:
+            # Each prompt's last row, then every packed verify row.
+            ctx.gather_ids = torch.cat(
+                (
+                    original_gather[:num_extends],
+                    torch.arange(
+                        prompt_rows, q, device=device, dtype=original_gather.dtype
+                    ),
+                )
+            )
+        if num_extends == 0:
+            # Every mixer expands to the graph's native rows.
+            ctx.packed_decode = packed
+        else:
+            # The attention backend attends the kept rows themselves.
+            ctx.attn_backend.pack_mixed_verify(kept_decode_rows, counts)
         self._packed = packed
+        self._packed_decodes = num_decodes
         try:
             yield
         finally:
             ctx.input_num_tokens = original_tokens
             ctx.global_num_tokens = original_global
+            ctx.gather_ids = original_gather
             ctx.packed_decode = None
             for view, saved in self._saved:
                 view.copy_(saved)
@@ -441,17 +549,20 @@ class AdaptiveVerifier:
         """
         if self._packed is None:
             return logits_output
-        if logits_output.hidden_states is not None:
-            logits_output.hidden_states = logits_output.hidden_states.index_select(
-                0, self._fill
-            )
+        hidden = logits_output.hidden_states
+        if hidden is not None:
+            # A decode graph returns every row; a MIXED round its gathered
+            # rows (each prompt's last row, then every verify row).
+            fill = self._fill if self._gathered_fill is None else self._gathered_fill
+            logits_output.hidden_states = hidden.index_select(0, fill)
         return logits_output
 
-    def packed_query_start_loc(self, bs: int) -> torch.Tensor | None:
-        """The CSR of this round's packed rows, or None for a native forward."""
+    def packed_query_start_loc(self) -> torch.Tensor | None:
+        """The CSR of this round's packed verify rows over its decode
+        requests, or None for a native forward."""
         if self._packed is None:
             return None
-        return self.query_start_loc[: bs + 1]
+        return self.query_start_loc[: self._packed_decodes + 1]
 
     def finish_verify(self) -> None:
         """End the round's packed forward once verify has read it."""

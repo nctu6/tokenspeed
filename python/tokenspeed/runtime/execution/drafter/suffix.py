@@ -149,6 +149,7 @@ class SuffixDrafter(BaseDrafter):
         self.best_keys = torch.full((max_bs,), -1, dtype=torch.int64, device=device)
         self.match_lengths = torch.zeros(max_bs, dtype=torch.int32, device=device)
         self.sources = torch.zeros(max_bs, dtype=torch.int8, device=device)
+        self.draft_lengths = torch.zeros(max_bs, dtype=torch.int32, device=device)
         self.ingest_starts = torch.zeros(max_bs, dtype=torch.int32, device=device)
         self.ingest_lengths = torch.zeros(max_bs, dtype=torch.int32, device=device)
         self.window = torch.zeros(
@@ -197,6 +198,7 @@ class SuffixDrafter(BaseDrafter):
             rows += [
                 adaptive.slot_source[slot],
                 adaptive.slot_bucket[slot],
+                adaptive.slot_drafts[slot],
                 adaptive.slot_values[slot],
             ]
         return rows
@@ -259,7 +261,7 @@ class SuffixDrafter(BaseDrafter):
     def verify_query_start_loc(self, ctx: ForwardContext) -> torch.Tensor | None:
         if self.adaptive is None:
             return None
-        return self.adaptive.packed_query_start_loc(ctx.bs)
+        return self.adaptive.packed_query_start_loc()
 
     @override
     def rewrite_verify_outputs(
@@ -282,7 +284,10 @@ class SuffixDrafter(BaseDrafter):
 
     @override
     def finish_round(self, ctx: ForwardContext, graph_bs: int | None) -> None:
-        if self.adaptive is not None:
+        # A prefill-only round drafted only its new requests' first windows,
+        # not the decode batch the next budgets size: the summary keeps the
+        # last round that had decodes.
+        if self.adaptive is not None and ctx.num_extends < ctx.bs:
             self.adaptive.record_summary(ctx.bs)
 
     @override
@@ -364,6 +369,7 @@ class SuffixDrafter(BaseDrafter):
             self.window[rows],
             self.match_lengths[rows],
             self.sources[rows],
+            self.draft_lengths[rows],
             self.ingest_starts[rows],
             self.ingest_lengths[rows],
             max_depth=self.config.max_depth,
@@ -385,6 +391,7 @@ class SuffixDrafter(BaseDrafter):
                 slots,
                 self.sources[rows],
                 self.match_lengths[rows],
+                self.draft_lengths[rows],
                 padding_index=padding,
             )
         return self.window[rows]

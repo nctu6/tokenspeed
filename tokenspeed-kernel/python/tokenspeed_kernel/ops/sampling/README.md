@@ -107,6 +107,14 @@ every step's winning votes over the first step's voters, as in the
 SuffixDecoding paper; the best score wins, the longer match on ties. The
 corpus draft replaces the own-history draft only when its match is longer.
 
+Each ingested document is followed by one separator position (`-1`), so no
+match or continuation crosses into the next document. `suffix_propose` also
+reports each row's real draft count: a corpus chain ends at the first step
+no occurrence continues, and an own-history continuation holds the tokens
+after the match up to the newest one (the period repeats past it are a
+guess). The window slots past it are filler, which adaptive verification
+gives no confidence and does not learn from, as vLLM marks them invalid.
+
 Results do not depend on program order: cross-program writes are
 `atomic_max` updates, and ring spans and document numbers follow row order
 by prefix sums. Every TP rank therefore keeps the same corpus. History row

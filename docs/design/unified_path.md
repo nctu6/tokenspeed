@@ -2250,14 +2250,26 @@ live tokens come back zero, as an eager break's handoff leaves them. Whether a
 layer runs inline is decided where its break would be
 (`AttentionBackend.runs_attention_inline`, asked by `PagedAttention.attend` and
 the router's `forward`), so a forward over live metadata still breaks there.
-Only pure target extends over a dense cache of the query dtype are admitted:
-drafts (whose extends can carry the target's MIXED rows), FP8 and MXFP8
-caches, PD layerwise transfer and KV offloading keep their breaks. A captured
+Target extends and MIXED rounds over a dense cache of the query dtype are
+admitted: drafts (whose extends can carry the target's MIXED rows), tree
+verify windows, FP8 and MXFP8 caches, PD layerwise transfer and KV
+offloading keep their breaks. With a KV cache the Triton extend kernel
+enumerates the launch's row tiles in request order (a request finds its
+tiles by scanning the CSR), so its grid follows the rows rather than
+requests times the longest one. A captured shape's extend covers only the
+prefill chunks. Its decode windows (a MIXED round's decode requests, after
+the chunks) go to the decode kernel at the full window width through the
+shape's fixed-address slots (`_CapacityDecodeRows`): a gather of each slot's
+window rows and a scatter back to the rows the forward kept, unused slots
+reading a stand-in window into a trash row. The decode kernel shares each
+key load across a GQA group, which the per-head extend tiles do not; a pure
+extend runs the same launch over empty slots. A packed MIXED round (below)
+keeps a prefix of each window, and the scatter writes only those rows. A captured
 prefix and a fresh prefill can therefore round differently from the eager
 fresh-prefill kernel (FA4 on SM120), within the attention numerics contract.
 
-The ordinary outer capture is retained for mixed batches and other request
-counts beyond captured capacity. All variants share the outer pool and execute serially, as existing
+The ordinary outer capture is retained for request counts beyond captured
+capacity and for forwards inline attention does not admit. All variants share the outer pool and execute serially, as existing
 bucket captures do. Layerwise PD transfer and data parallelism retain the
 ordinary route: host cache-step callbacks must remain live, and DP admission
 must stay rank-uniform. Retained metadata rejects a replacement cache pool; graph
@@ -2927,3 +2939,12 @@ decode already uses; each packed row draws with its native row's
 acceptance stops at the request's computed rows. Only backends with
 `supports_packed_verify` take it, so the server requires
 `--sampling-backend triton`.
+
+A MIXED round with speculation packs its decode
+rows too, to the rows per request the policy last chose at the smallest
+decode batch holding them, and its prompt rows stay as they are. Instead of
+expanding to native rows, the attention backend attends the kept rows
+themselves (`AttentionBackend.pack_mixed_verify`), so the round can replay a
+prefill graph. A draft slot past the drafter's real drafts (filler, such as
+the newest token repeated after a corpus document ends) has confidence 0
+and is not learned from.

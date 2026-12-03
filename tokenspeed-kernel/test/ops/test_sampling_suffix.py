@@ -90,6 +90,7 @@ class Suffix:
             "window": torch.zeros((n, WIDTH), dtype=torch.int32, device=device),
             "match": torch.zeros(n, dtype=torch.int32, device=device),
             "sources": torch.zeros(n, dtype=torch.int8, device=device),
+            "drafts": torch.zeros(n, dtype=torch.int32, device=device),
             "ingest_starts": torch.zeros(n, dtype=torch.int32, device=device),
             "ingest_lengths": torch.zeros(n, dtype=torch.int32, device=device),
         }
@@ -167,6 +168,7 @@ class Suffix:
             rows["window"],
             rows["match"],
             rows["sources"],
+            rows["drafts"],
             rows["ingest_starts"],
             rows["ingest_lengths"],
             max_depth=DEPTH,
@@ -224,6 +226,8 @@ def test_drafts_continue_the_longest_newest_earlier_match():
     window = _prefill(suffix, 1, [5, 6, 7, 8, 1, 5, 6, 7, 9, 2, 3, 6], 7)
     assert window[0].tolist() == [7, 9, 2, 3, 6]
     assert suffix.rows["sources"][0] == 0
+    # The continuation holds 5 tokens: the whole window is real.
+    assert suffix.rows["drafts"][0] == 4
     key = int(suffix.rows["keys"][0])
     assert key >> 32 == 2  # "6 7"
     assert key & 0xFFFFFFFF == 7
@@ -234,6 +238,17 @@ def test_a_loop_continues_with_its_period():
     window = _prefill(suffix, 0, [1, 2, 3, 1, 2], 3)
     # The newest "1 2 3" ends at 2; past the end the loop repeats.
     assert window[0].tolist() == [3, 1, 2, 3, 1]
+    # The history holds one period (1 2 3); the repeat after it is filler.
+    assert suffix.rows["drafts"][0] == 3
+
+
+def test_a_continuation_shorter_than_the_window_is_padded_with_filler():
+    suffix = Suffix("cpu", corpus_tokens=0)
+    # The earlier "5 6" is followed by 3 tokens (7 5 6). The match spans
+    # less than that period, so the repeat after them is filler.
+    window = _prefill(suffix, 0, [9, 5, 6, 7, 5], 6)
+    assert window[0].tolist() == [6, 7, 5, 6, 7]
+    assert suffix.rows["drafts"][0] == 3
 
 
 def test_no_match_repeats_the_newest_token():
@@ -242,6 +257,7 @@ def test_no_match_repeats_the_newest_token():
     assert window[0].tolist() == [4, 4, 4, 4, 4]
     assert suffix.rows["match"][0] == 0
     assert suffix.rows["sources"][0] == 2
+    assert suffix.rows["drafts"][0] == 0
 
 
 def test_a_finished_response_drafts_for_the_next_request():
@@ -252,17 +268,18 @@ def test_a_finished_response_drafts_for_the_next_request():
     suffix.stopped[1] = True
     _decode(suffix, 1, [52, 0, 0, 0, 0], [53, 54, 99])
     assert suffix.ingested[1] == 1
-    # Ingested: two prompt tokens of context, then the response.
-    assert suffix.cursor.tolist() == [2 + 6, 1]
-    assert suffix.corpus[:8].tolist() == [41, 42, 50, 51, 52, 53, 54, 99]
+    # Ingested: two prompt tokens of context, the response, a separator.
+    assert suffix.cursor.tolist() == [2 + 6 + 1, 1]
+    assert suffix.corpus[:9].tolist() == [41, 42, 50, 51, 52, 53, 54, 99, -1]
     # A later round of the stopped slot adds nothing.
     _decode(suffix, 1, [99, 0, 0, 0, 0], [0])
-    assert int(suffix.cursor[0]) == 8
+    assert int(suffix.cursor[0]) == 9
     # Another request ending in "42 50" drafts the stored response.
     window = _prefill(suffix, 3, [7, 42], 50)
     assert window[0].tolist() == [50, 51, 52, 53, 54]
     assert suffix.rows["match"][0] == 2
     assert suffix.rows["sources"][0] == 1
+    assert suffix.rows["drafts"][0] == 4
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda)])
@@ -274,11 +291,14 @@ def test_corpus_drafts_follow_the_majority_continuation(device):
         _prefill(suffix, slot, [first, 8], 9)
         suffix.stopped[slot] = True
         _decode(suffix, slot, [9, 0, 0, 0, 0], reply)
-    assert suffix.cursor.tolist() == [18, 3]
+    assert suffix.cursor.tolist() == [18 + 3, 3]
     # Three earlier "8 9": two continue with 10 11 12, the newest with 20.
+    # The chain ends at the documents' separators: the last slot is filler
+    # (the newest token), not the next document's first token.
     window = _prefill(suffix, 4, [4, 8], 9)
-    assert window[0, :4].tolist() == [9, 10, 11, 12]
+    assert window[0].tolist() == [9, 10, 11, 12, 9]
     assert suffix.rows["match"][0] == 2
+    assert suffix.rows["drafts"][0] == 3
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda)])
@@ -303,6 +323,7 @@ def test_corpus_chains_score_by_path_probability(device):
     # vote shares would rank them the other way (3.5 against 3.6).
     assert window[0].tolist() == [9, 30, 31, 34, 35]
     assert suffix.rows["match"][0] == 3
+    assert suffix.rows["drafts"][0] == 4
 
 
 def test_padding_rows_write_nothing():
@@ -475,6 +496,7 @@ def test_history_rows_past_two_billion_elements():
         window,
         scratch.clone(),
         torch.zeros(1, dtype=torch.int8, device=device),
+        scratch.clone(),
         scratch.clone(),
         scratch.clone(),
         max_depth=4,

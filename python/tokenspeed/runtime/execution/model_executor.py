@@ -1603,7 +1603,11 @@ class ModelExecutor:
                 positions = self.input_buffers.mrope_positions_buf[:, rows]
             else:
                 positions = self.input_buffers.positions_buf[rows]
-        elif ctx.query_shard is not None:
+        else:
+            # The override is a view of mrope_positions_buf over the native
+            # rows: the model reads this rank's shard of it, or the leading
+            # rows a packed verify forward (adaptive verification) packed in
+            # place.
             positions = positions[..., rows]
         input_ids = self.input_buffers.input_ids_buf[rows]
         model_kwargs = self._model_input_kwargs(ctx.input_num_tokens, ctx.bs, rows)
@@ -1947,6 +1951,22 @@ class ModelExecutor:
                 )
             )
         if num_decodes:
+            decode_kwargs = {}
+            # A drafter that packed the round's verify rows: the logits after
+            # the prompt outputs are those rows, read through its CSR.
+            query_start_loc = (
+                None
+                if self.drafter is None
+                else self.drafter.verify_query_start_loc(ctx)
+            )
+            if query_start_loc is not None:
+                if not self.sampling_backend.supports_packed_verify:
+                    raise ValueError(
+                        "packed decode requires a sampling backend with packed "
+                        "verification (greedy or triton)"
+                    )
+                decode_kwargs["query_start_loc"] = query_start_loc
+                decode_outputs = slice(decode_outputs.start, None)
             decode_out = LogitsProcessorOutput(
                 next_token_logits=None if logits is None else logits[decode_outputs],
                 next_token_ids=(
@@ -1961,6 +1981,7 @@ class ModelExecutor:
                 ),
                 candidates,
                 tree=None,
+                **decode_kwargs,
             )
             lengths = self._finish_decode_verify(
                 tokens, lengths, candidates, num_extends, ctx.decode_input_ids

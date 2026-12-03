@@ -150,6 +150,8 @@ def _executor(pool_indices: list[int], cache_lengths: torch.Tensor) -> ModelExec
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.sampling_backend = _NoAcceptSampler()
     executor.tree_spec = None
+    # No drafter packs these rounds' verify rows.
+    executor.drafter = None
     executor._simulated_accept_length = _scaled("2.7")
     req_pool_indices = torch.zeros(8, dtype=torch.int64)
     req_pool_indices[: len(pool_indices)] = torch.tensor(pool_indices)

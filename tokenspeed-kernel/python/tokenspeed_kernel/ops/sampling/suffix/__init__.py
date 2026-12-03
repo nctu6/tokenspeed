@@ -242,6 +242,7 @@ def suffix_propose(
     window: torch.Tensor,
     match_lengths: torch.Tensor,
     sources: torch.Tensor,
+    draft_lengths: torch.Tensor,
     ingest_starts: torch.Tensor,
     ingest_lengths: torch.Tensor,
     *,
@@ -273,6 +274,11 @@ def suffix_propose(
         match_lengths: ``[bs]`` int32 out: the chosen match's length.
         sources: ``[bs]`` int8 out: what the drafts follow, an index into
             ``SUFFIX_SOURCES`` (padding rows: no match).
+        draft_lengths: ``[bs]`` int32 out: how many leading drafts follow
+            the match; the rest of the window is filler. An own-history
+            continuation ends at the newest token (its period repeats are
+            filler); a corpus chain ends where no occurrence continues (a
+            document separator or the ring cursor); no match has none.
         ingest_starts: ``[bs]`` int32 out: first history position to ingest.
         ingest_lengths: ``[bs]`` int32 out: tokens to ingest, 0 for none.
         max_depth: Longest suffix compared (a compile-time constant).
@@ -302,6 +308,7 @@ def suffix_propose(
         window,
         match_lengths,
         sources,
+        draft_lengths,
         ingest_starts,
         ingest_lengths,
         max_depth,
@@ -330,8 +337,10 @@ def suffix_ingest(
     """Copy the planned history spans into the corpus ring and index them.
 
     Rows take consecutive ring spans in row order from ``corpus_counts[0]``,
-    which then advances by every planned length; each planned row is the
-    next document. A row whose span would end past one ring length from the
+    each a document followed by one separator position (-1) that no match
+    or continuation crosses; ``corpus_counts[0]`` then advances past every
+    planned span and separator, and each planned row is the next document.
+    A row whose span and separator would end past one ring length from the
     cursor is skipped. Each copied token is indexed under the n-grams ending
     at it, in the way ``document % ways`` of its bucket, keeping the newest
     position there.
