@@ -38,11 +38,11 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from tokenspeed.runtime.configs.utils import get_rope_parameters, get_rope_theta
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.attention.mm_encoder_attention import VisionAttention
 from tokenspeed.runtime.layers.conv import Conv3dLayer
 from tokenspeed.runtime.layers.layernorm import RMSNorm
@@ -110,11 +110,11 @@ class Qwen2_5_VisionMLP(nn.Module):
             reduce_results=True,
             prefix=add_prefix("down_proj", prefix),
         )
+        self.act = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
-        gate, up = gate_up.chunk(2, dim=-1)
-        out, _ = self.down_proj(F.silu(gate) * up)
+        out, _ = self.down_proj(self.act(gate_up))
         return out
 
 
@@ -329,6 +329,8 @@ class Qwen2_5_VisionTransformer(nn.Module):
         ].to(self.device)
         cos, sin = cache.chunk(2, dim=-1)
         cos, sin = cos[pos_ids].flatten(1), sin[pos_ids].flatten(1)
+        # NeoX halves at full head width, once for every block.
+        cos, sin = torch.cat((cos, cos), dim=-1), torch.cat((sin, sin), dim=-1)
 
         order, window_indptr = window_index(
             grid_thw,

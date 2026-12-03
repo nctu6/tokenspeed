@@ -476,8 +476,10 @@ class MultimodalEncoderAttention(nn.Module):
             self._backend_fn is vision_attn_fa4
             and self.position_embedding_mode == "complex_rope"
         )
+        # One kernel splits the packed QKV and rotates Q/K for the backends
+        # that read [tokens, heads, dim] Q/K/V with a strided V.
         self._use_packed_qkv_rotary = (
-            self._backend_fn is vision_attn_fa4
+            self._backend_fn in (vision_attn_fa4, vision_attn_triton)
             and self.customized_position_embedding_applier is None
         )
         self._workspace_buffer = workspace_buffer
