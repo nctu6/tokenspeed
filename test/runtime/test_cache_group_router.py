@@ -1811,6 +1811,8 @@ class TestPagedLeafRebindTest:
             [
                 "_capacity_pool",
                 "_live_extend_metadata",
+                "_live_requests",
+                "_packed_verify_counts",
                 "decode_schedule_buf",
                 "forward_decode_metadata",
                 "forward_extend_metadata",

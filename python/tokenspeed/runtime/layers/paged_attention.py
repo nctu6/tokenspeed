@@ -294,7 +294,7 @@ class PagedAttention(nn.Module):
         mode = ctx.forward_mode
         if (
             mode is not None
-            and mode.is_extend()
+            and mode.is_extend_or_mixed()
             and ctx.attn_backend.runs_attention_inline(
                 self, sinks=kwargs.get("sinks") is not None
             )

@@ -548,6 +548,20 @@ class GroupTableStacks:
             self.extend_locs[:, total : self._forward_total].copy_(tail)
             self.extend_locs[:, self._forward_total :].zero_()
 
+    def pack_decode_rows(self, decode_rows: torch.Tensor) -> None:
+        """Keep only ``decode_rows`` (indices into the decode rows
+        :meth:`append_decode_rows` placed) of a MIXED round, in that order,
+        in place: a packed verify writes those rows' slots only."""
+        if self._decode_tail is None:
+            raise RuntimeError("pack_decode_rows before append_decode_rows")
+        total = self._extend_total
+        tail = self._decode_tail.index_select(1, decode_rows)
+        self._decode_tail = tail
+        self._forward_total = total + tail.shape[1]
+        if self._forward_total <= self.extend_locs.shape[1]:
+            self.extend_locs[:, total : self._forward_total].copy_(tail)
+            self.extend_locs[:, self._forward_total :].zero_()
+
     def padded_extend_span(self, group_id: str, rows: int) -> torch.Tensor:
         """The forward's rows (the extend span, then a MIXED round's decode rows)
         widened to ``rows`` with the dummy slot 0: a view of the buffer's zero

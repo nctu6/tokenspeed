@@ -1656,7 +1656,17 @@ class PrefillGraph:
         if (
             self.dp_size != 1
             or self.attn_backend.step_counter is not None
-            or not ctx.forward_mode.is_extend()
+            or not (
+                ctx.forward_mode.is_extend()
+                # A MIXED round replays an inline capture only where the
+                # backend runs its decode rows there too (paged MHA).
+                or (
+                    ctx.forward_mode.is_mixed()
+                    and self.attn_backend.admits_prefill_graph(
+                        bucket, ctx.bs, ctx.forward_mode
+                    )
+                )
+            )
         ):
             return None
         return min(
@@ -1696,6 +1706,10 @@ class PrefillGraph:
         if not (ctx.forward_mode.is_extend() or ctx.forward_mode.is_mixed()):
             return None
         if ctx.draft_narrowing is not None:
+            return None
+        # Packed verify rows (adaptive verification in a MIXED round) expand
+        # to the native rows inside every mixer: no capture recorded that.
+        if ctx.packed_decode is not None:
             return None
         if ctx.capture_hidden_mode != self._captured_hidden_mode:
             return None

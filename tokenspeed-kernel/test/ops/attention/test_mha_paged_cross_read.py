@@ -278,3 +278,61 @@ def test_extend_at_a_token_capacity_matches_the_exact_launch():
     table_pad = torch.cat([_page_table(slots), _page_table([0, 0])])
     padded = run(q_pad, cu_pad, lens_pad, table_pad, capacity)
     torch.testing.assert_close(padded[: q.shape[0]], exact, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("empty_slots", [0, 297])
+def test_extend_tiles_follow_rows_across_request_chunks(empty_slots):
+    """The extend kernel enumerates row tiles in request order; live requests
+    after many empty ones (past the 128-request scan chunk) still find their
+    tiles, and a request's rows match its own exact launch."""
+    k_pages, v_pages = _cross_kv(12)
+    q_lens = [70, 1, 129]
+    rows = sum(q_lens)
+    q = _queries(rows, 12)
+    slots = _slots(3, 12)
+    lens = [700, 3, ENCODER_LEN]
+    exact = []
+    start = 0
+    for i, n in enumerate(q_lens):
+        exact.append(
+            mha_extend_with_kvcache(
+                q=q[start : start + n],
+                cu_seqlens_q=torch.tensor([0, n], dtype=torch.int32, device="cuda"),
+                cu_seqlens_kv=torch.tensor([0, n], dtype=torch.int32, device="cuda"),
+                k_cache=k_pages,
+                v_cache=v_pages,
+                page_table=_page_table([slots[i]]),
+                cache_seqlens=torch.tensor([lens[i]], dtype=torch.int32, device="cuda"),
+                max_seqlen_q=n,
+                max_seqlen_k=ENCODER_LEN,
+                is_causal=True,
+                softmax_scale=SCALE,
+                solution="triton",
+            )
+        )
+        start += n
+    # Empty requests first and between, then the live ones.
+    order = [None] * empty_slots + [0, None, 1, 2]
+    q_rows = [0]
+    cache = []
+    tables = []
+    for item in order:
+        q_rows.append(q_rows[-1] + (0 if item is None else q_lens[item]))
+        cache.append(0 if item is None else lens[item])
+        tables.append(0 if item is None else slots[item])
+    cu = torch.tensor(q_rows, dtype=torch.int32, device="cuda")
+    out = mha_extend_with_kvcache(
+        q=q,
+        cu_seqlens_q=cu,
+        cu_seqlens_kv=cu,
+        k_cache=k_pages,
+        v_cache=v_pages,
+        page_table=_page_table(tables),
+        cache_seqlens=torch.tensor(cache, dtype=torch.int32, device="cuda"),
+        max_seqlen_q=max(q_lens),
+        max_seqlen_k=ENCODER_LEN,
+        is_causal=True,
+        softmax_scale=SCALE,
+        solution="triton",
+    )
+    torch.testing.assert_close(out, torch.cat(exact), atol=0, rtol=0)

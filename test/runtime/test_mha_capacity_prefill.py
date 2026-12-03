@@ -74,7 +74,7 @@ class _Cache:
         return self.value
 
 
-def _backend(is_draft: bool = False):
+def _backend(is_draft: bool = False, verify_width: int = 1):
     from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
     from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
@@ -94,7 +94,7 @@ def _backend(is_draft: bool = False):
         context_len=CONTEXT,
         max_bs=MAX_BS,
         max_resident_requests=MAX_BS,
-        speculative_num_draft_tokens=1,
+        speculative_num_draft_tokens=verify_width,
         is_draft=is_draft,
         draft_block_decode=False,
         components=(spec,),
@@ -247,7 +247,8 @@ def test_only_captured_target_extend_shapes_run_inline():
     layer = _layer()
     backend = _backend()
     assert backend.admits_prefill_graph(TOKENS, SLOTS, ForwardMode.EXTEND)
-    assert not backend.admits_prefill_graph(TOKENS, SLOTS, ForwardMode.MIXED)
+    assert backend.admits_prefill_graph(TOKENS, SLOTS, ForwardMode.MIXED)
+    assert not backend.admits_prefill_graph(TOKENS, SLOTS, ForwardMode.DECODE)
     assert not _backend(is_draft=True).admits_prefill_graph(
         TOKENS, SLOTS, ForwardMode.EXTEND
     )
@@ -349,3 +350,92 @@ def test_a_captured_shape_records_attention_without_a_break(captured):
             q, k, v, layer, cache, ForwardMode.EXTEND, batch.bs, save_kv_cache=False
         )
     assert cap.num_segments == (1 if captured else 3)
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["full", "packed"])
+def test_a_mixed_round_runs_as_one_capacity_extend(packed):
+    """A MIXED round's capacity metadata covers its prefill chunk and each
+    decode request's verify window (the causal suffix of its cache): it
+    matches the eager MIXED round, which attends the windows with the paged
+    decode kernel."""
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+
+    width = 3
+    generator, cache, page_table = _setup(17)
+    layer = _layer()
+    prefix, chunk = 2 * PAGE_SIZE + 7, 50
+    decode_lengths = [3 * PAGE_SIZE + 5, 40, 2 * PAGE_SIZE]
+    bs = 1 + len(decode_lengths)
+    rows = chunk + len(decode_lengths) * width
+    q, k, v = (
+        torch.randn(
+            rows, heads * HEAD_DIM, generator=generator, device="cuda"
+        ).bfloat16()
+        for heads in (Q_HEADS, KV_HEADS, KV_HEADS)
+    )
+    seq_lens = torch.tensor(
+        [prefix + chunk, *decode_lengths], dtype=torch.int32, device="cuda"
+    )
+
+    def init(backend):
+        lens = torch.tensor([chunk], dtype=torch.int32)
+        prefixes = torch.tensor([prefix], dtype=torch.int32)
+        backend.init_forward_metadata(
+            bs,
+            1,
+            seq_lens,
+            page_table[:bs],
+            ForwardMode.MIXED,
+            extend_seq_lens=lens.cuda(),
+            extend_seq_lens_cpu=lens,
+            extend_prefix_lens=prefixes.cuda(),
+            extend_prefix_lens_cpu=prefixes,
+            extend_with_prefix=True,
+            query_shard=None,
+            page_table_cpu=None,
+        )
+
+    eager = _backend(verify_width=width)
+    init(eager)
+    reference = eager.forward_extend(q, k, v, layer, None, cache, bs)
+    backend = _backend(verify_width=width)
+    init(backend)
+    assert backend.prepare_prefill_metadata(
+        TOKENS, SLOTS, ForwardMode.MIXED, capture=True
+    )
+    assert backend.runs_attention_inline(layer, sinks=False)
+    out = backend.forward_extend(
+        _padded(q, TOKENS),
+        _padded(k, TOKENS),
+        _padded(v, TOKENS),
+        layer,
+        None,
+        cache,
+        bs,
+    )
+    if packed:
+        # Each decode request keeps its window's first rows; a kept row sees
+        # the keys up to itself, so it equals the full window's row.
+        counts = torch.tensor([2, 1, 3], device="cuda")
+        kept = torch.tensor([0, 1, 3, 6, 7, 8], device="cuda")
+        packed_backend = _backend(verify_width=width)
+        init(packed_backend)
+        packed_backend.pack_mixed_verify(counts, int(kept.shape[0]))
+        rows_kept = torch.cat((torch.arange(chunk, device="cuda"), chunk + kept))
+        assert packed_backend.prepare_prefill_metadata(
+            TOKENS, SLOTS, ForwardMode.MIXED, capture=True
+        )
+        packed_out = packed_backend.forward_extend(
+            _padded(q[rows_kept], TOKENS),
+            _padded(k[rows_kept], TOKENS),
+            _padded(v[rows_kept], TOKENS),
+            layer,
+            None,
+            cache,
+            bs,
+        )
+        live = rows_kept.shape[0]
+        torch.testing.assert_close(packed_out[:live], out[rows_kept], atol=0, rtol=0)
+        assert not packed_out[live:].any()
+    torch.testing.assert_close(out[:rows], reference, atol=2**-8, rtol=2**-7)
+    assert not out[rows:].any()

@@ -31,6 +31,10 @@ def tanh(x):
     return 2 * tl.sigmoid(2 * x) - 1
 
 
+# Requests the tile-indexed launch scans per step to find a tile's request.
+TILE_SCAN = tl.constexpr(128)
+
+
 @triton.jit
 def _fwd_kernel(
     Q_Extend,
@@ -64,6 +68,9 @@ def _fwd_kernel(
     # Page-table width follows the batch; runtime so every batch shape
     # shares one binary.
     page_table_stride_b,
+    # Requests of the launch (TILE_INDEXED): runtime, so every batch shape
+    # shares one binary.
+    num_seqs,
     PAGE_SIZE: tl.constexpr,
     SLIDING_WINDOW_SIZE: tl.constexpr,
     logit_cap: tl.constexpr,
@@ -81,10 +88,39 @@ def _fwd_kernel(
     STORE_TRANSPOSE: tl.constexpr,
     HAS_SINK: tl.constexpr,
     HAS_LSE: tl.constexpr,
+    TILE_INDEXED: tl.constexpr,
 ):
-    cur_seq = tl.program_id(0)
     cur_head = tl.program_id(1)
-    cur_block_m = tl.program_id(2)
+    if TILE_INDEXED:
+        # Program 0 enumerates the query-row tiles of every request in
+        # request order (a request of n rows owns cdiv(n, BLOCK_M) of them),
+        # so the grid follows the total rows rather than requests x the
+        # longest request: a captured shape with many request slots and few
+        # live rows launches few idle programs.
+        tile = tl.program_id(0)
+        cur_seq = num_seqs
+        cur_block_m = num_seqs * 0
+        tiles_before = num_seqs * 0
+        for first in range(0, num_seqs, TILE_SCAN):
+            seqs = first + tl.arange(0, TILE_SCAN)
+            live = seqs < num_seqs
+            starts = tl.load(cu_seqlens_q + seqs, mask=live, other=0)
+            ends = tl.load(cu_seqlens_q + seqs + 1, mask=live, other=0)
+            tiles = tl.where(live, tl.cdiv(ends - starts, BLOCK_M), 0)
+            upto = tl.cumsum(tiles, 0) + tiles_before
+            # The first request whose tiles reach past this tile owns it.
+            owner = live & (upto > tile) & ((upto - tiles) <= tile)
+            found = tl.sum(owner.to(tl.int32), 0) > 0
+            seq = tl.sum(tl.where(owner, seqs, 0), 0)
+            block = tile - tl.sum(tl.where(owner, upto - tiles, 0), 0)
+            cur_seq = tl.where(found & (cur_seq == num_seqs), seq, cur_seq)
+            cur_block_m = tl.where(found & (cur_seq == seq), block, cur_block_m)
+            tiles_before += tl.sum(tiles, 0)
+        if cur_seq >= num_seqs:
+            return
+    else:
+        cur_seq = tl.program_id(0)
+        cur_block_m = tl.program_id(2)
     cur_kv_head = cur_head // kv_group_num
 
     cur_seq_extend_start_idx = tl.load(cu_seqlens_q + cur_seq)
@@ -427,7 +463,14 @@ def prefill_attention_fwd(
     lse_arg = lse_extend if lse_extend is not None else o_extend
     page_table_arg = page_table if page_table is not None else cache_seqlens
 
-    grid = (batch_size, head_num, triton.cdiv(max_len_extend, BLOCK_M))
+    # With a KV cache the grid enumerates the packed rows' tiles (at most one
+    # partial tile per request), so it follows the rows the launch carries
+    # rather than requests x the longest one.
+    tile_indexed = has_kv_cache
+    if tile_indexed:
+        grid = (triton.cdiv(q_extend.shape[0], BLOCK_M) + batch_size, head_num, 1)
+    else:
+        grid = (batch_size, head_num, triton.cdiv(max_len_extend, BLOCK_M))
     num_stages = 1
 
     extra_kargs = {}
@@ -464,6 +507,7 @@ def prefill_attention_fwd(
         v_buffer.stride(0),
         v_buffer.stride(1),
         page_table_stride_b,
+        batch_size,
         page_size,
         SLIDING_WINDOW_SIZE=sliding_window_size,
         logit_cap=logit_cap,
@@ -480,6 +524,7 @@ def prefill_attention_fwd(
         HAS_KV_CACHE=has_kv_cache,
         HAS_SINK=HAS_SINK,
         HAS_LSE=HAS_LSE,
+        TILE_INDEXED=tile_indexed,
         STORE_TRANSPOSE=platform.is_amd,
         num_warps=num_warps,
         num_stages=num_stages,

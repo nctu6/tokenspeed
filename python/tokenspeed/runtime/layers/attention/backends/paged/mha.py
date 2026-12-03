@@ -120,8 +120,41 @@ class MHAExtendMetadata:
     plan_cache: dict = field(default_factory=dict)
     # A captured prefill shape's fixed-address storage (capacity prefill):
     # every request slot of the shape, an unused one with no query rows, and
-    # max_extend_seq_len the shape's token capacity.
+    # max_extend_seq_len the shape's token capacity. The extend fields then
+    # cover the prefill chunks only; decode_rows holds the decode windows.
     capacity: bool = False
+    decode_rows: _CapacityDecodeRows | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class _CapacityDecodeRows:
+    """A captured prefill shape's decode windows, attended by the decode
+    kernel at the full window width.
+
+    Slot ``i`` holds the ``i``-th decode request of a MIXED round (unused
+    slots: an empty-cache stand-in whose rows go nowhere). ``gather`` maps
+    each slot's window row to the forward row it reads (a row past the
+    request's kept ones reads its last kept row), and ``scatter`` to the
+    forward row it writes, or the trash row past the token capacity.
+    """
+
+    page_table: torch.Tensor  # [slots, pages]
+    seq_lens: torch.Tensor  # [slots]: each window's end
+    gather: torch.Tensor  # [slots * width] int64
+    scatter: torch.Tensor  # [slots * width] int64
+    width: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class _LiveRequests:
+    """One forward's per-request inputs as init_forward_metadata received them."""
+
+    num_extends: int
+    seq_lens: torch.Tensor
+    page_table: torch.Tensor
+    extend_seq_lens: torch.Tensor
+    extend_seq_lens_cpu: torch.Tensor
+    extend_prefix_lens_cpu: torch.Tensor
 
 
 @dataclass(kw_only=True)
@@ -217,6 +250,10 @@ class MHAAttnBackend(PagedAttentionBackend):
         # fixed-address copy of it, the pool those were captured against, and
         # which layer configurations' extend kernel a graph can record.
         self._live_extend_metadata: MHAExtendMetadata | None = None
+        self._live_requests: _LiveRequests | None = None
+        # A packed MIXED round: the window rows each decode request keeps.
+        self._packed_verify_counts: torch.Tensor | None = None
+        self._packed_verify_rows = 0
         self._capacity_extend: dict[tuple[int, int], MHAExtendMetadata] = {}
         self._capacity_pool: CachePool | None = None
         self._extend_capturable: dict[tuple[int, bool, bool, bool], bool] = {}
@@ -228,6 +265,8 @@ class MHAAttnBackend(PagedAttentionBackend):
         self.mixed_decode_metadata = None
         self.decode_schedule_buf = None
         self._live_extend_metadata = None
+        self._live_requests = None
+        self._packed_verify_counts = None
         # Captured shapes belong to the old pool's graphs.
         self._capacity_extend = {}
         self._capacity_pool = None
@@ -308,6 +347,17 @@ class MHAAttnBackend(PagedAttentionBackend):
     ) -> None:
         reject_query_shard(query_shard, "MHAAttnBackend")
         del page_table_cpu
+        # Every request's inputs, which a MIXED round's capacity metadata
+        # covers (prefill chunks, then each decode request's window).
+        self._live_requests = _LiveRequests(
+            num_extends=num_extends,
+            seq_lens=seq_lens[:bs],
+            page_table=page_table[:bs],
+            extend_seq_lens=extend_seq_lens[:num_extends],
+            extend_seq_lens_cpu=extend_seq_lens_cpu[:num_extends],
+            extend_prefix_lens_cpu=extend_prefix_lens_cpu[:num_extends],
+        )
+        self._packed_verify_counts = None
         if not forward_mode.is_extend_or_mixed():
             raise RuntimeError(
                 "MHA decode metadata goes through refresh_decode_metadata; "
@@ -427,12 +477,14 @@ class MHAAttnBackend(PagedAttentionBackend):
     def admits_prefill_graph(
         self, token_capacity: int, bs: int, forward_mode: ForwardMode
     ) -> bool:
-        # Pure target extends over a dense cache of the query dtype: FP8
-        # caches add scale planes and query casts, and a draft's extend can
-        # carry the target's MIXED rows.
+        # Target extends and MIXED rounds over a dense cache of the query
+        # dtype: FP8 caches add scale planes and query casts, a draft's
+        # extend can carry the target's MIXED rows, and a tree verify window
+        # attends its tree, not a causal suffix.
         del token_capacity, bs
         return (
-            forward_mode.is_extend()
+            forward_mode.is_extend_or_mixed()
+            and (forward_mode.is_extend() or self.tree_verify is None)
             and not self.is_draft
             and self.step_counter is None
             and not self.is_mxfp8
@@ -455,14 +507,24 @@ class MHAAttnBackend(PagedAttentionBackend):
         if target is None and not capture:
             # An uncaptured shape keeps its live metadata and eager breaks.
             return True
-        source = self._live_extend_metadata
-        if source is None:
+        live = self._live_requests
+        if live is None:
             raise RuntimeError("prepare_prefill_metadata before init_forward_metadata")
-        live_bs = source.seq_lens.shape[0]
-        if live_bs > bs or source.cu_extend_seq_lens_cpu[-1] > token_capacity:
+        # The shape's extend covers the prefill chunks; its decode windows
+        # go to the decode kernel (_CapacityDecodeRows).
+        source = self._prompt_extend_metadata(live)
+        live_bs = live.seq_lens.shape[0]
+        num_decodes = live_bs - live.num_extends
+        decode_rows = (
+            num_decodes * self.spec_num_tokens
+            if self._packed_verify_counts is None
+            else self._packed_verify_rows
+        )
+        rows = source.cu_extend_seq_lens_cpu[-1] + decode_rows
+        if live_bs > bs or rows > token_capacity:
             raise ValueError(
-                f"a ({source.cu_extend_seq_lens_cpu[-1]} tokens, {live_bs} requests) "
-                f"extend exceeds the ({token_capacity}, {bs}) capacity"
+                f"a ({rows} tokens, {live_bs} requests) forward exceeds the "
+                f"({token_capacity}, {bs}) capacity"
             )
         if target is None:
             # Only startup capture grows retained storage.
@@ -470,8 +532,164 @@ class MHAAttnBackend(PagedAttentionBackend):
             self._capacity_extend[key] = target
             self._capacity_pool = self.cache_pool
         self._refresh_capacity_extend(target, source)
+        self._refresh_capacity_decode(
+            target.decode_rows, live, source.cu_extend_seq_lens[-1], token_capacity
+        )
         self.forward_extend_metadata = target
         return True
+
+    @staticmethod
+    def _prompt_extend_metadata(live: _LiveRequests) -> MHAExtendMetadata:
+        """The forward's prefill chunks (its leading requests) as an extend."""
+        num_extends = live.num_extends
+        seq_lens = live.seq_lens[:num_extends]
+        query_lens = live.extend_seq_lens.to(torch.int32)
+        query_lens_cpu = [int(x) for x in live.extend_seq_lens_cpu.tolist()]
+        prefix_cpu = [int(x) for x in live.extend_prefix_lens_cpu.tolist()]
+        cu_cpu = [0]
+        for length in query_lens_cpu:
+            cu_cpu.append(cu_cpu[-1] + length)
+        pad = torch.nn.functional.pad
+        return MHAExtendMetadata(
+            page_table=live.page_table[:num_extends],
+            seq_lens=seq_lens,
+            extend_seq_lens=query_lens,
+            cu_extend_seq_lens=pad(
+                torch.cumsum(query_lens, 0, dtype=torch.int32), (1, 0)
+            ),
+            cu_seqlens_kv=pad(torch.cumsum(seq_lens, 0, dtype=torch.int32), (1, 0)),
+            extend_prefix_lens=seq_lens - query_lens,
+            extend_seq_lens_cpu=query_lens_cpu,
+            cu_extend_seq_lens_cpu=cu_cpu,
+            cache_seqlens_cpu=[p + q for p, q in zip(prefix_cpu, query_lens_cpu)],
+            max_extend_seq_len=max(query_lens_cpu, default=0),
+            max_seqlen_k=max(
+                (p + q for p, q in zip(prefix_cpu, query_lens_cpu)), default=0
+            ),
+            is_mixed=False,
+            max_extend_prefix_len=max(prefix_cpu, default=0),
+        )
+
+    def _refresh_capacity_decode(
+        self,
+        target: _CapacityDecodeRows,
+        live: _LiveRequests,
+        prompt_rows: torch.Tensor,
+        token_capacity: int,
+    ) -> None:
+        """Point a shape's decode slots at this forward's decode windows, in
+        place: request ``i`` after the prefill chunks takes slot ``i``, its
+        rows starting after the prompt rows and the earlier windows' kept
+        rows (all ``width``, or the packed counts)."""
+        num_extends = live.num_extends
+        num_decodes = live.seq_lens.shape[0] - num_extends
+        width = target.width
+        target.page_table[:num_decodes].copy_(live.page_table[num_extends:])
+        target.page_table[num_decodes:].zero_()
+        target.seq_lens[:num_decodes].copy_(live.seq_lens[num_extends:])
+        # An unused slot reads a window's worth of the first page; its rows
+        # go to the trash row.
+        target.seq_lens[num_decodes:].fill_(width)
+        native = num_decodes * width
+        if num_decodes:
+            device = target.gather.device
+            counts = (
+                torch.full((num_decodes,), width, dtype=torch.int64, device=device)
+                if self._packed_verify_counts is None
+                else self._packed_verify_counts.to(torch.int64)
+            )
+            starts = prompt_rows.to(torch.int64) + torch.cumsum(counts, 0) - counts
+            column = torch.arange(width, device=device)[None, :]
+            kept = column < counts[:, None]
+            target.gather[:native].copy_(
+                (starts[:, None] + torch.minimum(column, counts[:, None] - 1)).flatten()
+            )
+            target.scatter[:native].copy_(
+                torch.where(kept, starts[:, None] + column, token_capacity).flatten()
+            )
+        target.gather[native:].zero_()
+        target.scatter[native:].fill_(token_capacity)
+
+    def supports_packed_mixed_verify(self) -> bool:
+        return (
+            not self.is_draft
+            and self.step_counter is None
+            and self.tree_verify is None
+            and not self.is_mxfp8
+            and not self.is_fp8
+            and self._extend_kernel_capturable(self.head_dim, -1, 0.0, False)
+        )
+
+    def pack_mixed_verify(self, counts: torch.Tensor, total_rows: int) -> None:
+        """The MIXED round's decode request ``i`` keeps its window's first
+        ``counts[i]`` rows (``total_rows`` in all): one cached-KV extend over
+        every request serves the round, eager or at a captured shape."""
+        if self._live_requests is None:
+            raise RuntimeError("pack_mixed_verify before init_forward_metadata")
+        self._packed_verify_counts = counts
+        self._packed_verify_rows = total_rows
+        self.mixed_decode_metadata = None
+        self.forward_extend_metadata = self._mixed_request_metadata()
+        self._live_extend_metadata = self.forward_extend_metadata
+
+    def _mixed_request_metadata(self) -> MHAExtendMetadata:
+        """A MIXED round as one cached-KV extend over every request: each
+        prefill request's chunk, then each decode request's window rows (all
+        ``spec_num_tokens``, or the kept ones of a packed round), the causal
+        suffix of its cache (the prologue has written them)."""
+        live = self._live_requests
+        if live is None:
+            raise RuntimeError("prepare_prefill_metadata before init_forward_metadata")
+        bs = live.seq_lens.shape[0]
+        num_decodes = bs - live.num_extends
+        width = self.spec_num_tokens
+        counts = self._packed_verify_counts
+        decode_lens = (
+            live.seq_lens.new_full((num_decodes,), width)
+            if counts is None
+            else counts.to(torch.int32)
+        )
+        query_lens = torch.cat((live.extend_seq_lens.to(torch.int32), decode_lens))
+        seq_lens = live.seq_lens
+        if counts is not None:
+            # The cache a kept row sees ends at its own row.
+            seq_lens = torch.cat(
+                (
+                    seq_lens[: live.num_extends],
+                    seq_lens[live.num_extends :] - width + decode_lens,
+                )
+            )
+        # Host lengths: a packed round's per-request split lives on the device,
+        # and host readers need only the total and a bound. A split that sums
+        # to the kept rows, none past the window, stands in for it.
+        query_lens_cpu = [int(x) for x in live.extend_seq_lens_cpu.tolist()]
+        if counts is None:
+            query_lens_cpu += [width] * num_decodes
+        else:
+            rows, extra = divmod(self._packed_verify_rows, num_decodes)
+            query_lens_cpu += [rows + 1] * extra + [rows] * (num_decodes - extra)
+        cu_cpu = [0]
+        for length in query_lens_cpu:
+            cu_cpu.append(cu_cpu[-1] + length)
+        pad = torch.nn.functional.pad
+        return MHAExtendMetadata(
+            page_table=live.page_table,
+            seq_lens=seq_lens,
+            extend_seq_lens=query_lens,
+            cu_extend_seq_lens=pad(
+                torch.cumsum(query_lens, 0, dtype=torch.int32), (1, 0)
+            ),
+            cu_seqlens_kv=pad(torch.cumsum(seq_lens, 0, dtype=torch.int32), (1, 0)),
+            extend_prefix_lens=seq_lens - query_lens,
+            extend_seq_lens_cpu=query_lens_cpu,
+            cu_extend_seq_lens_cpu=cu_cpu,
+            # Decode lengths live only on the device.
+            cache_seqlens_cpu=[],
+            max_extend_seq_len=max(*query_lens_cpu, width),  # a true bound per request
+            max_seqlen_k=self.max_context_len,
+            is_mixed=True,
+            max_extend_prefix_len=int(live.extend_prefix_lens_cpu.max().item()),
+        )
 
     def _allocate_capacity_extend(
         self, token_capacity: int, bs: int, source: MHAExtendMetadata
@@ -479,6 +697,17 @@ class MHAAttnBackend(PagedAttentionBackend):
         def rows(tensor: torch.Tensor, n: int) -> torch.Tensor:
             return tensor.new_zeros((n, *tensor.shape[1:]))
 
+        width = self.spec_num_tokens
+        index = torch.zeros(
+            bs * width, dtype=torch.int64, device=source.seq_lens.device
+        )
+        decode_rows = _CapacityDecodeRows(
+            page_table=rows(source.page_table, bs),
+            seq_lens=rows(source.seq_lens, bs),
+            gather=index,
+            scatter=index.clone(),
+            width=width,
+        )
         return MHAExtendMetadata(
             page_table=rows(source.page_table, bs),
             seq_lens=rows(source.seq_lens, bs),
@@ -495,6 +724,7 @@ class MHAAttnBackend(PagedAttentionBackend):
             max_seqlen_k=self.max_context_len,
             is_mixed=False,
             capacity=True,
+            decode_rows=decode_rows,
         )
 
     def _refresh_capacity_extend(
@@ -533,11 +763,8 @@ class MHAAttnBackend(PagedAttentionBackend):
     @property
     def prefill_metadata_is_capture_ready(self) -> bool:
         metadata = self.forward_extend_metadata
-        return (
-            metadata is not None
-            and metadata.capacity
-            and self.mixed_decode_metadata is None
-        )
+        # A MIXED round's capacity metadata covers its decode windows too.
+        return metadata is not None and metadata.capacity
 
     def runs_attention_inline(self, layer: PagedAttention, *, sinks: bool) -> bool:
         return (
@@ -1045,6 +1272,32 @@ class MHAAttnBackend(PagedAttentionBackend):
         rows = torch.arange(output.shape[0], device=output.device)
         live = (rows < metadata.cu_extend_seq_lens[-1])[:, None, None]
         output = torch.where(live, output, output.new_zeros(()))
+        decode = metadata.decode_rows
+        if decode is not None:
+            # The decode windows: the decode kernel at the full window width
+            # (a GQA group shares each key load, unlike the extend tiles),
+            # written back to the rows the forward kept.
+            windows = mha_decode_with_kvcache(
+                q=q.index_select(0, decode.gather),
+                k_cache=k_cache,
+                v_cache=v_cache,
+                page_table=decode.page_table,
+                cache_seqlens=decode.seq_lens,
+                window_left=layer.sliding_window_size,
+                window_sink=layer.sliding_window_sink,
+                logit_cap=layer.logit_cap,
+                softmax_scale=layer.scaling,
+                sinks=sinks,
+                max_seqlen_k=self.max_context_len,
+                max_seqlen_q=decode.width,
+                schedule=None,
+                solution=self.kernel_solution,
+            )
+            with_trash = torch.cat((output, output.new_zeros((1, *output.shape[1:]))))
+            with_trash.index_copy_(
+                0, decode.scatter, windows.view(-1, *output.shape[1:])
+            )
+            output = with_trash[:-1]
         return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def _forward_extend(

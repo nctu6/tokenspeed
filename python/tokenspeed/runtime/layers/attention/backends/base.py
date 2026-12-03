@@ -434,6 +434,27 @@ class AttentionBackend(CachePoolBinding, ABC):
         """Whether the current execution metadata supports a captured forward."""
         return False
 
+    def supports_packed_mixed_verify(self) -> bool:
+        """Whether a MIXED round can verify only some rows of each decode
+        request's window (:meth:`pack_mixed_verify`)."""
+        return False
+
+    def pack_mixed_verify(
+        self, decode_rows: torch.Tensor, counts: torch.Tensor
+    ) -> None:
+        """Make this MIXED round's attention and KV writes cover each decode
+        request's first ``counts[i]`` window rows only.
+
+        Args:
+            decode_rows: ``[sum(counts)]`` int64 indices of the kept rows into
+                the round's native decode rows (request-major, full windows).
+            counts: ``[num_decodes]`` int64 rows each decode request keeps,
+                its window's first ones.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot pack a MIXED round's verify rows"
+        )
+
     def runs_attention_inline(self, layer, *, sinks: bool) -> bool:
         """Whether a paged attention layer's core attention runs inside the
         graph being recorded instead of at its eager break

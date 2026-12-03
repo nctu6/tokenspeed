@@ -261,6 +261,18 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         """Whether this forward's metadata is a captured shape's storage."""
         return False
 
+    def supports_packed_mixed_verify(self) -> bool:
+        """Whether this leaf can attend a MIXED round whose decode requests
+        keep only their windows' first rows (:meth:`pack_mixed_verify`)."""
+        return False
+
+    def pack_mixed_verify(self, counts: torch.Tensor, total_rows: int) -> None:
+        """Attend this MIXED round with decode request ``i`` keeping its
+        window's first ``counts[i]`` rows, ``total_rows`` in all."""
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot pack a MIXED round's verify rows"
+        )
+
     def runs_attention_inline(self, layer: PagedAttention, *, sinks: bool) -> bool:
         """Whether ``layer``'s core attention runs inside the graph being
         recorded instead of at an eager break."""

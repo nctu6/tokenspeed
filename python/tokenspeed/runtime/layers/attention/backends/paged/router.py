@@ -813,6 +813,24 @@ class CacheGroupRouter(AttentionBackend):
     def runs_attention_inline(self, layer: PagedAttention, *, sinks: bool) -> bool:
         return self._leaf_for(layer).runs_attention_inline(layer, sinks=sinks)
 
+    def supports_packed_mixed_verify(self) -> bool:
+        return (
+            self.step_counter is None
+            and self._offload_adapter is None
+            and all(
+                leaf.supports_packed_mixed_verify() for leaf in self.leaves.values()
+            )
+        )
+
+    def pack_mixed_verify(
+        self, decode_rows: torch.Tensor, counts: torch.Tensor
+    ) -> None:
+        if not self.supports_packed_mixed_verify():
+            raise RuntimeError("this router cannot pack a MIXED round's verify rows")
+        self.stacks.pack_decode_rows(decode_rows)
+        for leaf in self.leaves.values():
+            leaf.pack_mixed_verify(counts, int(decode_rows.shape[0]))
+
     def refresh_decode_metadata(
         self,
         bs: int,
@@ -1091,7 +1109,7 @@ class CacheGroupRouter(AttentionBackend):
         """One layer's attention: an eager break of a prefill graph, unless
         the layer's leaf runs it inside the graph (capacity prefill)."""
         args = (q, k, v, layer, token_to_kv_pool, forward_mode, bs, save_kv_cache)
-        if forward_mode.is_extend() and self.runs_attention_inline(
+        if forward_mode.is_extend_or_mixed() and self.runs_attention_inline(
             layer, sinks=kwargs.get("sinks") is not None
         ):
             return self._forward(*args, record_kv_cache=record_kv_cache, **kwargs)
