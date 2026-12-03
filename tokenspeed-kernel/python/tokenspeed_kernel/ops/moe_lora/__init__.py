@@ -38,8 +38,7 @@ pressure stays bounded regardless of adapter rank (r=16 to r=256).
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
+from tokenspeed_kernel._triton import tl, triton
 
 # ── Gate/Up Expand ───────────────────────────────────────────────────────────
 #

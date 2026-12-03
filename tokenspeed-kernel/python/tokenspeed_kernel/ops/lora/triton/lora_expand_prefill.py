@@ -51,7 +51,10 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.lora.triton.kernel_utils import _resolve_token_positions
-from tokenspeed_kernel.ops.lora.triton.tuning import load_kernel_cache
+from tokenspeed_kernel.ops.lora.triton.tuning import (
+    default_config_prune,
+    load_kernel_cache,
+)
 
 _PREFILL_EXPAND_CONFIGS = [
     triton.Config(
@@ -69,8 +72,12 @@ _PREFILL_EXPAND_CONFIGS = [
 ]
 
 
+_PREFILL_EXPAND_DEFAULT_CONFIG = triton.Config({"BLOCK_S": 32, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4, num_stages=2)
+
+
 @triton.autotune(
     configs=_PREFILL_EXPAND_CONFIGS,
+    prune_configs_by=default_config_prune(_PREFILL_EXPAND_DEFAULT_CONFIG),
     key=["OUTPUT_DIM", "MAX_RANK", "NUM_SLICES"],
     restore_value=["output"],
 )
@@ -143,7 +150,7 @@ def _lora_expand_prefill_kernel(
         + slice_id * K * x_stride_1
         + (s_physical[:, None] * x_stride_0 + k_offset[None, :] * x_stride_1)
     )
-    w_ptrs = (weights + w_index * w_stride_0 + slice_start * w_stride_1) + (
+    w_ptrs = (weights + w_index.to(tl.int64) * w_stride_0 + slice_start * w_stride_1) + (
         k_offset[:, None] * w_stride_2 + n_offset[None, :] * w_stride_1
     )
 

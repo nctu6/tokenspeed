@@ -61,7 +61,7 @@ from tokenspeed_kernel.ops.lora.triton.lora_shrink import (
     _lora_shrink_kernel,
     lora_shrink_fwd,
 )
-from tokenspeed_kernel.ops.lora.triton.tuning import save_kernel_cache
+from tokenspeed_kernel.ops.lora.triton.tuning import enable_sweep, save_kernel_cache
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +202,7 @@ def main() -> int:
     args = p.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    enable_sweep(True)
 
     intermediate_per_tp = args.intermediate // args.tp_size
 

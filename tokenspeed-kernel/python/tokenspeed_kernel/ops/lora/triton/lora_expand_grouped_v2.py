@@ -42,7 +42,10 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.ops.lora.triton.tuning import load_kernel_cache
+from tokenspeed_kernel.ops.lora.triton.tuning import (
+    default_config_prune,
+    load_kernel_cache,
+)
 
 _GROUPED_V2_CONFIGS = [
     triton.Config(
@@ -60,8 +63,12 @@ _GROUPED_V2_CONFIGS = [
 ]
 
 
+_GROUPED_V2_DEFAULT_CONFIG = triton.Config({"BLOCK_S": 16, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4, num_stages=2)
+
+
 @triton.autotune(
     configs=_GROUPED_V2_CONFIGS,
+    prune_configs_by=default_config_prune(_GROUPED_V2_DEFAULT_CONFIG),
     key=["N", "MAX_RANK"],
     restore_value=["output"],
 )
@@ -127,12 +134,12 @@ def _lora_expand_grouped_v2_kernel(
     s_offset = tl.arange(0, BLOCK_S)
     m_valid = s_offset < g_size - m_off
     tok_ptrs = token_indices + g_start + m_off + s_offset
-    ram = tl.load(tok_ptrs, mask=m_valid, other=0)
+    ram = tl.load(tok_ptrs, mask=m_valid, other=0).to(tl.int64)
     s_valid = m_valid[:, None]
 
     # Scattered read of x — no pre-gather needed.
     x_ptrs = x + ram[:, None] * x_stride_0 + k_offset[None, :] * x_stride_1
-    w_ptrs = (weights + w_index * w_stride_0) + (
+    w_ptrs = (weights + w_index.to(tl.int64) * w_stride_0) + (
         k_offset[:, None] * w_stride_2 + n_offset[None, :] * w_stride_1
     )
 

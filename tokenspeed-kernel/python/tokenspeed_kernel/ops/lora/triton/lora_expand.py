@@ -32,7 +32,10 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.lora.triton.kernel_utils import _resolve_token_positions
-from tokenspeed_kernel.ops.lora.triton.tuning import load_kernel_cache
+from tokenspeed_kernel.ops.lora.triton.tuning import (
+    default_config_prune,
+    load_kernel_cache,
+)
 
 # Expand kernel: N = out_dim (large, 4096+), K = max_rank (tiny, 16–128).
 # Tile space targets "large N, small K, small S".  Mirrors sglang's
@@ -61,7 +64,11 @@ _EXPAND_CONFIGS = [
 ]
 
 
-@triton.autotune(configs=_EXPAND_CONFIGS, key=["N", "K"], restore_value=["output"])
+_EXPAND_DEFAULT_CONFIG = triton.Config({"BLOCK_S": 16, "BLOCK_N": 64, "BLOCK_K": 32}, num_warps=4, num_stages=2)
+
+
+@triton.autotune(configs=_EXPAND_CONFIGS,
+    prune_configs_by=default_config_prune(_EXPAND_DEFAULT_CONFIG), key=["N", "K"], restore_value=["output"])
 @triton.jit
 def _lora_expand_kernel(
     x,
@@ -118,7 +125,7 @@ def _lora_expand_kernel(
         sorted_token_ids, seg_start, s_offset, seg_len, SORTED_BY_ADAPTER
     )
     x_ptrs = x + (s_physical[:, None] * x_stride_0 + k_offset[None, :] * x_stride_1)
-    w_ptrs = (weights + w_index * w_stride_0) + (
+    w_ptrs = (weights + w_index.to(tl.int64) * w_stride_0) + (
         k_offset[:, None] * w_stride_2 + n_offset[None, :] * w_stride_1
     )
 

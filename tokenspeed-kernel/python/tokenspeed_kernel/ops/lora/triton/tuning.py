@@ -26,10 +26,16 @@ process re-runs the sweep on the first call to each unique shape.  This
 module persists that cache as JSON next to the kernels so the picks
 survive process restarts and ship in the repo.
 
-Layout: ``configs/<gpu_label>/<kernel_name>.json``.  When a kernel runs
-for the first time on a shape that has no saved entry, Triton falls back
-to the candidate-config sweep (slow) and the result can be saved by a
-follow-up call to :func:`save_kernel_cache`.
+Layout: ``configs/<gpu_label>/<kernel_name>.json``.  Serving never runs the
+candidate sweep: a shape with no saved entry uses the kernel's default
+config (see :func:`default_config_prune`), so its first call compiles once
+instead of benchmarking every candidate, which takes minutes for the expand
+space and cannot run inside CUDA-graph capture.  The offline driver
+(``tune.py``) calls :func:`enable_sweep` and then :func:`save_kernel_cache`.
+
+The autotuner keys a shape by ``(key args..., dtype of every tensor
+argument)``, so a saved entry only matches the Triton version and argument
+list it was recorded with; a stale entry is simply never hit.
 
 Config JSON format::
 
@@ -59,6 +65,34 @@ from tokenspeed_kernel._triton import triton
 logger = logging.getLogger(__name__)
 
 CONFIG_DIR = Path(__file__).parent / "configs"
+
+# Set only by the offline tuning driver; serving keeps the default config.
+_sweep_enabled = False
+
+
+def enable_sweep(enabled: bool) -> None:
+    """Let cache misses benchmark the full candidate list (offline tuning)."""
+    global _sweep_enabled
+    _sweep_enabled = enabled
+
+
+def default_config_prune(default: triton.Config) -> dict:
+    """``prune_configs_by`` for ``@triton.autotune`` that keeps ``default``.
+
+    Args:
+        default: Config used for every shape without a saved pick.  It must
+            be correct for any shape the kernel accepts; block sizes only
+            change performance.
+
+    Returns:
+        A ``prune_configs_by`` dict.  With one config left the autotuner
+        skips benchmarking and caches it for the key.
+    """
+
+    def prune(configs, named_args, **kwargs):
+        return configs if _sweep_enabled else [default]
+
+    return {"early_config_prune": prune}
 
 
 def _gpu_label() -> str:

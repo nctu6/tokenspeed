@@ -43,7 +43,10 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.lora.triton.kernel_utils import _resolve_token_positions
-from tokenspeed_kernel.ops.lora.triton.tuning import load_kernel_cache
+from tokenspeed_kernel.ops.lora.triton.tuning import (
+    default_config_prune,
+    load_kernel_cache,
+)
 
 # Same config space as the decode shrink kernel.
 _PREFILL_SHRINK_CONFIGS = [
@@ -58,7 +61,11 @@ _PREFILL_SHRINK_CONFIGS = [
 ]
 
 
-@triton.autotune(configs=_PREFILL_SHRINK_CONFIGS, key=["N", "K", "NUM_SLICES"])
+_PREFILL_SHRINK_DEFAULT_CONFIG = triton.Config({"BLOCK_S": 32, "BLOCK_N": 32, "BLOCK_K": 128}, num_warps=4, num_stages=3)
+
+
+@triton.autotune(configs=_PREFILL_SHRINK_CONFIGS,
+    prune_configs_by=default_config_prune(_PREFILL_SHRINK_DEFAULT_CONFIG), key=["N", "K", "NUM_SLICES"])
 @triton.jit
 def _lora_shrink_prefill_kernel(
     x,
@@ -117,23 +124,25 @@ def _lora_shrink_prefill_kernel(
     )
 
     x_ptrs = x + (s_physical[:, None] * x_stride_0 + k_offset[None, :] * x_stride_1)
-    w_ptrs = (weights + w_index * w_stride_0) + (
+    w_ptrs = (weights + w_index.to(tl.int64) * w_stride_0) + (
         k_offset[:, None] * w_stride_2 + n_offset[None, :] * w_stride_1
     )
 
     s_mask = s_offset[:, None] < seg_len
     n_mask = n_offset[None, :] < cur_n
     partial_sum = tl.zeros((BLOCK_S, BLOCK_N), dtype=tl.float32)
-    for k in range(K // BLOCK_K):
+    # in_dim need not be a multiple of BLOCK_K: mask the last K tile.
+    for k in range(tl.cdiv(K, BLOCK_K)):
+        k_mask = k_offset < K - k * BLOCK_K
         x_tile = tl.load(
             x_ptrs,
-            mask=s_mask,
+            mask=s_mask & k_mask[None, :],
             other=0.0,
             eviction_policy="evict_first",
         )
         w_tile = tl.load(
             w_ptrs,
-            mask=n_mask,
+            mask=k_mask[:, None] & n_mask,
             other=0.0,
             eviction_policy="evict_last",
         )
