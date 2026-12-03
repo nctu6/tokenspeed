@@ -145,6 +145,39 @@ def test_vision_tower_matches_huggingface(monkeypatch):
     torch.testing.assert_close(actual.float(), expected.float(), rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the tower runs on CUDA")
+def test_a_repeated_grid_replays_a_graph_with_the_eager_result(monkeypatch):
+    config = _vision_config()
+    mapping = Mapping(rank=0, world_size=1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    old = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        with torch.device("cuda"):
+            tower = Qwen2_5_VisionTransformer(config, mapping, "visual", None)
+    finally:
+        torch.set_default_dtype(old)
+    torch.manual_seed(0)
+    for p in tower.parameters():
+        torch.nn.init.normal_(p, std=0.05)
+    grids = [GRIDS[1], GRIDS[0], GRIDS[1]]
+    patches = sum(t * h * w for t, h, w in grids)
+    pixels = torch.randn(patches, 3 * 2 * 14 * 14, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        expected = tower._run(pixels, tower._metadata(grids))
+        # The first call sees GRIDS[1] twice: its second image is captured.
+        first = tower(pixels, grids)
+        assert set(tower._image_graphs) == {tuple(GRIDS[1])}
+        second = tower(pixels, grids)
+        assert set(tower._image_graphs) == {tuple(GRIDS[0]), tuple(GRIDS[1])}
+        # The replayed output is a copy: a later replay leaves it as it was.
+        third = tower(pixels.flip(0), grids)
+    torch.testing.assert_close(first, expected, rtol=0, atol=0)
+    torch.testing.assert_close(second, expected, rtol=0, atol=0)
+    assert not torch.equal(third, second)
+    torch.testing.assert_close(second, expected, rtol=0, atol=0)
+
+
 def _image_item(start: int, grid: list[int]):
     from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
 

@@ -284,6 +284,11 @@ class Qwen2_5_VisionTransformer(nn.Module):
         self.merger = Qwen2_5_VisionPatchMerger(
             config, mapping, add_prefix("merger", prefix)
         )
+        # Grid -> CUDA graph of one image, and how often each grid appeared.
+        # A tensor-parallel tower all-reduces inside, which stays eager.
+        self._graphs_allowed = mapping.vision.tp_size == 1
+        self._image_graphs: dict[tuple[int, int, int], _ImageGraph] = {}
+        self._grids_seen: dict[tuple[int, int, int], int] = {}
 
     @property
     def dtype(self) -> torch.dtype:
@@ -307,17 +312,58 @@ class Qwen2_5_VisionTransformer(nn.Module):
         ]
 
     def forward(self, pixel_values: torch.Tensor, grid_thw: list[list[int]]):
-        """Image features ``[merged tokens, out_hidden_size]`` in input order."""
-        merge_unit = self.spatial_merge_size**2
-        x = pixel_values.to(device=self.device, dtype=self.dtype).view(
-            -1,
-            self.in_channels,
-            self.temporal_patch_size,
-            self.patch_size,
-            self.patch_size,
-        )
-        x = self.patch_embed(x).view(-1, self.hidden_size)
+        """Image features ``[merged tokens, out_hidden_size]`` in input order.
 
+        An image whose grid repeats replays a CUDA graph of the tower for that
+        grid (``_ImageGraph``), the same kernels without the per-op launch
+        cost that bounds an eager call (a 1024-patch image took 17 ms eager
+        against 5 ms on the device). The other images run eager together.
+        """
+        pixel_values = pixel_values.to(device=self.device, dtype=self.dtype)
+        if (
+            not self._graphs_allowed
+            or self.device.type != "cuda"
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return self._run(pixel_values, self._metadata(grid_thw))
+        rows = [t * h * w for t, h, w in grid_thw]
+        starts = np.concatenate([[0], np.cumsum(rows)])
+        outputs: list[torch.Tensor | None] = [None] * len(grid_thw)
+        eager = []
+        for i, grid in enumerate(grid_thw):
+            graph = self._image_graph(tuple(grid))
+            if graph is None:
+                eager.append(i)
+            else:
+                outputs[i] = graph.run(pixel_values[starts[i] : starts[i + 1]])
+        if eager:
+            merge_unit = self.spatial_merge_size**2
+            grids = [grid_thw[i] for i in eager]
+            pixels = torch.cat([pixel_values[starts[i] : starts[i + 1]] for i in eager])
+            features = self._run(pixels, self._metadata(grids))
+            for i, part in zip(
+                eager, features.split([rows[i] // merge_unit for i in eager])
+            ):
+                outputs[i] = part
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+
+    def _image_graph(self, grid: tuple[int, int, int]) -> _ImageGraph | None:
+        """The graph for one image of ``grid``: captured the second time the
+        grid appears, while fewer than ``MAX_IMAGE_GRAPHS`` exist."""
+        graph = self._image_graphs.get(grid)
+        if graph is not None:
+            return graph
+        seen = self._grids_seen.get(grid, 0) + 1
+        self._grids_seen[grid] = seen
+        if seen < 2 or len(self._image_graphs) >= MAX_IMAGE_GRAPHS:
+            return None
+        graph = _ImageGraph(self, grid)
+        self._image_graphs[grid] = graph
+        return graph
+
+    def _metadata(self, grid_thw: list[list[int]]) -> dict:
+        """The device inputs a grid list's tower forward reads besides the
+        pixels: rotary tables and window order, and both attentions' CSR."""
         pos_ids = torch.cat(
             [
                 _rot_pos_ids(h, w, self.spatial_merge_size).repeat(t, 1)
@@ -331,7 +377,6 @@ class Qwen2_5_VisionTransformer(nn.Module):
         cos, sin = cos[pos_ids].flatten(1), sin[pos_ids].flatten(1)
         # NeoX halves at full head width, once for every block.
         cos, sin = torch.cat((cos, cos), dim=-1), torch.cat((sin, sin), dim=-1)
-
         order, window_indptr = window_index(
             grid_thw,
             window_size=self.window_size,
@@ -339,26 +384,83 @@ class Qwen2_5_VisionTransformer(nn.Module):
             patch_size=self.patch_size,
         )
         order_t = torch.from_numpy(order).to(self.device)
-        seq = x.shape[0]
-
-        def by_window(t: torch.Tensor) -> torch.Tensor:
-            return t.view(seq // merge_unit, merge_unit, -1)[order_t].view(seq, -1)
-
-        x, cos, sin = by_window(x), by_window(cos), by_window(sin)
         frames = np.repeat([h * w for _, h, w in grid_thw], [t for t, _, _ in grid_thw])
         full_indptr = np.concatenate([[0], np.cumsum(frames)]).astype(np.int32)
-        full = (torch.from_numpy(full_indptr).to(self.device), int(frames.max()))
-        windowed = (
-            torch.from_numpy(window_indptr).to(self.device),
-            int(np.diff(window_indptr).max()),
+        merge_unit = self.spatial_merge_size**2
+        return {
+            "order": order_t,
+            "inverse_order": torch.argsort(order_t),
+            "cos": _by_window(cos, order_t, merge_unit),
+            "sin": _by_window(sin, order_t, merge_unit),
+            "full": (torch.from_numpy(full_indptr).to(self.device), int(frames.max())),
+            "windowed": (
+                torch.from_numpy(window_indptr).to(self.device),
+                int(np.diff(window_indptr).max()),
+            ),
+        }
+
+    def _run(self, pixel_values: torch.Tensor, metadata: dict) -> torch.Tensor:
+        """The tower over ``pixel_values`` (already on the device): no host
+        sync and no host-to-device copy, so a CUDA graph can record it."""
+        x = pixel_values.view(
+            -1,
+            self.in_channels,
+            self.temporal_patch_size,
+            self.patch_size,
+            self.patch_size,
         )
+        x = self.patch_embed(x).view(-1, self.hidden_size)
+        x = _by_window(x, metadata["order"], self.spatial_merge_size**2)
         for i, block in enumerate(self.blocks):
-            cu_seqlens, max_seqlen = (
-                full if i in self.fullatt_block_indexes else windowed
+            cu_seqlens, max_seqlen = metadata[
+                "full" if i in self.fullatt_block_indexes else "windowed"
+            ]
+            x = block(
+                x,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                cos=metadata["cos"],
+                sin=metadata["sin"],
             )
-            x = block(x, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen, cos=cos, sin=sin)
-        x = self.merger(x)
-        return x[torch.argsort(order_t)]
+        return self.merger(x)[metadata["inverse_order"]]
+
+
+def _by_window(t: torch.Tensor, order: torch.Tensor, merge_unit: int) -> torch.Tensor:
+    """Rows of ``t`` (patches) regrouped by merged token into window order."""
+    seq = t.shape[0]
+    return t.view(seq // merge_unit, merge_unit, -1)[order].view(seq, -1)
+
+
+# Image grids a tower keeps a CUDA graph for (each holds its activations).
+MAX_IMAGE_GRAPHS = 4
+
+
+class _ImageGraph:
+    """A CUDA graph of the vision tower over one image of a fixed grid.
+
+    The grid fixes every shape and the metadata, captured once; a replay
+    copies the image's pixels into the graph's input and returns a copy of
+    its output.
+    """
+
+    def __init__(self, tower: Qwen2_5_VisionTransformer, grid: tuple[int, int, int]):
+        t, h, w = grid
+        width = tower.in_channels * tower.temporal_patch_size * tower.patch_size**2
+        self.metadata = tower._metadata([list(grid)])
+        self.pixels = torch.zeros(
+            (t * h * w, width), dtype=tower.dtype, device=tower.device
+        )
+        run = lambda: tower._run(self.pixels, self.metadata)  # noqa: E731
+        # Warm the launch paths outside the capture.
+        run()
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, capture_error_mode="thread_local"):
+            self.output = run()
+
+    def run(self, pixels: torch.Tensor) -> torch.Tensor:
+        self.pixels.copy_(pixels)
+        self.graph.replay()
+        return self.output.clone()
 
 
 class Qwen2_5_VLForConditionalGeneration(BaseCausalLM):
