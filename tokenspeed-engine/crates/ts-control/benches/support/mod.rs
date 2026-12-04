@@ -213,6 +213,7 @@ pub fn limits(config: &Config) -> IngressLimits {
             lm_head_tp_under_dp: false,
             computes_prompt_logprobs: true,
         },
+        lora_adapters: Vec::new(),
     }
 }
 

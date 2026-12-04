@@ -192,6 +192,7 @@ struct AdmitRow {
     stop_token_ids: Vec<i32>,
     token_limit: i64,
     multimodal: Option<Vec<Bytes>>,
+    lora_id: i32,
 }
 
 /// What the two threads share. The lock is a leaf: nobody takes the GIL
@@ -435,6 +436,7 @@ impl DataPlane for PythonDataPlane {
                 stop_token_ids: stop.stop_token_ids,
                 token_limit: stop.token_limit,
                 multimodal: request.multimodal.clone(),
+                lora_id: request.lora_id,
             });
         }
         self.queue(Op::Admit(rows))
@@ -763,6 +765,7 @@ fn run(
                                 .into_any(),
                                 None => py.None().into_bound(py),
                             },
+                            row.lora_id.into_pyobject(py)?.into_any(),
                         ],
                     )
                 })

@@ -104,6 +104,9 @@ wire_struct! {
         pub cache_group_id: Option<String> = None,
         /// Candidate remote checkpoint boundaries, never proof of a cache hit.
         pub shared_prefix_tokens: Vec<i32> = Vec::new(),
+        /// The LoRA adapter (a `--lora-modules` name) to serve the request
+        /// with; `None` for the base model.
+        pub lora_name: Option<String> = None,
     }
 }
 
@@ -138,6 +141,7 @@ impl TokenizedGenerateReqInput {
             cache_session_id: None,
             cache_group_id: None,
             shared_prefix_tokens: Vec::new(),
+            lora_name: None,
         }
     }
 }

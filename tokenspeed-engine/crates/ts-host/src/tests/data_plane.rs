@@ -273,6 +273,7 @@ fn admission_identity_and_stop_criteria_reach_python_together() {
         multimodal: None,
         embeddings: Vec::new(),
         grammar: None,
+        lora_id: 3,
     };
     data_plane.admit(&[request]).unwrap();
     data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
@@ -286,6 +287,7 @@ fn admission_identity_and_stop_criteria_reach_python_together() {
         assert_eq!(row.get_item(1).unwrap().extract::<u64>().unwrap(), 42);
         assert_eq!(row.get_item(3).unwrap().extract::<Vec<i32>>().unwrap(), [9]);
         assert_eq!(row.get_item(4).unwrap().extract::<i64>().unwrap(), 11);
+        assert_eq!(row.get_item(6).unwrap().extract::<i32>().unwrap(), 3);
     });
 }
 

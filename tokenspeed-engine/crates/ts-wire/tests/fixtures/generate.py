@@ -175,6 +175,7 @@ def _generate_text() -> list[bytes]:
             cache_session_id="cache-session",
             cache_group_id="cache-group",
             shared_prefix_tokens=[1, 3],
+            lora_name="sql-adapter",
         )
     )
 

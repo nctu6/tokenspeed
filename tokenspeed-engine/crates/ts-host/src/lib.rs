@@ -491,6 +491,7 @@ impl HostConfig {
                         computes_prompt_logprobs: role != Role::Decode,
                     }
                 },
+                lora_adapters: config.getattr("lora_adapters")?.extract()?,
             },
             stream_interval: config.getattr("stream_interval")?.extract()?,
             spec_num_tokens: config.getattr("spec_num_tokens")?.extract()?,

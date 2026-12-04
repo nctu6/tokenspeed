@@ -198,6 +198,7 @@ fn generate_text() {
             cache_session_id: Some(s("cache-session")),
             cache_group_id: Some(s("cache-group")),
             shared_prefix_tokens: vec![1, 3],
+            lora_name: Some(s("sql-adapter")),
         },
     );
 }

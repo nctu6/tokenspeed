@@ -71,6 +71,9 @@ pub struct IngressLimits {
     pub reasoning_usage: Option<ReasoningGrammar>,
     /// Which logprobs beyond the sampled tokens' the engine returns.
     pub logprobs: LogprobServability,
+    /// The `--lora-modules` adapter names; adapter `i` has id `i + 1`, and
+    /// id 0 is the base model.
+    pub lora_adapters: Vec<String>,
 }
 
 /// Most top-k alternatives a request may ask for per position.
@@ -195,6 +198,8 @@ pub struct Admission {
     pub embeddings: Vec<EmbeddingItem>,
     /// The grammar its output follows, compiled before it is scheduled.
     pub grammar: Option<crate::grammar::GrammarKey>,
+    /// Its LoRA adapter id, 0 for the base model.
+    pub lora_id: i32,
 }
 
 /// The outcome of admitting one request.
@@ -224,6 +229,23 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
     };
     let view = request_view(&request, limits);
     let bootstrap = bootstrap_info(&request);
+    let lora_id = request.lora_name.as_deref().map(|name| {
+        limits
+            .lora_adapters
+            .iter()
+            .position(|loaded| loaded == name)
+            .map(|index| index as i32 + 1)
+            .ok_or_else(|| {
+                if limits.lora_adapters.is_empty() {
+                    format!("LoRA adapter {name:?} requested, but the engine serves none")
+                } else {
+                    format!(
+                        "unknown LoRA adapter {name:?}; loaded: {}",
+                        limits.lora_adapters.join(", ")
+                    )
+                }
+            })
+    });
     let embeddings = request
         .multimodal_inputs
         .as_ref()
@@ -253,6 +275,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         .validation_error
         .clone()
         .or_else(|| embeddings.as_ref().err().cloned())
+        .or_else(|| lora_id.clone().and_then(Result::err))
         .or(unanswerable)
         .or_else(|| {
             request
@@ -391,6 +414,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         multimodal,
         embeddings: embeddings.unwrap_or_default(),
         grammar,
+        lora_id: lora_id.and_then(Result::ok).unwrap_or(0),
     })))
 }
 
@@ -627,6 +651,7 @@ mod tests {
                 lm_head_tp_under_dp: false,
                 computes_prompt_logprobs: true,
             },
+            lora_adapters: Vec::new(),
         }
     }
 
@@ -658,6 +683,31 @@ mod tests {
             },
             Admitted::Run(admission) => panic!("expected a refusal, admitted {}", admission.rid),
         }
+    }
+
+    #[test]
+    fn a_lora_name_resolves_to_its_load_order_id() {
+        let served = IngressLimits {
+            lora_adapters: vec!["sql".to_owned(), "code".to_owned()],
+            ..limits()
+        };
+        let lora = |name: Option<&str>| TokenizedGenerateReqInput {
+            lora_name: name.map(str::to_owned),
+            ..request("r1", vec![1, 2, 3], SamplingParams::default())
+        };
+        for (name, id) in [(None, 0), (Some("sql"), 1), (Some("code"), 2)] {
+            let Some(Admitted::Run(admission)) = admit(lora(name), &served) else {
+                panic!("expected {name:?} to be admitted");
+            };
+            assert_eq!(admission.lora_id, id, "{name:?}");
+        }
+        let message = refused_message(admit(lora(Some("chat")), &served).unwrap());
+        assert!(
+            message.contains("unknown LoRA adapter \"chat\""),
+            "{message}"
+        );
+        let message = refused_message(admit(lora(Some("sql")), &limits()).unwrap());
+        assert!(message.contains("serves none"), "{message}");
     }
 
     #[test]
