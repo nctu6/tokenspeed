@@ -364,3 +364,103 @@ def test_unknown_module_and_unsupported_adapters_fail(tmp_path, adapters):
     manager = _manager(_model(), adapters)
     with pytest.raises(KeyError, match="not loaded"):
         manager.prepare([7], [1])
+
+
+class _Gdn(nn.Module):
+    def __init__(self, prefix):
+        super().__init__()
+        self.in_proj_qkvz = MergedColumnParallelLinear(
+            HIDDEN,
+            [64, 64, 128, 128],
+            bias=False,
+            params_dtype=DTYPE,
+            prefix=f"{prefix}.in_proj_qkvz",
+        )
+
+
+class _GdnModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList([nn.Module()])
+        self.model.layers[0].linear_attn = _Gdn("model.layers.0.linear_attn")
+
+
+def test_a_module_spanning_several_slices_shares_its_a(tmp_path):
+    # Qwen3.5's stacked table: in_proj_qkv covers slices 0-2 of in_proj_qkvz.
+    stacked = [
+        ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
+        ("in_proj_qkvz.", "in_proj_z.", 3),
+    ]
+    torch.manual_seed(0)
+    model = _GdnModel().cuda()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.normal_(0, 0.05)
+    g = torch.Generator().manual_seed(7)
+    rank, alpha = 4, 8
+    prefix = "model.language_model.layers.0.linear_attn"
+    a_qkv = (torch.randn(rank, HIDDEN, generator=g) / 16).to(DTYPE)
+    b_qkv = (torch.randn(256, rank, generator=g) / 4).to(DTYPE)
+    a_z = (torch.randn(rank, HIDDEN, generator=g) / 16).to(DTYPE)
+    b_z = (torch.randn(128, rank, generator=g) / 4).to(DTYPE)
+    path = tmp_path / "gdn"
+    path.mkdir()
+    save_file(
+        {
+            f"base_model.model.{prefix}.in_proj_qkv.lora_A.weight": a_qkv,
+            f"base_model.model.{prefix}.in_proj_qkv.lora_B.weight": b_qkv,
+            f"base_model.model.{prefix}.in_proj_z.lora_A.weight": a_z,
+            f"base_model.model.{prefix}.in_proj_z.lora_B.weight": b_z,
+        },
+        str(path / "adapter_model.safetensors"),
+    )
+    (path / "adapter_config.json").write_text(
+        json.dumps({"r": rank, "lora_alpha": alpha})
+    )
+    linear = model.model.layers[0].linear_attn.in_proj_qkvz
+    x = torch.randn(5, HIDDEN, device="cuda").to(DTYPE)
+    base = linear(x)[0]
+    manager = LoraManager(
+        model=model,
+        adapters=[load_peft_adapter("gdn", str(path))],
+        num_slots=1,
+        max_rank=rank,
+        max_num_tokens=16,
+        stacked_params=stacked,
+        device=torch.device("cuda"),
+    )
+    manager.prepare([1, 0], [3, 2])
+    out = linear(x)[0]
+    scaling = alpha / rank
+    delta = torch.cat(
+        [
+            x[:3].float() @ a_qkv.float().cuda().T @ b_qkv.float().cuda().T,
+            x[:3].float() @ a_z.float().cuda().T @ b_z.float().cuda().T,
+        ],
+        dim=1,
+    )
+    torch.testing.assert_close(
+        out[:3].float(), base[:3].float() + scaling * delta, atol=3e-2, rtol=2e-2
+    )
+    assert torch.equal(out[3:], base[3:])
+
+
+@pytest.mark.parametrize(
+    "ours, hf, matches",
+    [
+        # Qwen3.5 keeps o_proj on the decoder layer, without self_attn.
+        ("model.layers.11", "model.language_model.layers.11.self_attn", True),
+        ("model.layers.3.self_attn", "layers.3.self_attn", True),
+        ("language_model.model.layers.3.self_attn", "model.layers.3.self_attn", True),
+        ("model.decoder.layers.3.self_attn", "model.encoder.layers.3.self_attn", False),
+        # A shared-expert adapter never lands on a dense MLP.
+        ("model.layers.3.mlp", "model.layers.3.mlp.shared_expert", False),
+        ("model.layers.4.self_attn", "model.layers.3.self_attn", False),
+        ("vision_tower.encoder.layers.3.self_attn", "model.layers.3.self_attn", False),
+    ],
+)
+def test_module_path_alignment(ours, hf, matches):
+    from tokenspeed.runtime.lora.manager import _align
+
+    assert (_align(ours.split("."), hf.split(".")) is not None) == matches

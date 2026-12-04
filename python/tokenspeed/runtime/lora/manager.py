@@ -50,9 +50,13 @@ logger = get_colorful_logger(__name__)
 # never stalls the CPU in steady state.
 _STAGING_SLOTS = 4
 
+# A stacked-params shard id: a QKV letter, a slice index, or the slices one
+# HF module spans (Qwen3.5's in_proj_qkv covers in_proj_qkvz slices 0-2).
+ShardId = int | str | tuple[int, ...]
+
 # Hugging Face projections the common fused linears pack, as
 # ``(fused name, HF name, shard id)``; used when a model defines no table.
-DEFAULT_STACKED_PARAMS: tuple[tuple[str, str, int | str], ...] = (
+DEFAULT_STACKED_PARAMS: tuple[tuple[str, str, ShardId], ...] = (
     ("qkv_proj", "q_proj", "q"),
     ("qkv_proj", "k_proj", "k"),
     ("qkv_proj", "v_proj", "v"),
@@ -64,10 +68,52 @@ _QKV_SHARD = {"q": 0, "k": 1, "v": 2}
 
 @dataclass(frozen=True)
 class _Target:
-    """Where one adapted HF module lands: a base linear and its slice."""
+    """Where one adapted HF module lands: a base linear and its slices."""
 
     module_name: str
-    slice_index: int
+    slice_indices: tuple[int, ...]
+
+
+def _slice_indices(shard: ShardId) -> tuple[int, ...]:
+    if isinstance(shard, str):
+        return (_QKV_SHARD[shard],)
+    if isinstance(shard, tuple):
+        return tuple(int(i) for i in shard)
+    return (int(shard),)
+
+
+# Path components a checkpoint may carry that our module tree drops (the
+# HF side) or adds as an outer wrapper (ours). Anything else must match.
+_HF_NAMESPACES = frozenset({"model", "language_model", "text_model", "self_attn"})
+_OUR_WRAPPERS = frozenset({"model", "language_model", "text_model"})
+
+
+def _align(ours: list[str], hf: list[str]) -> int | None:
+    """Score how well our parent path matches an HF one, None for no match.
+
+    Components are matched from the end. An HF component may be skipped
+    only if it is a namespace (:data:`_HF_NAMESPACES`); once the HF path is
+    used up, our remaining leading components must be wrappers. Every
+    layer index must match. The score is the number of matched components.
+    """
+    i, j, matched = len(ours) - 1, len(hf) - 1, 0
+    while i >= 0 and j >= 0:
+        if ours[i] == hf[j]:
+            matched, i, j = matched + 1, i - 1, j - 1
+        elif hf[j] in _HF_NAMESPACES:
+            j -= 1
+        elif ours[i] in _OUR_WRAPPERS and all(c in _HF_NAMESPACES for c in hf[: j + 1]):
+            i -= 1
+        else:
+            return None
+    if any(c not in _HF_NAMESPACES for c in hf[: j + 1]):
+        return None
+    if any(c not in _OUR_WRAPPERS for c in ours[: i + 1]):
+        return None
+    if not any(c.isdigit() for c in ours):
+        # A model-global module (lm_head, embeddings) is not adapted yet.
+        return None
+    return matched
 
 
 def _slice_layout(module: LinearBase) -> tuple[tuple[int, ...], int]:
@@ -153,7 +199,7 @@ class LoraManager:
         num_slots: int,
         max_rank: int,
         max_num_tokens: int,
-        stacked_params: Sequence[tuple[str, str, int | str]],
+        stacked_params: Sequence[tuple[str, str, ShardId]],
         device: torch.device,
     ) -> None:
         if len(adapters) > num_slots:
@@ -248,52 +294,42 @@ class LoraManager:
     def _resolve(
         hf_module: str,
         linears: dict[str, LinearBase],
-        stacked_params: Sequence[tuple[str, str, int | str]],
+        stacked_params: Sequence[tuple[str, str, ShardId]],
     ) -> _Target:
-        """Find the base linear (and slice) a PEFT module path adapts.
+        """Find the base linear (and slices) a PEFT module path adapts.
 
         The leaf is mapped through the stacked table (``q_proj`` ->
-        ``qkv_proj`` slice 0); the parent path is matched against our module
-        names by the longest common suffix, which absorbs checkpoint
-        namespaces such as ``model.language_model.`` that loaders remap.
+        ``qkv_proj`` slice 0); the parent path is aligned with our module
+        names from the end (:func:`_align`), which absorbs the namespaces
+        loaders remap (``model.language_model.``, a ``self_attn`` our layer
+        does not have). The best alignment must be unique.
         """
         parent, _, leaf = hf_module.rpartition(".")
-        candidates = [(leaf, 0)]
+        candidates: list[tuple[str, tuple[int, ...]]] = [(leaf, (0,))]
         for fused, hf_name, shard in stacked_params:
-            if leaf == hf_name:
-                index = _QKV_SHARD[shard] if isinstance(shard, str) else int(shard)
-                candidates.insert(0, (fused, index))
-        best: list[tuple[int, str, int]] = []
-        best_score = 0
+            # Tables may write names dotted (".q_proj.") to anchor a match.
+            if leaf == hf_name.strip("."):
+                candidates.insert(0, (fused.strip("."), _slice_indices(shard)))
         hf_parts = parent.split(".")
-        for leaf_name, index in candidates:
+        scored: list[tuple[int, str, tuple[int, ...]]] = []
+        for leaf_name, indices in candidates:
             for name in linears:
                 our_parent, _, our_leaf = name.rpartition(".")
                 if our_leaf != leaf_name:
                     continue
-                parts = our_parent.split(".")
-                score = 0
-                while (
-                    score < min(len(parts), len(hf_parts))
-                    and parts[-1 - score] == hf_parts[-1 - score]
-                ):
-                    score += 1
-                if score > best_score:
-                    best, best_score = [(score, name, index)], score
-                elif score == best_score and score > 0:
-                    best.append((score, name, index))
-        # The match must reach past the layer index (``layers.<n>``).
-        if not best or not any(
-            p.isdigit() for p in hf_parts[len(hf_parts) - best_score :]
-        ):
+                score = _align(our_parent.split("."), hf_parts)
+                if score is not None:
+                    scored.append((score, name, indices))
+        if not scored:
             raise ValueError(f"LoRA module {hf_module!r} matches no linear layer")
-        if len({name for _, name, _ in best}) != 1:
+        top = max(score for score, _, _ in scored)
+        best = {(name, indices) for score, name, indices in scored if score == top}
+        if len(best) != 1:
             raise ValueError(
-                f"LoRA module {hf_module!r} is ambiguous: "
-                f"{sorted({name for _, name, _ in best})}"
+                f"LoRA module {hf_module!r} is ambiguous: {sorted(n for n, _ in best)}"
             )
-        _, name, index = best[0]
-        return _Target(module_name=name, slice_index=index)
+        ((name, indices),) = best
+        return _Target(module_name=name, slice_indices=indices)
 
     def _write_adapter(
         self,
@@ -312,21 +348,24 @@ class LoraManager:
                     f"LoRA {adapter.name}: {hf_module} A has input width "
                     f"{weights.a.shape[1]}, {target.module_name} has {module.input_size}"
                 )
-            if weights.b.shape[0] != full[target.slice_index]:
+            widths = [full[i] for i in target.slice_indices]
+            if weights.b.shape[0] != sum(widths):
                 raise ValueError(
                     f"LoRA {adapter.name}: {hf_module} B has output width "
-                    f"{weights.b.shape[0]}, {target.module_name} slice "
-                    f"{target.slice_index} has {full[target.slice_index]}"
+                    f"{weights.b.shape[0]}, {target.module_name} slices "
+                    f"{target.slice_indices} have {sum(widths)}"
                 )
             slices = per_module.setdefault(target.module_name, [None] * len(full))
-            if slices[target.slice_index] is not None:
-                raise ValueError(
-                    f"LoRA {adapter.name}: two modules map to {target.module_name} "
-                    f"slice {target.slice_index}"
-                )
-            slices[target.slice_index] = _shard(
-                module, target.slice_index, weights.a, weights.b
-            )
+            # A module spanning several slices shares its A across them.
+            for index, b in zip(
+                target.slice_indices, weights.b.split(widths), strict=True
+            ):
+                if slices[index] is not None:
+                    raise ValueError(
+                        f"LoRA {adapter.name}: two modules map to "
+                        f"{target.module_name} slice {index}"
+                    )
+                slices[index] = _shard(module, index, weights.a, b)
         for name, lora in self.linears.items():
             slices = per_module.get(name, [None] * len(lora.slice_sizes))
             lora.write_slot(
@@ -419,7 +458,7 @@ def load_lora_manager(
     max_loras: int | None,
     max_lora_rank: int | None,
     max_num_tokens: int,
-    stacked_params: Sequence[tuple[str, str, int | str]],
+    stacked_params: Sequence[tuple[str, str, ShardId]],
     device: torch.device,
 ) -> LoraManager:
     """Load ``(name, path)`` PEFT adapters onto ``model``.
