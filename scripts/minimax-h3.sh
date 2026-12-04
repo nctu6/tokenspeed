@@ -251,4 +251,6 @@ if [[ "${ULYSSES_DEGREE:-1}" -gt 1 || "${RING_DEGREE:-1}" -gt 1 ]]; then
     export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}"
 fi
 
+# Extra serve flags pass through, e.g. --lora transformer=/path/lora.safetensors
+cmd+=("$@")
 exec "${cmd[@]}"

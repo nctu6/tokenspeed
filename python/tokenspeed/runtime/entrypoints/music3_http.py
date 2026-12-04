@@ -59,6 +59,7 @@ from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from tokenspeed.runtime.diffusion.lora import add_lora_arguments, parse_lora_args
 from tokenspeed.runtime.diffusion.music3_config import (
     DEFAULT_AUDIO_DURATION_S,
     DEFAULT_NUM_INFERENCE_STEPS,
@@ -135,6 +136,7 @@ def parse_music3_argv(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--diffusion-attention-backend", default=None)
     parser.add_argument("--enforce-eager", action="store_true", default=False)
     parser.add_argument("--gpu-memory-utilization", type=float, default=None)
+    add_lora_arguments(parser)
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         logger.info("music3 serve: ignoring non-music flags: %s", " ".join(unknown))
@@ -402,6 +404,7 @@ def serve(argv: list[str], *, host: str | None = None, port: int | None = None) 
         max_window_batch=int(args.max_window_batch),
         enforce_eager=bool(args.enforce_eager),
         acoustic_on_ar_device=not args.no_acoustic_on_ar_device,
+        loras=parse_lora_args(args.lora, args.lora_scale),
     )
     # Fail closed early on bad residency knobs.
     residency = config.resolve_residency()

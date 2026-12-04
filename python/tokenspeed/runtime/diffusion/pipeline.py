@@ -52,6 +52,7 @@ from tokenspeed.runtime.diffusion.config import (
     frames_for_duration,
     resolve_diffusion_checkpoint,
 )
+from tokenspeed.runtime.diffusion.lora import apply_loras
 from tokenspeed.runtime.utils import get_colorful_logger
 
 logger = get_colorful_logger(__name__)
@@ -231,6 +232,7 @@ class H3Pipeline:
                     )
                 rest = flow.init_pipeline(self.model_path, components_manager=rest_mgr)
                 rest.load_components(dtype=dtype)
+                apply_loras([rest], self.config.loras, key_format="minimax_h3")
                 rest = place_resident(rest, "cuda:0", self.config.enable_cpu_offload)
                 self._apply_audio_shift(rest)
                 self._pipe = ("split", conditioner, rest)
@@ -256,6 +258,7 @@ class H3Pipeline:
         if workflow is not None:
             load_kwargs["workflow"] = workflow
         pipe.load_components(**load_kwargs)
+        apply_loras([pipe], self.config.loras, key_format="minimax_h3")
         pipe = place_resident(pipe, device, self.config.enable_cpu_offload)
         self._apply_audio_shift(pipe)
         self._pipe = ("single", pipe)
@@ -351,6 +354,8 @@ class H3Pipeline:
 
         rest = flow.init_pipeline(self.model_path)
         rest.load_components(dtype=dtype)  # host memory
+        # Before the AdaLN memo and CP wrap the DiT.
+        apply_loras([rest], self.config.loras, key_format="minimax_h3")
         self._apply_audio_shift(rest)
         self._adaln_table = AdaLNMemoTable(max_bytes=ADALN_MEMO_MAX_BYTES)
         for dit in _iter_h3_transformers(rest):

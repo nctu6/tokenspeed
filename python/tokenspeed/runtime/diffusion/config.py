@@ -58,6 +58,8 @@ DEFAULT_SHORT_EDGE = 768
 if TYPE_CHECKING:
     from tokenspeed_kernel.platform import PlatformInfo
 
+    from tokenspeed.runtime.diffusion.lora import DiffusionLora
+
 
 def default_ulysses_degree(platform: PlatformInfo, num_gpus: int) -> int:
     """Ulysses degree when neither ``--ulysses-degree`` nor ``--ring`` is given.
@@ -100,6 +102,8 @@ class H3Config:
     text_encoder_tp_size: int = 1
     residency: str = "auto"  # auto | single | device_split | ulysses
     diffusion_attention_backend: str | None = None
+    # LoRA adapters fused into component weights at load (``--lora``).
+    loras: tuple[DiffusionLora, ...] = ()
 
     def load_components_workflow(self) -> str | None:
         """Workflow passed to ``load_components`` (not ``from_pretrained``).

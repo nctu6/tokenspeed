@@ -70,6 +70,7 @@ def test_residency_resolution():
             enable_cpu_offload=False,
             memory_reserve_margin="12GB",
             residency=residency,
+            loras=(),
         )
 
     assert cfg(2, "auto").resolve_residency() == "device_split"

@@ -52,6 +52,7 @@ from tokenspeed.runtime.diffusion.image_pipeline import (
     H3ImagePipeline,
     H3ImageRequest,
 )
+from tokenspeed.runtime.diffusion.lora import add_lora_arguments, parse_lora_args
 from tokenspeed.runtime.utils import get_colorful_logger
 
 logger = get_colorful_logger(__name__)
@@ -103,6 +104,7 @@ def parse_image_argv(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--ulysses-degree", "--usp", type=int, default=None)
     parser.add_argument("--ring", type=int, default=None)
     parser.add_argument("--text-encoder-tp-size", type=int, default=None)
+    add_lora_arguments(parser)
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         logger.info(f"h3image serve: ignoring non-image flags: {' '.join(unknown)}")
@@ -276,6 +278,7 @@ def serve(argv: list[str], *, host: str | None = None, port: int | None = None) 
         enable_cpu_offload=not args.no_cpu_offload,
         memory_reserve_margin=args.memory_reserve_margin,
         residency=args.residency,
+        loras=parse_lora_args(args.lora, args.lora_scale),
     )
     pipeline = H3ImagePipeline(config)
     logger.info(

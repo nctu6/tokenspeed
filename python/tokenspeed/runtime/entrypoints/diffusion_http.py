@@ -42,6 +42,7 @@ from fastapi.responses import JSONResponse, Response
 
 from tokenspeed.runtime.diffusion.config import H3Config, default_ulysses_degree
 from tokenspeed.runtime.diffusion.job import JobStatus, VideoJobQueue
+from tokenspeed.runtime.diffusion.lora import add_lora_arguments, parse_lora_args
 from tokenspeed.runtime.diffusion.pipeline import H3GenerateRequest, H3Pipeline
 from tokenspeed.runtime.diffusion.references import (
     audio_url_from_field,
@@ -88,6 +89,7 @@ def parse_diffusion_argv(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--dlo-resident-layers", type=int, default=None)
     parser.add_argument("--no-cpu-offload", action="store_true", default=False)
     parser.add_argument("--memory-reserve-margin", default="12GB")
+    add_lora_arguments(parser)
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         logger.info(
@@ -481,6 +483,7 @@ def serve(argv: list[str], *, host: str | None = None, port: int | None = None) 
         ring_degree=ring,
         text_encoder_tp_size=int(args.text_encoder_tp_size or 1),
         diffusion_attention_backend=args.diffusion_attention_backend,
+        loras=parse_lora_args(args.lora, args.lora_scale),
     )
     # Fail closed before loading weights when weight-TP asks are unsupported.
     residency = config.resolve_residency()

@@ -36,6 +36,7 @@ from dataclasses import dataclass
 
 from tokenspeed.runtime.diffusion.config import resolve_diffusion_checkpoint
 from tokenspeed.runtime.diffusion.image_config import IMAGE_FORMATS, H3ImageConfig
+from tokenspeed.runtime.diffusion.lora import apply_loras
 from tokenspeed.runtime.diffusion.ulysses import (
     pipeline_state_from_payload,
     pipeline_state_to_payload,
@@ -153,6 +154,7 @@ class H3ImagePipeline:
                 self.model_path, components_manager=manager_for("cuda:0")
             )
             pipe.load_components(dtype=dtype)
+            apply_loras([pipe], self.config.loras, key_format="minimax_h3")
             if not self.config.enable_cpu_offload:
                 pipe.to("cuda:0")
             self._rest = pipe
@@ -169,6 +171,7 @@ class H3ImagePipeline:
             self.model_path, components_manager=manager_for("cuda:0")
         )
         rest.load_components(dtype=dtype)
+        apply_loras([conditioner, rest], self.config.loras, key_format="minimax_h3")
         if not self.config.enable_cpu_offload:
             conditioner.to("cuda:1")
             rest.to("cuda:0")

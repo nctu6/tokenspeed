@@ -20,6 +20,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.diffusion.lora import DiffusionLora
 
 __all__ = [
     "H3ImageConfig",
@@ -57,6 +61,8 @@ class H3ImageConfig:
     enable_cpu_offload: bool
     memory_reserve_margin: str
     residency: str
+    # LoRA adapters fused into component weights at load (``--lora``).
+    loras: tuple[DiffusionLora, ...]
 
     def resolve_residency(self) -> str:
         if self.num_gpus < 1:

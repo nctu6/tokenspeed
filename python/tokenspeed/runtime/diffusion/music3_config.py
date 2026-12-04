@@ -26,8 +26,12 @@ keeps the Diffusers native rate by default and optionally resamples when
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from tokenspeed.runtime.diffusion.family import resolve_modular_root
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.diffusion.lora import DiffusionLora
 
 __all__ = [
     "Music3Config",
@@ -88,6 +92,8 @@ class Music3Config:
     acoustic_on_ar_device: bool = True
     # False = CUDA-graph the AR frame step (--enforce-eager turns it off).
     enforce_eager: bool = False
+    # LoRA adapters fused into component weights at load (``--lora``).
+    loras: tuple[DiffusionLora, ...] = ()
 
     def __post_init__(self):
         if self.acoustic_dtype not in ACOUSTIC_DTYPES:

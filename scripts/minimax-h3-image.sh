@@ -119,4 +119,6 @@ cmd=(
 if [[ "$ENABLE_CPU_OFFLOAD" == "0" ]]; then
     cmd+=(--no-cpu-offload)
 fi
+# Extra serve flags pass through, e.g. --lora transformer=/path/lora.safetensors
+cmd+=("$@")
 exec "${cmd[@]}"

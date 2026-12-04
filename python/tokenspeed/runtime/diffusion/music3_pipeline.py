@@ -42,6 +42,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
+from tokenspeed.runtime.diffusion.lora import apply_loras
 from tokenspeed.runtime.diffusion.music3_config import (
     DEFAULT_AUDIO_DURATION_S,
     DEFAULT_NUM_INFERENCE_STEPS,
@@ -202,6 +203,7 @@ class Music3Pipeline:
             self.model_path, components_manager=manager
         )
         pipe.load_components(**self._load_kwargs())
+        apply_loras([pipe], self.config.loras, key_format="peft")
         # Diffusers' denoise step feeds the LM-dtype frame hiddens to the
         # condition encoder, which is loaded in acoustic_dtype (float32 by
         # default). Cast the input to the encoder's own dtype, as the
@@ -236,6 +238,8 @@ class Music3Pipeline:
         ar_device, acoustic_device = "cuda:0", "cuda:1"
         pipe = ModularPipeline.from_pretrained(self.model_path)
         pipe.load_components(**self._load_kwargs())
+        # Before Music3AREngine fuses and copies the LM projections.
+        apply_loras([pipe], self.config.loras, key_format="peft")
         for name in _LM_COMPONENTS:
             getattr(pipe, name).to(ar_device).eval()
         _fold_weight_norm(pipe.vocoder)
