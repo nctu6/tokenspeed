@@ -120,6 +120,10 @@ change.
   parameter of the chain path (compaction), position vs slot, one tree
   attention path (trtllm-gen prefix plus window cascade), and position-keyed
   sampled verify.
+* `docs/design/lora.md` — LoRA serving: the delta inside
+  `LinearBase.forward`, adapter-sorted segments shared by every LoRA call,
+  rows dropped mid-forward, per-adapter prefix-cache namespaces, and what is
+  refused.
 * `docs/design/monokernel.md` — decode monokernels: one persistent launch
   per decoder layer, stages handing off through tagged mailboxes, every
   layer of a forward launching or none, the per-step state, shared cache
