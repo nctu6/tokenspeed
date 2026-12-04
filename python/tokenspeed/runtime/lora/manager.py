@@ -154,6 +154,12 @@ def _resolve_experts(hf_module: str, moe_layers: dict[str, MoELayer]) -> str:
     return best[0]
 
 
+# The routed-MoE solutions whose route stages take LoRA deltas.
+_LORA_MOE_KERNELS = frozenset(
+    {"triton_bf16_precomputed_moe_apply", "triton_fp8_block_precomputed_moe_apply"}
+)
+
+
 def _expert_projection(hf_module: str, weights, lora: LoraExperts) -> str:
     """Whether fused-expert weights adapt gate/up or down, by their shapes."""
     num_experts, _, in_features = weights.a.shape
@@ -163,7 +169,8 @@ def _expert_projection(hf_module: str, weights, lora: LoraExperts) -> str:
             f"LoRA experts {hf_module!r} cover {num_experts} experts, the layer "
             f"has {lora.num_experts} (expert parallelism is not supported)"
         )
-    hidden, inter = lora.hidden_size, lora.intermediate_size
+    # Adapters cover the full intermediate size; each rank keeps its partition.
+    hidden, inter = lora.hidden_size, lora.intermediate_size * lora.tp_size
     gate_up = (
         in_features == hidden and out_features % 2 == 0 and out_features // 2 <= inter
     )
@@ -470,11 +477,15 @@ class LoraManager:
             layer = moe_layers[name]
             if layer.lora is not None:
                 raise RuntimeError(f"{name} already has LoRA weights attached")
-            if layer.plan["apply_kernel_name"] != "triton_bf16_precomputed_moe_apply":
+            if layer.plan["apply_kernel_name"] not in _LORA_MOE_KERNELS:
                 raise NotImplementedError(
-                    f"LoRA on the experts of {name} runs on the Triton BF16 "
-                    f"experts (--moe-backend triton), not "
+                    f"LoRA on the experts of {name} runs on the Triton BF16 or "
+                    f"block-FP8 experts (--moe-backend triton), not "
                     f"{layer.plan['apply_kernel_name']}"
+                )
+            if layer.ep_size != 1:
+                raise NotImplementedError(
+                    f"LoRA on the experts of {name} with expert parallelism"
                 )
             w2 = layer.w2_weight
             lora = LoraExperts(
@@ -483,8 +494,11 @@ class LoraManager:
                 num_experts=w2.shape[0],
                 hidden_size=w2.shape[1],
                 intermediate_size=w2.shape[2],
+                tp_rank=layer.tp_rank,
+                tp_size=layer.tp_size,
                 max_rank=max_rank,
-                dtype=w2.dtype,
+                # FP8 experts take BF16 activations (the kernel's signature).
+                dtype=w2.dtype if w2.dtype.itemsize >= 2 else torch.bfloat16,
                 device=device,
             )
             layer.lora = lora

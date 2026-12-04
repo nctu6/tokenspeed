@@ -36,7 +36,10 @@ from tokenspeed_kernel.ops.moe.flashinfer import (
     TRTLLM_UNQUANT_ISPP_ALIGNMENT,
 )
 from tokenspeed_kernel.ops.moe.gluon import GLUON_PETIT_WORLD_SIZES
-from tokenspeed_kernel.ops.moe.triton import triton_bf16_moe_lora_apply
+from tokenspeed_kernel.ops.moe.triton import (
+    triton_bf16_moe_lora_apply,
+    triton_fp8_moe_lora_apply,
+)
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -915,9 +918,15 @@ class MoELayer(torch.nn.Module):
                 raise NotImplementedError(
                     f"LoRA on {self.prefix} with {', '.join(refused)}"
                 )
-            # Bypasses the registry: the deltas hook into the Triton BF16
-            # experts' route stages, which no other solution exposes.
-            return triton_bf16_moe_lora_apply(
+            # Bypasses the registry: the deltas hook into the Triton BF16 /
+            # block-FP8 experts' route stages, which no other solution exposes.
+            apply = (
+                triton_fp8_moe_lora_apply
+                if self.plan["apply_kernel_name"]
+                == "triton_fp8_block_precomputed_moe_apply"
+                else triton_bf16_moe_lora_apply
+            )
+            return apply(
                 self.plan,
                 hidden_states,
                 self,

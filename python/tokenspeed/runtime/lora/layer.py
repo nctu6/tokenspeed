@@ -174,19 +174,27 @@ class LoraLinear:
 class LoraExperts:
     """LoRA weights of one routed-MoE layer's experts for every slot.
 
-    Set as ``MoELayer.lora``; the layer then runs the Triton BF16 experts
-    with per-route deltas (``triton_bf16_moe_lora_apply``). Slot ``s``,
-    expert ``e`` is weight group ``s * num_experts + e``; the rank is padded
-    to a power of two (at least 16) for the kernel, and gate/up rows follow
-    the layer's ``w13_weight`` layout (gate in ``[0, I)``, up in
-    ``[I_pad, I_pad + I)``, ``I_pad`` its padded intermediate size).
+    Set as ``MoELayer.lora``; the layer then runs the Triton BF16 or FP8
+    experts with per-route deltas (``triton_bf16_moe_lora_apply`` /
+    ``triton_fp8_moe_lora_apply``). Slot ``s``, expert ``e`` is weight group
+    ``s * num_experts + e``; the rank is padded to a power of two (at least
+    16) for the kernel, and gate/up rows follow the layer's ``w13_weight``
+    layout (gate in ``[0, n)``, up in ``[P, P + n)``, ``P`` the padded
+    intermediate size per partition, ``n`` this rank's rows).
+
+    Under MoE tensor parallelism each rank holds the gate/up rows and down
+    columns of its partition, as the loader shards the experts: rank ``t``
+    covers intermediate rows ``[t * P, min((t + 1) * P, I))``. The down
+    deltas of the ranks add up in the layer's all-reduce, like its outputs.
 
     Args:
         row_slots: The manager's per-row slot buffer.
         num_slots: Number of GPU-resident adapters.
         num_experts: Experts of the layer (no expert parallelism).
         hidden_size: Layer hidden size.
-        intermediate_size: The layer's padded intermediate size.
+        intermediate_size: ``P``, the padded intermediate size per partition.
+        tp_rank: This rank's MoE tensor-parallel index.
+        tp_size: MoE tensor-parallel size.
         max_rank: Largest adapter rank a slot holds.
         dtype: Activation dtype.
         device: Layer device.
@@ -200,6 +208,8 @@ class LoraExperts:
         num_experts: int,
         hidden_size: int,
         intermediate_size: int,
+        tp_rank: int,
+        tp_size: int,
         max_rank: int,
         dtype: torch.dtype,
         device: torch.device,
@@ -209,6 +219,8 @@ class LoraExperts:
         self.num_experts = num_experts
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
+        self.tp_rank = tp_rank
+        self.tp_size = tp_size
 
         def zeros(*shape):
             return torch.zeros(shape, dtype=dtype, device=device)
@@ -232,8 +244,8 @@ class LoraExperts:
 
         Args:
             slot: The slot to overwrite.
-            gate_up: ``(A (E, r, hidden), B (E, 2 * I, r))``, gate rows first,
-                or None to leave gate/up unchanged.
+            gate_up: ``(A (E, r, hidden), B (E, 2 * I, r))`` over the full
+                intermediate size ``I``, gate rows first, or None.
             down: ``(A (E, r, I), B (E, hidden, r))``, or None.
         """
         e = self.num_experts
@@ -242,16 +254,23 @@ class LoraExperts:
         for t in (lora.gate_up_a, lora.gate_up_b, lora.down_a, lora.down_b):
             t[groups].zero_()
         padded = self.intermediate_size
+        start = self.tp_rank * padded
         if gate_up is not None:
             a, b = gate_up
             r, inter = a.shape[1], b.shape[1] // 2
+            stop = min(start + padded, inter)
+            n = max(stop - start, 0)
             lora.gate_up_a[groups, :r].copy_(a)
-            lora.gate_up_b[groups, :inter, :r].copy_(b[:, :inter])
-            lora.gate_up_b[groups, padded : padded + inter, :r].copy_(b[:, inter:])
+            lora.gate_up_b[groups, :n, :r].copy_(b[:, start:stop])
+            lora.gate_up_b[groups, padded : padded + n, :r].copy_(
+                b[:, inter + start : inter + stop]
+            )
         if down is not None:
             a, b = down
             r, inter = a.shape[1], a.shape[2]
-            lora.down_a[groups, :r, :inter].copy_(a)
+            stop = min(start + padded, inter)
+            n = max(stop - start, 0)
+            lora.down_a[groups, :r, :n].copy_(a[:, :, start:stop])
             lora.down_b[groups, :, :r].copy_(b)
 
 

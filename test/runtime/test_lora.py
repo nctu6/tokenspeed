@@ -498,3 +498,103 @@ def test_lora_server_args_accept_a_supported_configuration():
 def test_lora_server_args_refuse_unsupported_configurations(overrides, message):
     with pytest.raises(ValueError, match=message):
         _lora_server_args(**overrides)
+
+
+def test_fused_expert_patterns_follow_the_wrapped_parameter(tmp_path):
+    """``rank_pattern`` keys name parameters; ``experts.base_layer`` wraps the
+    first target parameter (gate/up) and ``experts`` the last (down)."""
+    experts, hidden, inter = 4, 8, 6
+    g = torch.Generator().manual_seed(7)
+    layer = "model.language_model.layers.0.mlp.experts"
+    shapes = {
+        f"{layer}.base_layer": (4, hidden, 2 * inter),  # gate_up: rank 4
+        layer: (2, inter, hidden),  # down: rank 2
+    }
+    tensors = {}
+    for module, (rank, n_in, n_out) in shapes.items():
+        tensors[f"base_model.model.{module}.lora_A.weight"] = torch.randn(
+            experts * rank, n_in, generator=g
+        )
+        tensors[f"base_model.model.{module}.lora_B.weight"] = torch.randn(
+            n_out, rank * experts, generator=g
+        )
+    path = tmp_path / "experts"
+    path.mkdir()
+    save_file(tensors, str(path / "adapter_model.safetensors"))
+    (path / "adapter_config.json").write_text(
+        json.dumps(
+            {
+                "peft_type": "LORA",
+                "r": 64,
+                "lora_alpha": 32,
+                "target_modules": [],
+                "target_parameters": [f"{layer}.gate_up_proj", f"{layer}.down_proj"],
+                "rank_pattern": {
+                    r"mlp\.experts\.gate_up_proj": 4,
+                    r"mlp\.experts\.down_proj": 2,
+                },
+                "alpha_pattern": {
+                    r"mlp\.experts\.gate_up_proj": 8,
+                    r"mlp\.experts\.down_proj": 1,
+                },
+            }
+        )
+    )
+    adapter = load_peft_adapter("e", str(path))
+
+    for module, (rank, alpha) in ((f"{layer}.base_layer", (4, 8)), (layer, (2, 1))):
+        weights = adapter.experts[module]
+        a = tensors[f"base_model.model.{module}.lora_A.weight"]
+        b = tensors[f"base_model.model.{module}.lora_B.weight"]
+        assert weights.a.shape == (experts, rank, a.shape[1])
+        # PEFT's per-expert delta: einsum("o r e, e r i -> e o i") * alpha / r.
+        delta = torch.einsum(
+            "ore,eri->eoi",
+            b.reshape(b.shape[0], rank, experts),
+            a.reshape(experts, rank, a.shape[1]),
+        ) * (alpha / rank)
+        torch.testing.assert_close(weights.b @ weights.a, delta, atol=1e-5, rtol=1e-5)
+
+
+def test_expert_lora_keeps_each_tensor_parallel_rank_partition():
+    """Rank t holds intermediate rows [t * P, min((t + 1) * P, I)) of gate/up B
+    (gate at [0, n), up at [P, P + n)) and the same columns of down A."""
+    from tokenspeed.runtime.lora.layer import LoraExperts
+
+    experts, hidden, inter, padded, rank = 3, 16, 40, 32, 4  # I = 40 over 2 x 32
+    g = torch.Generator().manual_seed(11)
+    gate_up = (
+        torch.randn(experts, rank, hidden, generator=g),
+        torch.randn(experts, 2 * inter, rank, generator=g),
+    )
+    down = (
+        torch.randn(experts, rank, inter, generator=g),
+        torch.randn(experts, hidden, rank, generator=g),
+    )
+    for tp_rank, (start, stop) in enumerate(((0, 32), (32, 40))):
+        lora = LoraExperts(
+            row_slots=torch.full((8,), -1, dtype=torch.int32, device="cuda"),
+            num_slots=1,
+            num_experts=experts,
+            hidden_size=hidden,
+            intermediate_size=padded,
+            tp_rank=tp_rank,
+            tp_size=2,
+            max_rank=rank,
+            dtype=torch.float32,
+            device=torch.device("cuda"),
+        )
+        lora.write_slot(0, gate_up, down)
+        n = stop - start
+        b13 = lora.routed.gate_up_b.cpu()
+        torch.testing.assert_close(b13[:, :n, :rank], gate_up[1][:, start:stop])
+        torch.testing.assert_close(
+            b13[:, padded : padded + n, :rank],
+            gate_up[1][:, inter + start : inter + stop],
+        )
+        assert not b13[:, n:padded].any() and not b13[:, padded + n :].any()
+        a2 = lora.routed.down_a.cpu()
+        torch.testing.assert_close(a2[:, :rank, :n], down[0][:, :, start:stop])
+        assert not a2[:, :, n:].any()
+        torch.testing.assert_close(lora.routed.gate_up_a.cpu()[:, :rank], gate_up[0])
+        torch.testing.assert_close(lora.routed.down_b.cpu()[:, :, :rank], down[1])

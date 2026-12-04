@@ -83,6 +83,30 @@ def _pattern_value(patterns: dict, module: str, default):
     return default
 
 
+def _expert_parameter(module: str, target_parameters: list[str]) -> str | None:
+    """The fused-expert parameter a PEFT ``ParamWrapper`` module path adapts.
+
+    PEFT wraps a module's target parameters in ``target_parameters`` order,
+    each wrapper around the previous one: ``experts.base_layer`` adapts the
+    first parameter, ``experts`` the last. An entry names the parameter by its
+    full module path or a suffix of it (``mlp.experts.down_proj``).
+
+    Returns:
+        ``<module path>.<parameter>``, or None when no entry names the module.
+    """
+    base, depth = module, 0
+    while base.endswith(".base_layer"):
+        base, depth = base[: -len(".base_layer")], depth + 1
+    params: list[str] = []
+    for entry in target_parameters:
+        owner, _, param = entry.rpartition(".")
+        if (owner == base or base.endswith(f".{owner}")) and param not in params:
+            params.append(param)
+    if depth >= len(params):
+        return None
+    return f"{base}.{params[len(params) - 1 - depth]}"
+
+
 def _load_tensors(path: str) -> dict[str, torch.Tensor]:
     st = os.path.join(path, "adapter_model.safetensors")
     if os.path.exists(st):
@@ -145,7 +169,7 @@ def load_peft_adapter(name: str, path: str) -> LoraAdapter:
             )
         pairs.setdefault(match["module"], {})[match["ab"]] = tensor
 
-    expert_params = bool(config.get("target_parameters"))
+    target_parameters = list(config.get("target_parameters") or [])
     modules: dict[str, LoraModuleWeights] = {}
     experts: dict[str, LoraExpertWeights] = {}
     for module, ab in sorted(pairs.items()):
@@ -154,12 +178,20 @@ def load_peft_adapter(name: str, path: str) -> LoraAdapter:
                 f"{path}: {module} lacks lora_{({'A', 'B'} - set(ab)).pop()}"
             )
         a, b = ab["A"].float(), ab["B"].float()
-        rank = int(_pattern_value(rank_pattern, module, default_rank))
-        if expert_params and a.dim() == 2 and a.shape[0] > rank:
+        param = _expert_parameter(module, target_parameters)
+        if param is not None:
+            # Patterns name the parameter (``mlp.experts.down_proj``).
             experts[module] = _expert_weights(
-                path, module, a, b, rank, default_alpha, alpha_pattern, use_rslora
+                path,
+                module,
+                a,
+                b,
+                rank=int(_pattern_value(rank_pattern, param, default_rank)),
+                alpha=float(_pattern_value(alpha_pattern, param, default_alpha)),
+                use_rslora=use_rslora,
             )
             continue
+        rank = int(_pattern_value(rank_pattern, module, default_rank))
         if a.dim() != 2 or b.dim() != 2 or a.shape[0] != rank or b.shape[1] != rank:
             raise ValueError(
                 f"{path}: {module} has A {tuple(a.shape)} and B {tuple(b.shape)}, "
@@ -190,9 +222,9 @@ def _expert_weights(
     module: str,
     a: torch.Tensor,
     b: torch.Tensor,
+    *,
     rank: int,
-    default_alpha: float,
-    alpha_pattern: dict,
+    alpha: float,
     use_rslora: bool,
 ) -> LoraExpertWeights:
     """Split PEFT's fused-expert A / B into per-expert pairs.
@@ -206,7 +238,6 @@ def _expert_weights(
             f"{path}: {module} has A {tuple(a.shape)} and B {tuple(b.shape)}, "
             f"not a rank-{rank} fused-expert LoRA"
         )
-    alpha = float(_pattern_value(alpha_pattern, module, default_alpha))
     scaling = alpha / math.sqrt(rank) if use_rslora else alpha / rank
     per_expert_a = a.reshape(num_experts, rank, a.shape[1])
     per_expert_b = b.reshape(b.shape[0], rank, num_experts).permute(2, 0, 1)
