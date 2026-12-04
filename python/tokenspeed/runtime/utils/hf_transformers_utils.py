@@ -111,6 +111,9 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {
     MuseSparkConfig.model_type: MuseSparkConfig,
     "nemotron_h_omni": NemotronHOmniConfig,
     "glm5_next": Glm53FlashConfig,
+    # Released Qwen4 checkpoints name the Qwen4-Exp architecture qwen4_moe.
+    "qwen4_moe": Qwen4ExpConfig,
+    "qwen4_moe_text": Qwen4ExpTextConfig,
 }
 
 # Config classes for checkpoints identified by architecture rather than
@@ -141,6 +144,12 @@ _GLM53_FLASH_ARCHITECTURE_ALIASES = {
     "Glm5NextForConditionalGenerationNextN": (
         "Glm53FlashForConditionalGenerationNextN"
     ),
+}
+
+
+_QWEN4_EXP_ARCHITECTURE_ALIASES = {
+    "Qwen4MoeForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForCausalLM": "Qwen4ExpForCausalLM",
 }
 
 
@@ -284,6 +293,21 @@ def _normalize_glm53_flash_metadata(config: PretrainedConfig) -> None:
     config.model_type = Glm53FlashConfig.model_type
     config.__dict__["architectures"] = [
         _GLM53_FLASH_ARCHITECTURE_ALIASES.get(arch, arch) for arch in architectures
+    ]
+    for nested_name in ("text_config", "vision_config"):
+        nested = getattr(config, nested_name, None)
+        if nested is not None:
+            nested.model_type = type(nested).model_type
+
+
+def _normalize_qwen4_exp_metadata(config: PretrainedConfig) -> None:
+    """Map released ``qwen4_moe`` checkpoint names onto Qwen4-Exp."""
+    architectures = getattr(config, "architectures", None) or []
+    if not any(arch in _QWEN4_EXP_ARCHITECTURE_ALIASES for arch in architectures):
+        return
+    config.model_type = type(config).model_type
+    config.__dict__["architectures"] = [
+        _QWEN4_EXP_ARCHITECTURE_ALIASES.get(arch, arch) for arch in architectures
     ]
     for nested_name in ("text_config", "vision_config"):
         nested = getattr(config, nested_name, None)
@@ -455,6 +479,7 @@ def get_config(
 
     _materialize_architectures(config, raw_config)
     _normalize_glm53_flash_metadata(config)
+    _normalize_qwen4_exp_metadata(config)
     _restore_raw_glm_dsa_fields(config, raw_config)
     _restore_raw_dflash_fields(config, raw_config)
 
