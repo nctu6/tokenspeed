@@ -1107,6 +1107,10 @@ class ServerArgs:
                 "--enable-lora requires --disable-prefix-caching until prefix-cache "
                 "pages are keyed by adapter"
             )
+        # Monokernel decode layers run their own GEMMs on the projection
+        # weights, so the LoRA delta added in LinearBase.forward never runs.
+        if self.decode_monokernel:
+            raise ValueError("--enable-lora does not support --decode-monokernel")
 
     def validate_dsv41_adaptive_dspark(self):
         if (

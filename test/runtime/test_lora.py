@@ -464,3 +464,37 @@ def test_module_path_alignment(ours, hf, matches):
     from tokenspeed.runtime.lora.manager import _align
 
     assert (_align(ours.split("."), hf.split(".")) is not None) == matches
+
+
+def _lora_server_args(**overrides):
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    kwargs = dict(
+        model="x",
+        enable_lora=True,
+        lora_modules=["code=/adapters/code"],
+        enable_prefix_caching=False,
+        disable_kvstore=True,
+    )
+    kwargs.update(overrides)
+    return ServerArgs(**kwargs)
+
+
+def test_lora_server_args_accept_a_supported_configuration():
+    args = _lora_server_args()
+    assert args.lora_module_paths() == [("code", "/adapters/code")]
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"enable_lora": False}, "require --enable-lora"),
+        ({"lora_modules": None}, "requires --lora-modules"),
+        ({"lora_modules": ["a=/x", "a=/y"]}, "must be unique"),
+        ({"enable_prefix_caching": True}, "--disable-prefix-caching"),
+        ({"decode_monokernel": True}, "--decode-monokernel"),
+    ],
+)
+def test_lora_server_args_refuse_unsupported_configurations(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        _lora_server_args(**overrides)
