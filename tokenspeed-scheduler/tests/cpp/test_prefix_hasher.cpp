@@ -650,17 +650,45 @@ TEST(ComputePrefixHashesTest, ExtendingInPlaceEqualsOneShotAcrossReallocation) {
 
     // From nothing, the chain starts with the empty prior.
     std::vector<std::string> chain;
-    ExtendPrefixHashes(chain, std::span(pages).first(1));
+    ExtendPrefixHashes(chain, std::span(pages).first(1), {});
     EXPECT_EQ(chain, std::vector<std::string>{one_shot[0]});
-    ExtendPrefixHashes(chain, {});
+    ExtendPrefixHashes(chain, {}, {});
     EXPECT_EQ(chain.size(), 1u);
     // Each extension seeds from the chain's own last element, also when
     // growing the vector moves that element.
     for (const auto [begin, end] : {std::pair{1, 2}, std::pair{2, 5}, std::pair{5, 7}}) {
         chain.shrink_to_fit();
-        ExtendPrefixHashes(chain, std::span(pages).subspan(begin, end - begin));
+        ExtendPrefixHashes(chain, std::span(pages).subspan(begin, end - begin), {});
         EXPECT_EQ(chain, std::vector<std::string>(one_shot.begin(), one_shot.begin() + end));
     }
+}
+
+// Namespace keys join every page of an extension, and the tail hash under the
+// same keys chains on that keyed chain; other keys give another chain.
+TEST(ComputePrefixHashesTest, NamespaceKeysJoinEveryExtendedPage) {
+    const std::vector<std::int32_t> tokens{1, 2, 3, 4, 5, 6, 7};
+    const std::vector<token_span> pages{token_span(tokens.data(), 2), token_span(tokens.data() + 2, 2),
+                                        token_span(tokens.data() + 4, 2)};
+    const std::vector<std::string> keys{"lora:a"};
+    const std::vector<std::span<const std::string>> per_page(pages.size(), keys);
+    const std::vector<std::string> keyed = ComputePrefixHashes(pages, "", per_page);
+
+    std::vector<std::string> chain;
+    ExtendPrefixHashes(chain, std::span(pages).first(1), keys);
+    ExtendPrefixHashes(chain, std::span(pages).subspan(1), keys);
+    EXPECT_EQ(chain, keyed);
+
+    std::vector<std::string> other;
+    ExtendPrefixHashes(other, pages, std::vector<std::string>{"lora:b"});
+    const std::vector<std::string> shared = ComputePrefixHashes(pages, "");
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        EXPECT_NE(keyed[i], shared[i]);
+        EXPECT_NE(keyed[i], other[i]);
+    }
+
+    const token_span tail(tokens.data() + 6, 1);
+    EXPECT_NE(HashPrefixPage(tail, ContentHash{keyed.back()}, keys), HashPrefixPage(tail, ContentHash{keyed.back()}));
+    EXPECT_EQ(HashPrefixPage(tail, ContentHash{shared.back()}, {}), HashPrefixPage(tail, ContentHash{shared.back()}));
 }
 
 // A step hashes the pages it completed, sliced alone rather than out of a view

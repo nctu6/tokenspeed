@@ -899,7 +899,7 @@ void CacheCoordinator::forEachCandidateBoundary(const PromptPrefix& prompt, std:
                     boundary > prompt.max_tokens || boundary <= floor_tokens ||
                     static_cast<std::size_t>(boundary) > prompt.tokens.size())
                     continue;
-                const auto hash = HashPrefixPage(prompt.tokens.subspan(page_tokens, count), prior);
+                const auto hash = HashPrefixPage(prompt.tokens.subspan(page_tokens, count), prior, prompt.prefix_keys);
                 if (std::ranges::none_of(candidates, [&](const auto& candidate) {
                         return candidate.tail_tokens == count && candidate.hash == hash;
                     }))
@@ -919,7 +919,7 @@ void CacheCoordinator::forEachCandidateBoundary(const PromptPrefix& prompt, std:
                 if (tail.tail_tokens != hashed_tail_tokens) {
                     hash = HashPrefixPage(prompt.tokens.subspan(static_cast<std::size_t>(page_tokens),
                                                                 static_cast<std::size_t>(tail.tail_tokens)),
-                                          prior);
+                                          prior, prompt.prefix_keys);
                     hashed_tail_tokens = tail.tail_tokens;
                 }
                 if (hash != tail.hash) {
@@ -1419,7 +1419,7 @@ CacheCoordinator::PrefixProbe CacheCoordinator::ProbeDecodeDevicePrefix(const Pr
     if (state_hit.tail_tokens > 0) {
         state_hit.hash = HashPrefixPage(prompt.tokens.subspan(static_cast<std::size_t>(page_tokens),
                                                               static_cast<std::size_t>(state_hit.tail_tokens)),
-                                        prior);
+                                        prior, prompt.prefix_keys);
     } else if (pages == 0) {
         return probe;
     } else {

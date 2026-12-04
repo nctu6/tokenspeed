@@ -108,11 +108,18 @@ inline ContentHash::Digest HashPrefixPageDigest(std::span<const std::int32_t> to
 // A page's hash under a prior held as an identity, returned as one. A
 // canonical prior chains its 32 bytes directly; an opaque one chains the
 // bytes HexToBytes reads from its text, as the text chains below do.
-inline ContentHash HashPrefixPage(std::span<const std::int32_t> tokens, const ContentHash& prior) {
+// extra_keys are the request's namespace keys (Request::PrefixKeys), empty in
+// the shared namespace.
+inline ContentHash HashPrefixPage(std::span<const std::int32_t> tokens, const ContentHash& prior,
+                                  std::span<const std::string> extra_keys) {
     if (const ContentHash::Digest* digest = prior.digest()) {
-        return ContentHash{HashPrefixPageDigest(tokens, *digest, {})};
+        return ContentHash{HashPrefixPageDigest(tokens, *digest, extra_keys)};
     }
-    return ContentHash{HashPrefixPageDigest(tokens, HexToBytes(prior.ToString()), {})};
+    return ContentHash{HashPrefixPageDigest(tokens, HexToBytes(prior.ToString()), extra_keys)};
+}
+// A page's hash in the shared namespace.
+inline ContentHash HashPrefixPage(std::span<const std::int32_t> tokens, const ContentHash& prior) {
+    return HashPrefixPage(tokens, prior, {});
 }
 
 // Appends the hashes of prefix_pages to hashes, chained on the raw seed
@@ -153,13 +160,20 @@ inline std::vector<std::string> ComputePrefixHashes(
 // next_pages, the pages that follow them. A throw leaves a valid, shorter
 // chain (basic guarantee). Profiled as the same hashing phase as
 // ComputePrefixHashes, also when there is no page to hash.
+// extra_keys (the request's namespace keys) join every page.
 inline void ExtendPrefixHashes(std::vector<std::string>& hashes,
-                               std::span<const std::span<const std::int32_t>> next_pages) {
+                               std::span<const std::span<const std::int32_t>> next_pages,
+                               std::span<const std::string> extra_keys) {
     ProfileSpan profile_span{"ComputePrefixHashes"};
     if (next_pages.empty()) return;
     // Decoded before hashes grows: the seed is its own last element.
     const auto seed = hashes.empty() ? std::vector<uint8_t>{} : HexToBytes(hashes.back());
-    AppendPrefixHashChain(hashes, next_pages, seed, {});
+    if (extra_keys.empty()) {
+        AppendPrefixHashChain(hashes, next_pages, seed, {});
+        return;
+    }
+    const std::vector<std::span<const std::string>> per_page(next_pages.size(), extra_keys);
+    AppendPrefixHashChain(hashes, next_pages, seed, per_page);
 }
 
 }  // namespace tokenspeed

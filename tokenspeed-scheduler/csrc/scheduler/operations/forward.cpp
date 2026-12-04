@@ -403,6 +403,7 @@ Scheduler::AdmissionMatch Scheduler::matchPrefixAtAdmission(Request* request) {
         .tokens = request->TokenSlice(0, request->PrefillSize()),
         .max_tokens = max_cacheable_tokens,
         .prepared_keys = prepared_keys,
+        .prefix_keys = request->PrefixKeys(),
     };
     match.probe = probe(prompt);
     if (config_.role != Role::kD && coordinator_.EvictionStoresExtendPrefix(prompt, match.probe)) {

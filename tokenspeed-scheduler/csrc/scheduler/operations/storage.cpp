@@ -182,7 +182,8 @@ void Scheduler::prepareStorage(Request& request) {
                                                     .tokens = request.TokenSlice(0, state->max_tokens),
                                                     .max_tokens = state->max_tokens,
                                                     .tail = state->tail,
-                                                    .shared_prefix_tokens = request.SharedPrefixTokens()};
+                                                    .shared_prefix_tokens = request.SharedPrefixTokens(),
+                                                    .prefix_keys = request.PrefixKeys()};
         // Another request's D2H/GET may have fulfilled this dependency. This
         // bounded local check does not rehash the prompt while it waits.
         const auto probe = coordinator_.ProbePromptPrefix(prompt);
@@ -239,7 +240,8 @@ void Scheduler::prepareStorage(Request& request) {
         if (const auto tail_tokens = bound % grain; tail_tokens > 0) {
             const ContentHash prior = hashes.empty() ? ContentHash{} : ContentHash{hashes.back()};
             tail = TailPublication{.tail_tokens = tail_tokens,
-                                   .hash = HashPrefixPage(request.TokenSlice(bound - tail_tokens, tail_tokens), prior)};
+                                   .hash = HashPrefixPage(request.TokenSlice(bound - tail_tokens, tail_tokens), prior,
+                                                          request.PrefixKeys())};
         }
     };
     const auto prompt = [&request, &hashes, &bound, &tail]() {
@@ -247,7 +249,8 @@ void Scheduler::prepareStorage(Request& request) {
                                               .tokens = request.TokenSlice(0, bound),
                                               .max_tokens = bound,
                                               .tail = tail,
-                                              .shared_prefix_tokens = request.SharedPrefixTokens()};
+                                              .shared_prefix_tokens = request.SharedPrefixTokens(),
+                                              .prefix_keys = request.PrefixKeys()};
     };
     setBound(max_tokens);
     const auto probe = coordinator_.ProbePromptPrefix(prompt());

@@ -35,6 +35,8 @@ Request::Request(const RequestSpec& spec, std::int32_t prefix_granularity, Role 
       session_id_{spec.session_id},
       cache_group_id_{spec.cache_group_id},
       shared_prefix_tokens_{spec.shared_prefix_tokens},
+      prefix_keys_{spec.prefix_namespace.empty() ? std::vector<std::string>{}
+                                                 : std::vector<std::string>{spec.prefix_namespace}},
       token_container_{spec.tokens},
       submitted_prompt_size_{static_cast<std::int32_t>(spec.tokens.size())},
       max_new_tokens_{spec.max_new_tokens},
@@ -61,7 +63,7 @@ std::span<const std::string> Request::PromptPrefixHashes(std::int32_t num_pages)
     // The first lookup is a hashing pass even with no complete page, so a
     // profile shows every admitted prompt's hashing phase.
     if (first_lookup || num_pages > first) {
-        ExtendPrefixHashes(hashes, PrefixPages(first, num_pages));
+        ExtendPrefixHashes(hashes, PrefixPages(first, num_pages), prefix_keys_);
     }
     return std::span<const std::string>(hashes).first(num_pages);
 }
@@ -82,7 +84,7 @@ void Request::AppendPrefixHashes(std::vector<std::string>& hashes, std::int32_t 
     }
     const auto first = static_cast<std::int32_t>(hashes.size());
     if (first < num_pages) {
-        ExtendPrefixHashes(hashes, PrefixPages(first, num_pages));
+        ExtendPrefixHashes(hashes, PrefixPages(first, num_pages), prefix_keys_);
     }
 }
 
@@ -125,7 +127,8 @@ std::optional<TailPublication> Request::TailPublicationAt(std::int32_t num_compu
     }
     return TailPublication{
         .tail_tokens = tail_tokens,
-        .hash = HashPrefixPage(TokenSlice(num_computed_tokens - tail_tokens, tail_tokens), ContentHash{prior}),
+        .hash = HashPrefixPage(TokenSlice(num_computed_tokens - tail_tokens, tail_tokens), ContentHash{prior},
+                               prefix_keys_),
     };
 }
 

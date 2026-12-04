@@ -967,6 +967,14 @@ Perception rules per directory:
   storage query hashes no further than it asks, and publication hashes only
   the pages the chain does not cover yet. A tail is hashed at the actual
   publication frontier, under the chain hash of the page before it.
+* **Prefix namespace.** `RequestSpec::prefix_namespace` is a request's extra
+  key on every page and tail it hashes, so the same tokens under different
+  namespaces never match each other in any tier. A LoRA request uses its
+  adapter's namespace (`lora:` plus a digest of the adapter files), so KV is
+  shared only among requests on the same adapter weights, also across
+  restarts through L3; the empty namespace is the base model's. Queries that
+  take bare tokens (`PrefixHashesForTokens`, shared-prefix publication, KV
+  events) hash in the empty namespace.
 * **Identity.** `ContentHash` holds a canonical lowercase SHA-256 identity as
   its 32 bytes and any other key as its exact text, so an empty prior and a
   zero digest stay distinct, as do uppercase and lowercase text. Equality

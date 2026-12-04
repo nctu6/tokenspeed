@@ -50,6 +50,9 @@ public:
     const std::string& SessionId() const { return session_id_; }
     const std::string& CacheGroupId() const { return cache_group_id_; }
     std::span<const std::int32_t> SharedPrefixTokens() const { return shared_prefix_tokens_; }
+    // The namespace keys every page and tail hash of this request mixes in
+    // (RequestSpec::prefix_namespace); empty in the shared namespace.
+    std::span<const std::string> PrefixKeys() const { return prefix_keys_; }
     // The registration of its group/session owner under the access epoch that
     // its first admission returned: held for the request's whole life, which
     // every later admission, publication and restore under that epoch lies in.
@@ -389,6 +392,7 @@ private:
     std::string session_id_;
     std::string cache_group_id_;
     std::vector<std::int32_t> shared_prefix_tokens_;
+    std::vector<std::string> prefix_keys_;
     CacheCoordinator::SessionAccess session_access_;
     TokenContainer token_container_;
     std::int32_t submitted_prompt_size_{0};

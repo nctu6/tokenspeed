@@ -5723,6 +5723,35 @@ TEST_F(PrefixHitSuite, FinishPublishesPagesFromLastForward) {
     EXPECT_EQ(second->extend_prefix_lens.at(0), 6);
 }
 
+// RequestSpec::prefix_namespace separates cached prefixes: the same tokens hit
+// only a prefix published in the same namespace, and the shared namespace
+// (empty) keeps matching itself.
+TEST_F(PrefixHitSuite, PrefixNamespaceSeparatesCachedPrefixes) {
+    RequestSpec first = MakeRequestSpec("r1", /*num_pages=*/4);
+    first.prefix_namespace = "lora:a";
+    RunLifecycle(first);
+
+    // Admits a request with first's tokens under `prefix_namespace`, returns
+    // its cached prefix length and runs it to the finish.
+    const auto admitted_prefix = [&](const std::string& id, const std::string& prefix_namespace) {
+        Submit(RequestSpec{.request_id = id, .tokens = first.tokens, .prefix_namespace = prefix_namespace});
+        const ExecutionPlan plan = PlanOnce();
+        const ForwardBatch* op = FindForwardBatch(plan);
+        EXPECT_NE(op, nullptr);
+        const std::int32_t prefix = op == nullptr ? -1 : op->extend_prefix_lens.at(0);
+        SendForwardDone(id, {9001});
+        PlanOnce();
+        SendForwardDone(id, {9002});
+        SendFinish(id);
+        PlanOnce();
+        return prefix;
+    };
+    EXPECT_EQ(admitted_prefix("r2", ""), 0) << "the shared namespace misses an adapter's prefix";
+    EXPECT_EQ(admitted_prefix("r3", "lora:b"), 0) << "another adapter misses both";
+    EXPECT_EQ(admitted_prefix("r4", "lora:a"), 6) << "the same adapter hits its own prefix";
+    EXPECT_EQ(admitted_prefix("r5", ""), 6) << "the shared namespace hits r2's prefix";
+}
+
 TEST_F(PrefixHitSuite, ClearL1CacheRemovesAnIdlePrefix) {
     const RequestSpec first = MakeRequestSpec("r1", /*num_pages=*/4);
     RunLifecycle(first);

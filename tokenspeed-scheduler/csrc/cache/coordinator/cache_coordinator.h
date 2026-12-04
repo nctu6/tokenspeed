@@ -227,6 +227,8 @@ public:
         PreparedPrefixKeys prepared_keys;
         // Bounded request-local remote hints; no global tail-table mutation.
         std::span<const std::int32_t> shared_prefix_tokens;
+        // Namespace keys the tokens hash under (Request::PrefixKeys).
+        std::span<const std::string> prefix_keys;
     };
 
     struct PrefixProbe {

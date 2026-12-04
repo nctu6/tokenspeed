@@ -45,6 +45,11 @@ struct RequestSpec {
     // after retraction relaxes it to the positions whose forward results had
     // landed before the retraction: their logits already exist.
     std::int32_t max_cached_prefix_tokens{std::numeric_limits<std::int32_t>::max()};
+    // Cache namespace of the prompt's content (a LoRA adapter): every page and
+    // tail hash of the request mixes it in, so requests in different
+    // namespaces never share a cached prefix. Empty is the shared namespace
+    // every request without one uses.
+    std::string prefix_namespace;
 };
 
 // One prefill chunk's model inputs. The input covers `extend_len` tokens
