@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 import torch
@@ -225,3 +226,31 @@ def test_minimax_h3_fuse_matches_diffusers_peft(tmp_path):
     fused = dict(model.named_parameters())
     for name, param in reference.named_parameters():
         torch.testing.assert_close(fused[name], param, atol=1e-6, rtol=1e-6)
+
+
+def test_peft_alpha_comes_from_diffusers_metadata(tmp_path):
+    gen = torch.Generator().manual_seed(5)
+    lora_a, lora_b = _lora_pair(4, 8, 8, gen)
+    path = tmp_path / "lora.safetensors"
+    metadata = {"transformer.lora_alpha": 2, "transformer.r": 4, "transformer.use_dora": False}
+    save_file(
+        {
+            "transformer.blocks.0.proj.lora_A.weight": lora_a,
+            "transformer.blocks.0.proj.lora_B.weight": lora_b,
+        },
+        str(path),
+        metadata={"lora_adapter_metadata": json.dumps(metadata)},
+    )
+    lora = DiffusionLora(component="transformer", path=str(path), scale=1.0)
+    factors, alpha = load_lora_factors(lora, key_format="peft")
+    assert alpha == 2.0 and list(factors) == ["blocks.0.proj"]
+
+    metadata["transformer.rank_pattern"] = {"proj": 2}
+    save_file(
+        {"transformer.blocks.0.proj.lora_A.weight": lora_a,
+         "transformer.blocks.0.proj.lora_B.weight": lora_b},
+        str(path),
+        metadata={"lora_adapter_metadata": json.dumps(metadata)},
+    )
+    with pytest.raises(NotImplementedError, match="rank_pattern"):
+        load_lora_factors(lora, key_format="peft")

@@ -40,12 +40,15 @@ Key formats:
 * ``peft``: ``<prefix><module>.lora_A.weight`` / ``.lora_B.weight`` keys whose
   module path is relative to the component after an optional
   ``base_model.model.`` and ``<COMPONENT>.`` prefix (Music3 SimpleTuner LM
-  adapters). Alpha-less, so ``alpha == rank``.
+  adapters, diffusers-saved Qwen-Image LoRAs). The alpha comes from the
+  file's diffusers ``lora_adapter_metadata`` (``<COMPONENT>.lora_alpha``);
+  without it ``alpha == rank``.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from dataclasses import dataclass
 
@@ -194,16 +197,34 @@ def load_lora_factors(
             if f"{prefix}.lora_alpha" in metadata:
                 network_alpha = float(metadata[f"{prefix}.lora_alpha"])
     elif key_format == "peft":
+        from safetensors import safe_open
         from safetensors.torch import load_file
 
         state_dict = _strip_prefix(load_file(lora.path), "base_model.model.")
         state_dict = _strip_prefix(state_dict, f"{lora.component}.")
-        network_alpha = None
+        with safe_open(lora.path, "pt") as handle:
+            raw = (handle.metadata() or {}).get("lora_adapter_metadata")
+        network_alpha = _metadata_alpha(json.loads(raw), lora) if raw else None
     else:
         raise ValueError(
             f"key_format={key_format!r} must be one of {list(LORA_KEY_FORMATS)}"
         )
     return _pair_factors(state_dict, path=lora.path), network_alpha
+
+
+def _metadata_alpha(metadata: dict, lora: DiffusionLora) -> float | None:
+    """The network alpha a diffusers ``lora_adapter_metadata`` records."""
+    prefix = f"{lora.component}."
+    for flag in ("use_dora", "use_rslora"):
+        if metadata.get(prefix + flag):
+            raise NotImplementedError(f"{lora.path}: {flag} adapters are not supported")
+    for pattern in ("rank_pattern", "alpha_pattern"):
+        if metadata.get(prefix + pattern):
+            raise NotImplementedError(
+                f"{lora.path}: per-module {pattern} is not supported"
+            )
+    alpha = metadata.get(prefix + "lora_alpha")
+    return None if alpha is None else float(alpha)
 
 
 @torch.no_grad()

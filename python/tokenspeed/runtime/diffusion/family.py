@@ -35,7 +35,7 @@ __all__ = [
     "resolve_modular_root",
 ]
 
-DIFFUSION_FAMILIES = ("h3", "h3image", "music3")
+DIFFUSION_FAMILIES = ("h3", "h3image", "music3", "qwenimage")
 
 _INDEX_NAMES = ("modular_model_index.json", "model_index.json")
 
@@ -78,7 +78,7 @@ def is_modular_checkpoint(model_path: str) -> bool:
 
 
 def detect_diffusion_family(model_path: str) -> str:
-    """Return ``h3``, ``h3image`` or ``music3`` for a diffusion checkpoint.
+    """Return ``h3``, ``h3image``, ``music3`` or ``qwenimage`` for a diffusion checkpoint.
 
     Fail closed on unknown ModularPipeline families so we do not mis-route a
     future video/audio model onto the H3 ``/v1/videos`` surface.
@@ -92,6 +92,9 @@ def detect_diffusion_family(model_path: str) -> str:
         lower = blob.lower()
         if "music3" in lower or "minimaxmusic3" in lower.replace(" ", ""):
             return "music3"
+        # Qwen-Image-Edit ships a classic (non-modular) Diffusers pipeline.
+        if meta.get("_class_name", "").startswith("QwenImageEdit"):
+            return "qwenimage"
         # MiniMax-H3-Image (``MiniMaxH3ImagePipeline``) shares the "h3" prefix with
         # the video model but serves /v1/images, so test it first.
         if "h3image" in lower.replace(" ", "").replace("_", ""):
@@ -113,7 +116,8 @@ def detect_diffusion_family(model_path: str) -> str:
 
     raise ValueError(
         f"unsupported diffusion checkpoint at {path}: expected MiniMax-H3, "
-        "MiniMax-H3-Image or MiniMax-Music3 (modular_model_index.json / model_index.json)"
+        "MiniMax-H3-Image, MiniMax-Music3 (modular_model_index.json / model_index.json) "
+        "or Qwen-Image-Edit (model_index.json)"
     )
 
 

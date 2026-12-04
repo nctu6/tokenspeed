@@ -448,6 +448,13 @@ def serve(argv: list[str], *, host: str | None = None, port: int | None = None) 
 
             image_serve(argv, host=host, port=port)
             return
+        if family == "qwenimage":
+            from tokenspeed.runtime.entrypoints.qwen_image_http import (
+                serve as qwen_image_serve,
+            )
+
+            qwen_image_serve(argv, host=host, port=port)
+            return
 
     args = parse_diffusion_argv(argv)
     host = host or args.host
