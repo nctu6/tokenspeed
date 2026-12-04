@@ -457,9 +457,9 @@ class MultimodalEmbedder:
         if not ctx.mm_inputs:
             return plan
 
-        # Within-batch dedup: first item per modality and content hash is
-        # canonical; duplicates reuse its encoded tensor.
-        canonical_by_key: dict[tuple[Modality, int], MultimodalDataItem] = {}
+        # Within-batch dedup: first item per modality, content hash and LoRA
+        # adapter is canonical; duplicates reuse its encoded tensor.
+        canonical_by_key: dict[tuple[Modality, int, int], MultimodalDataItem] = {}
         scheduled: set[MultimodalDataItem] = set()
 
         # Walk the FULL batch (including text-only / decode requests)
@@ -491,16 +491,20 @@ class MultimodalEmbedder:
                     canonical = item
                 elif (
                     item.hash is not None
-                    and (item.modality, item.hash) in canonical_by_key
+                    and (item.modality, item.hash, item.lora_id) in canonical_by_key
                 ):
-                    canonical = canonical_by_key[(item.modality, item.hash)]
+                    canonical = canonical_by_key[
+                        (item.modality, item.hash, item.lora_id)
+                    ]
                 else:
                     canonical = item
                     # An item whose raw feature is gone cannot encode for aliases.
                     if item.hash is not None and (
                         item.feature is not None or item.feature_shm is not None
                     ):
-                        canonical_by_key[(item.modality, item.hash)] = item
+                        canonical_by_key[(item.modality, item.hash, item.lora_id)] = (
+                            item
+                        )
 
                 if canonical is not item:
                     plan.aliases_by_canonical[canonical].append(item)
@@ -549,41 +553,69 @@ class MultimodalEmbedder:
         *,
         max_tokens: int,
     ) -> None:
-        for modality, items in plan.misses_by_modality.items():
-            if not items:
-                continue
-            spec = encoders.get(modality)
-            if spec is None:
-                raise RuntimeError(
-                    f"MultimodalEmbedder: no encoder registered for {modality}"
-                )
-
-            if self.has_encoder_dp:
-                output_width = embedding_width
-                if spec.deepstack:
-                    output_width *= 1 + len(multimodal_model.deepstack_visual_indexes)
-                per_item_embs = self._encode_data_parallel(
+        for modality, all_items in plan.misses_by_modality.items():
+            # One encoder call never mixes LoRA adapters: an encoder tower
+            # with LoRA applies one adapter per call (EncoderLora.active).
+            by_adapter: dict[int, list[MultimodalDataItem]] = {}
+            for item in all_items:
+                by_adapter.setdefault(item.lora_id, []).append(item)
+            for items in by_adapter.values():
+                self._encode_items(
+                    modality,
                     items,
-                    spec,
+                    encoders,
+                    multimodal_model,
                     device,
-                    output_width,
+                    embedding_width,
                     embedding_dtype,
                     max_tokens=max_tokens,
                 )
-            else:
-                per_item_lens = [_item_token_count(it) for it in items]
-                per_item_embs = []
-                for group in pack_encoder_batches_in_order(
-                    per_item_lens, max_tokens=max_tokens
-                ):
-                    group_lens = [per_item_lens[i] for i in group]
-                    output = self._run_encoder([items[i] for i in group], spec, device)
-                    output = _fit_encoder_rows(
-                        output.reshape(-1, output.shape[-1]), sum(group_lens)
-                    )
-                    per_item_embs.extend(torch.split(output, group_lens, dim=0))
 
-            self._store_encoder_outputs(items, per_item_embs, spec, multimodal_model)
+    def _encode_items(
+        self,
+        modality: Modality,
+        items: list[MultimodalDataItem],
+        encoders: dict[Modality, EncoderSpec],
+        multimodal_model: nn.Module,
+        device: torch.device,
+        embedding_width: int,
+        embedding_dtype: torch.dtype,
+        *,
+        max_tokens: int,
+    ) -> None:
+        """Encode miss items of one modality that share one LoRA adapter."""
+        spec = encoders.get(modality)
+        if spec is None:
+            raise RuntimeError(
+                f"MultimodalEmbedder: no encoder registered for {modality}"
+            )
+
+        if self.has_encoder_dp:
+            output_width = embedding_width
+            if spec.deepstack:
+                output_width *= 1 + len(multimodal_model.deepstack_visual_indexes)
+            per_item_embs = self._encode_data_parallel(
+                items,
+                spec,
+                device,
+                output_width,
+                embedding_dtype,
+                max_tokens=max_tokens,
+            )
+        else:
+            per_item_lens = [_item_token_count(it) for it in items]
+            per_item_embs = []
+            for group in pack_encoder_batches_in_order(
+                per_item_lens, max_tokens=max_tokens
+            ):
+                group_lens = [per_item_lens[i] for i in group]
+                output = self._run_encoder([items[i] for i in group], spec, device)
+                output = _fit_encoder_rows(
+                    output.reshape(-1, output.shape[-1]), sum(group_lens)
+                )
+                per_item_embs.extend(torch.split(output, group_lens, dim=0))
+
+        self._store_encoder_outputs(items, per_item_embs, spec, multimodal_model)
 
     def _run_encoder(
         self,

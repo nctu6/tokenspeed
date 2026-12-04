@@ -86,6 +86,7 @@ from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.rotary_embedding import get_rope
 from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from tokenspeed.runtime.lora.layer import EncoderLora, EncoderLoraHost
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.base import BaseCausalLM
 from tokenspeed.runtime.models.gemma3_vision import (
@@ -638,7 +639,7 @@ class _Gemma3ScaledEmbedding(nn.Module):
         return embeds * scale
 
 
-class Gemma3ForConditionalGeneration(BaseCausalLM):
+class Gemma3ForConditionalGeneration(EncoderLoraHost, BaseCausalLM):
     """Gemma 3 causal LM with optional SigLIP vision (text+image).
 
     When ``is_multimodal_active`` is True (default for multimodal
@@ -649,6 +650,8 @@ class Gemma3ForConditionalGeneration(BaseCausalLM):
     """
 
     model_cls = Gemma3Model
+    # The HF SigLIP tower's nn.Linear layers take LoRA (see encoder_lora).
+    lora_encoder_prefixes = ("vision_tower.",)
 
     def __init__(
         self,
@@ -677,6 +680,8 @@ class Gemma3ForConditionalGeneration(BaseCausalLM):
 
         self.vision_tower = None
         self.multi_modal_projector = None
+        # Set by the LoRA manager when an adapter targets the vision tower.
+        self.encoder_lora: EncoderLora | None = None
         self.vision_embedder = None
         self.image_encoder = None
         if self.is_multimodal_active:
@@ -730,9 +735,16 @@ class Gemma3ForConditionalGeneration(BaseCausalLM):
     def get_image_feature(self, items):
         if self.vision_tower is None or self.multi_modal_projector is None:
             raise RuntimeError("Gemma 3 multimodal path is not initialized.")
-        return encode_gemma3_images(
-            self.vision_tower, self.multi_modal_projector, items
-        )
+        if self.encoder_lora is None:
+            return encode_gemma3_images(
+                self.vision_tower, self.multi_modal_projector, items
+            )
+        # The embedder groups encoder calls by adapter.
+        (lora_id,) = {item.lora_id for item in items}
+        with self.encoder_lora.active(lora_id):
+            return encode_gemma3_images(
+                self.vision_tower, self.multi_modal_projector, items
+            )
 
     @torch.no_grad()
     def forward(

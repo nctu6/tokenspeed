@@ -137,6 +137,7 @@ from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.moe.expert_rebalance import ExpertRebalanceSpecs, SlotMoves
 from tokenspeed.runtime.multimodal.inputs import (
     MultimodalInputs,
+    bind_lora_adapter,
     multimodal_context_for_forward,
 )
 from tokenspeed.runtime.multimodal.mrope import (
@@ -764,6 +765,7 @@ class HostDataPlane:
             if carrier is not None:
                 carriers.append(carrier)
                 self._derive_mrope_positions(carrier.multimodal_inputs)
+                bind_lora_adapter(carrier.multimodal_inputs, lora_id)
             self._requests[rid] = _AdmittedRequest(
                 admission_id=admission_id,
                 sampling_params=_SAMPLING_PARAMS.decode(encoded),

@@ -182,6 +182,11 @@ class MultimodalDataItem(msgspec.Struct, eq=False, kw_only=True, array_like=True
     # worker row-splits the concatenated-subgrid embedding per item). None for
     # non-EPD items (left to the vision tower).
     encode_handshake: dict | None = None
+    # The owning request's LoRA adapter id (0 = base model), set at
+    # admission. An encoder tower with LoRA encodes the item with it, so
+    # items with the same content but different adapters are not shared.
+    # Scheduler-local: 0 on the wire.
+    lora_id: int = 0
 
     def __post_init__(self) -> None:
         # Compatibility shim for callers that predate the feature/feature_shm
@@ -338,6 +343,15 @@ def _resolve_mrope_delta_scalar(mm_input: MultimodalInputs) -> None:
     delta = mm_input.mrope_position_delta
     if delta is not None:
         mm_input.mrope_position_delta_scalar = int(delta.flatten()[0].item())
+
+
+def bind_lora_adapter(inputs: MultimodalInputs | None, lora_id: int) -> None:
+    """Tag a request's multimodal items with its LoRA adapter id."""
+    if inputs is None:
+        return
+    for item in inputs.mm_items:
+        if item is not None:
+            item.lora_id = lora_id
 
 
 def multimodal_context_for_forward(

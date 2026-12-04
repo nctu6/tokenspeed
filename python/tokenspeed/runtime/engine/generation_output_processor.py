@@ -47,6 +47,7 @@ from tokenspeed.runtime.engine.scheduler_utils import (
 )
 from tokenspeed.runtime.engine.shadow_ngram import SHADOW_NGRAM, shadow_ngram_summary
 from tokenspeed.runtime.execution.types import StopCriteria
+from tokenspeed.runtime.multimodal.inputs import bind_lora_adapter
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
 if TYPE_CHECKING:
@@ -287,6 +288,7 @@ class RequestState:
                 prompt logprobs).
             lora_id: The request's resolved LoRA adapter id, 0 for none.
         """
+        bind_lora_adapter(recv_req.multimodal_inputs, lora_id)
         return cls(
             prompt_input_ids=recv_req.input_ids,
             sampling_params=recv_req.sampling_params,

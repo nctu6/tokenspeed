@@ -43,6 +43,9 @@ from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.lora.adapter import LoraAdapter, load_peft_adapter
 from tokenspeed.runtime.lora.layer import (
     NO_LORA_SLOT,
+    EncoderLora,
+    EncoderLoraHost,
+    EncoderLoraLinear,
     LoraExperts,
     LoraLinear,
     LoraSegments,
@@ -90,7 +93,9 @@ def _slice_indices(shard: ShardId) -> tuple[int, ...]:
 
 # Path components a checkpoint may carry that our module tree drops (the
 # HF side) or adds as an outer wrapper (ours). Anything else must match.
-_HF_NAMESPACES = frozenset({"model", "language_model", "text_model", "self_attn"})
+_HF_NAMESPACES = frozenset(
+    {"model", "language_model", "text_model", "self_attn", "vision_model"}
+)
 _OUR_WRAPPERS = frozenset({"model", "language_model", "text_model"})
 
 
@@ -356,9 +361,30 @@ class LoraManager:
             for name, module in model.named_modules()
             if isinstance(module, LinearBase)
         }
-        resolved = [
-            {hf: self._resolve(hf, linears, stacked_params) for hf in adapter.modules}
+        # Plain nn.Linear layers of eager encoder towers the model declares.
+        encoder_linears: dict[str, nn.Linear] = {}
+        if isinstance(model, EncoderLoraHost):
+            encoder_linears = {
+                name: module
+                for name, module in model.named_modules()
+                if isinstance(module, nn.Linear)
+                and name.startswith(model.lora_encoder_prefixes)
+            }
+        candidates = {**linears, **encoder_linears}
+        all_targets = [
+            {
+                hf: self._resolve(hf, candidates, stacked_params)
+                for hf in adapter.modules
+            }
             for adapter in adapters
+        ]
+        resolved = [
+            {hf: t for hf, t in r.items() if t.module_name in linears}
+            for r in all_targets
+        ]
+        encoder_targets = [
+            {hf: t for hf, t in r.items() if t.module_name in encoder_linears}
+            for r in all_targets
         ]
         self.linears: dict[str, LoraLinear] = {}
         for name in sorted({t.module_name for r in resolved for t in r.values()}):
@@ -380,6 +406,55 @@ class LoraManager:
             self.linears[name] = lora
         for slot, (adapter, targets) in enumerate(zip(adapters, resolved, strict=True)):
             self._write_adapter(slot, adapter, targets, linears, stacked_params)
+
+        self.encoder: EncoderLora | None = None
+        encoder_names = sorted(
+            {t.module_name for r in encoder_targets for t in r.values()}
+        )
+        if encoder_names:
+            self.encoder = EncoderLora(self._slot_of_id)
+            for name in encoder_names:
+                self.encoder.linears[name] = EncoderLoraLinear(
+                    owner=self.encoder,
+                    linear=encoder_linears[name],
+                    max_rank=max_rank,
+                    num_slots=num_slots,
+                )
+            for slot, (adapter, targets) in enumerate(
+                zip(adapters, encoder_targets, strict=True)
+            ):
+                per_module = {}
+                for hf_module, target in targets.items():
+                    linear = encoder_linears[target.module_name]
+                    weights = adapter.modules[hf_module]
+                    if tuple(weights.a.shape)[1:] != (linear.in_features,) or (
+                        weights.b.shape[0] != linear.out_features
+                    ):
+                        raise ValueError(
+                            f"LoRA {adapter.name}: {hf_module} A {tuple(weights.a.shape)} "
+                            f"/ B {tuple(weights.b.shape)} do not fit "
+                            f"{target.module_name} ({linear.in_features} -> "
+                            f"{linear.out_features})"
+                        )
+                    if target.module_name in per_module:
+                        raise ValueError(
+                            f"LoRA {adapter.name}: two modules map to {target.module_name}"
+                        )
+                    per_module[target.module_name] = weights
+                for name, lora in self.encoder.linears.items():
+                    weights = per_module.get(name)
+                    lora.write_slot(
+                        slot,
+                        (
+                            None
+                            if weights is None
+                            else (
+                                weights.a.to(lora.a.dtype),
+                                weights.b.to(lora.b.dtype),
+                            )
+                        ),
+                    )
+            model.encoder_lora = self.encoder
 
         moe_layers = {
             name: module
@@ -440,7 +515,7 @@ class LoraManager:
     @staticmethod
     def _resolve(
         hf_module: str,
-        linears: dict[str, LinearBase],
+        linears: dict[str, nn.Module],
         stacked_params: Sequence[tuple[str, str, ShardId]],
     ) -> _Target:
         """Find the base linear (and slices) a PEFT module path adapts.
@@ -647,8 +722,9 @@ def load_lora_manager(
             f"LoRA adapter {adapter.name!r} (id {manager.adapter_id(adapter.name)}, "
             f"rank {adapter.rank}) from {adapter.path}: {len(adapter.modules)} modules"
         )
+    num_encoder = 0 if manager.encoder is None else len(manager.encoder.linears)
     logger.info(
-        f"LoRA deltas attached to {len(manager.linears)} linear layers and "
-        f"{len(manager.experts)} MoE expert layers"
+        f"LoRA deltas attached to {len(manager.linears)} linear layers, "
+        f"{len(manager.experts)} MoE expert layers and {num_encoder} encoder linears"
     )
     return manager

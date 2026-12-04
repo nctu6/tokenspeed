@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -30,6 +31,7 @@ from tokenspeed_kernel.ops.lora.triton import (
     lora_shrink_fwd,
 )
 from tokenspeed_kernel.ops.moe_lora.triton import RoutedLora
+from torch import nn
 
 # The slot of a request served by the base model.
 NO_LORA_SLOT = -1
@@ -251,3 +253,102 @@ class LoraExperts:
             r, inter = a.shape[1], a.shape[2]
             lora.down_a[groups, :r, :inter].copy_(a)
             lora.down_b[groups, :, :r].copy_(b)
+
+
+class EncoderLora:
+    """Adapter selection for a model's eager encoder towers (a vision tower).
+
+    An encoder call covers the items of requests that share one adapter
+    (the multimodal embedder groups them), so its linears apply a single
+    slot to every row: :meth:`active` selects it for the call.
+
+    Args:
+        slot_of_id: Adapter id -> GPU slot, for every loaded adapter.
+    """
+
+    def __init__(self, slot_of_id: dict[int, int]) -> None:
+        self.slot_of_id = dict(slot_of_id)
+        self.slot: int = NO_LORA_SLOT
+        self.linears: dict[str, EncoderLoraLinear] = {}
+
+    @contextmanager
+    def active(self, lora_id: int):
+        """Run the encoder calls inside with adapter ``lora_id`` (0 = base)."""
+        if lora_id != 0 and lora_id not in self.slot_of_id:
+            raise KeyError(f"LoRA adapter id {lora_id} is not loaded")
+        if self.slot != NO_LORA_SLOT:
+            raise RuntimeError("encoder LoRA calls do not nest")
+        self.slot = NO_LORA_SLOT if lora_id == 0 else self.slot_of_id[lora_id]
+        try:
+            yield
+        finally:
+            self.slot = NO_LORA_SLOT
+
+
+class EncoderLoraLinear:
+    """LoRA weights of one plain ``nn.Linear`` of an encoder tower.
+
+    Installed as a forward hook that adds ``B[s] @ (A[s] @ x)`` for the
+    owner's active slot ``s``; the base output is untouched when the slot is
+    the base model or the slot's adapter does not adapt this linear.
+
+    Args:
+        owner: The model's :class:`EncoderLora`.
+        linear: The adapted linear.
+        max_rank: Largest adapter rank a slot holds.
+        num_slots: Number of GPU-resident adapters.
+    """
+
+    def __init__(
+        self, *, owner: EncoderLora, linear: nn.Linear, max_rank: int, num_slots: int
+    ) -> None:
+        weight = linear.weight
+        self.owner = owner
+        self.a = torch.zeros(
+            num_slots,
+            max_rank,
+            linear.in_features,
+            dtype=weight.dtype,
+            device=weight.device,
+        )
+        self.b = torch.zeros(
+            num_slots,
+            linear.out_features,
+            max_rank,
+            dtype=weight.dtype,
+            device=weight.device,
+        )
+        self.adapted = [False] * num_slots
+        self.handle = linear.register_forward_hook(self._add_delta)
+
+    def write_slot(
+        self, slot: int, weights: tuple[torch.Tensor, torch.Tensor] | None
+    ) -> None:
+        """Load slot ``slot``: ``(A, B)`` with scaling in B, or None."""
+        self.a[slot].zero_()
+        self.b[slot].zero_()
+        self.adapted[slot] = weights is not None
+        if weights is not None:
+            a, b = weights
+            rank = a.shape[0]
+            self.a[slot, :rank].copy_(a)
+            self.b[slot, :, :rank].copy_(b)
+
+    def _add_delta(self, module, inputs, output):
+        slot = self.owner.slot
+        if slot == NO_LORA_SLOT or not self.adapted[slot]:
+            return output
+        x = inputs[0]
+        return output + (x @ self.a[slot].T) @ self.b[slot].T
+
+
+class EncoderLoraHost:
+    """Mixin for a model whose eager encoder towers take LoRA.
+
+    The plain ``nn.Linear`` layers under ``lora_encoder_prefixes`` are LoRA
+    targets; the model runs its encoder inside ``encoder_lora.active(id)``
+    (an instance field the model initializes to None and the
+    :class:`LoraManager` sets).
+    """
+
+    lora_encoder_prefixes: tuple[str, ...] = ()

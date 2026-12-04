@@ -5,6 +5,9 @@
 #
 # Knobs: scripts/lora_common.sh. Requests pick the adapter with "lora_path".
 #
+# The SigLIP tower takes LoRA too (per request, on image inputs); this
+# adapter's vision lora_B tensors are all zero, so only its LM part acts.
+#
 # Usage:
 #   ./scripts/gemma3-27b_lora.sh
 #   CUDA_DEVICES=7 HOST_PORT=18778 ./scripts/gemma3-27b_lora.sh
