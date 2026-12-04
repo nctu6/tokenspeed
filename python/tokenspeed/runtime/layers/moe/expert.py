@@ -23,6 +23,7 @@ import logging
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.communication.peer_weights import PreparedExpertWeights
@@ -35,6 +36,7 @@ from tokenspeed_kernel.ops.moe.flashinfer import (
     TRTLLM_UNQUANT_ISPP_ALIGNMENT,
 )
 from tokenspeed_kernel.ops.moe.gluon import GLUON_PETIT_WORLD_SIZES
+from tokenspeed_kernel.ops.moe.triton import triton_bf16_moe_lora_apply
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -67,6 +69,9 @@ from tokenspeed.runtime.layers.quantization.utils import (
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import initialize_communication
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.lora.layer import LoraExperts
 
 logger = logging.getLogger(__name__)
 
@@ -661,6 +666,9 @@ class MoELayer(torch.nn.Module):
         )
         self._weights_processed = False
         self._moe_backend_state: object | None = None
+        # Per-expert LoRA deltas; set by LoraManager after loading, None
+        # without adapters on these experts.
+        self.lora: LoraExperts | None = None
 
     def _swiglu_form(self) -> str | None:
         """``"standard"`` for silu(gate)*up with an optional clamp, ``"generalized"``
@@ -891,6 +899,32 @@ class MoELayer(torch.nn.Module):
         """
         if not do_finalize and not self.supports_deferred_finalize:
             raise AssertionError("MoELayer does not support do_finalize=False")
+        if self.lora is not None:
+            unsupported = {
+                "in-kernel routing": topk_output.format.is_bypassed(),
+                "a deferred finalize": not do_finalize,
+                "a fused shared expert": shared_input is not None,
+                "pre-quantized input": x_quantized is not None
+                or not isinstance(hidden_states, torch.Tensor),
+                "prepared routing": routing_prepared is not None,
+                "a deferred output": deferred_out is not None,
+                "a live-row mask": valid_token_mask is not None,
+            }
+            refused = [what for what, applies in unsupported.items() if applies]
+            if refused:
+                raise NotImplementedError(
+                    f"LoRA on {self.prefix} with {', '.join(refused)}"
+                )
+            # Bypasses the registry: the deltas hook into the Triton BF16
+            # experts' route stages, which no other solution exposes.
+            return triton_bf16_moe_lora_apply(
+                self.plan,
+                hidden_states,
+                self,
+                topk_output.topk_weights,
+                topk_output.topk_ids,
+                self.lora.routed,
+            )
 
         shared_tensors = (shared_input, shared_weight, shared_out)
         if any(value is not None for value in shared_tensors) and not all(

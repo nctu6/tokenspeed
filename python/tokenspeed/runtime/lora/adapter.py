@@ -47,6 +47,17 @@ class LoraModuleWeights:
 
 
 @dataclass(frozen=True)
+class LoraExpertWeights:
+    """LoRA on a fused expert parameter (PEFT ``target_parameters``).
+
+    Expert ``e`` adds ``b[e] @ (a[e] @ x)``; scaling is folded into ``b``.
+    """
+
+    a: torch.Tensor  # (num_experts, rank, in_features), float32, CPU
+    b: torch.Tensor  # (num_experts, out_features, rank), float32, CPU
+
+
+@dataclass(frozen=True)
 class LoraAdapter:
     """A PEFT adapter keyed by the Hugging Face module path it adapts.
 
@@ -59,6 +70,9 @@ class LoraAdapter:
     rank: int
     base_model: str | None
     modules: dict[str, LoraModuleWeights]
+    # Fused-expert parameters, keyed by the PEFT module path that wraps them
+    # (``...mlp.experts`` / ``...mlp.experts.base_layer``).
+    experts: dict[str, LoraExpertWeights]
 
 
 def _pattern_value(patterns: dict, module: str, default):
@@ -131,7 +145,9 @@ def load_peft_adapter(name: str, path: str) -> LoraAdapter:
             )
         pairs.setdefault(match["module"], {})[match["ab"]] = tensor
 
+    expert_params = bool(config.get("target_parameters"))
     modules: dict[str, LoraModuleWeights] = {}
+    experts: dict[str, LoraExpertWeights] = {}
     for module, ab in sorted(pairs.items()):
         if set(ab) != {"A", "B"}:
             raise ValueError(
@@ -139,6 +155,11 @@ def load_peft_adapter(name: str, path: str) -> LoraAdapter:
             )
         a, b = ab["A"].float(), ab["B"].float()
         rank = int(_pattern_value(rank_pattern, module, default_rank))
+        if expert_params and a.dim() == 2 and a.shape[0] > rank:
+            experts[module] = _expert_weights(
+                path, module, a, b, rank, default_alpha, alpha_pattern, use_rslora
+            )
+            continue
         if a.dim() != 2 or b.dim() != 2 or a.shape[0] != rank or b.shape[1] != rank:
             raise ValueError(
                 f"{path}: {module} has A {tuple(a.shape)} and B {tuple(b.shape)}, "
@@ -149,12 +170,46 @@ def load_peft_adapter(name: str, path: str) -> LoraAdapter:
         modules[module] = LoraModuleWeights(
             a=a.contiguous(), b=(b * scaling).contiguous()
         )
-    if not modules:
+    if not modules and not experts:
         raise ValueError(f"{path}: adapter has no LoRA weights")
     return LoraAdapter(
         name=name,
         path=path,
-        rank=max(m.a.shape[0] for m in modules.values()),
+        rank=max(
+            [m.a.shape[0] for m in modules.values()]
+            + [m.a.shape[1] for m in experts.values()]
+        ),
         base_model=config.get("base_model_name_or_path"),
         modules=modules,
+        experts=experts,
+    )
+
+
+def _expert_weights(
+    path: str,
+    module: str,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    rank: int,
+    default_alpha: float,
+    alpha_pattern: dict,
+    use_rslora: bool,
+) -> LoraExpertWeights:
+    """Split PEFT's fused-expert A / B into per-expert pairs.
+
+    PEFT's ``ParamWrapper`` (peft >= 0.19) stores A as ``(experts * r, in)``,
+    expert-major, and B as ``(out, r * experts)``, rank-major.
+    """
+    num_experts, extra = divmod(a.shape[0], rank)
+    if extra or b.dim() != 2 or b.shape[1] != a.shape[0]:
+        raise ValueError(
+            f"{path}: {module} has A {tuple(a.shape)} and B {tuple(b.shape)}, "
+            f"not a rank-{rank} fused-expert LoRA"
+        )
+    alpha = float(_pattern_value(alpha_pattern, module, default_alpha))
+    scaling = alpha / math.sqrt(rank) if use_rslora else alpha / rank
+    per_expert_a = a.reshape(num_experts, rank, a.shape[1])
+    per_expert_b = b.reshape(b.shape[0], rank, num_experts).permute(2, 0, 1)
+    return LoraExpertWeights(
+        a=per_expert_a.contiguous(), b=(per_expert_b * scaling).contiguous()
     )

@@ -30,6 +30,11 @@ from tokenspeed_kernel.ops.moe._triton.common import (
     _validate_launch,
     _validate_topk,
 )
+from tokenspeed_kernel.ops.moe_lora.triton import (
+    RoutedLora,
+    routed_lora_add,
+    routed_lora_groups,
+)
 
 # Activations whose experts have no gate: w13 holds only the up projection.
 NON_GATED_ACTIVATIONS = frozenset({"relu2"})
@@ -149,6 +154,7 @@ def _stage1_kernel(
     x_ptr,
     w13_ptr,
     inter_ptr,
+    delta_ptr,
     expert_route_ids_ptr,
     expert_counts_ptr,
     num_tokens,
@@ -161,6 +167,7 @@ def _stage1_kernel(
     ACTIVATION: tl.constexpr,
     HAS_LINEAR_BETA: tl.constexpr,
     ROUND_GEMM_OUTPUTS: tl.constexpr,
+    HAS_DELTA: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -219,6 +226,24 @@ def _stage1_kernel(
                     up_acc += tl.dot(x, up.T)
                 else:
                     up_acc += tl.dot(x, tl.load(w13_expert + weight_offsets).T)
+
+            if HAS_DELTA:
+                # Per-route LoRA delta of the gate/up GEMM, before activation.
+                delta_rows = delta_ptr + route_ids.to(tl.int64)[:, None] * W13_ROWS
+                delta_cols = n_offset + tl.arange(0, BLOCK_N)[None, :]
+                if GATED:
+                    gate_acc += tl.load(
+                        delta_rows + delta_cols, mask=row_mask[:, None], other=0.0
+                    ).to(tl.float32)
+                    up_acc += tl.load(
+                        delta_rows + intermediate_size + delta_cols,
+                        mask=row_mask[:, None],
+                        other=0.0,
+                    ).to(tl.float32)
+                else:
+                    up_acc += tl.load(
+                        delta_rows + delta_cols, mask=row_mask[:, None], other=0.0
+                    ).to(tl.float32)
 
             if ACTIVATION == "relu2":
                 # The dense relu2 activation's rounding: the up GEMM output
@@ -429,6 +454,8 @@ def _route_outputs(
     expert_start: int,
     round_intermediates: bool,
     output: torch.Tensor | None = None,
+    *,
+    lora: RoutedLora | None,
 ) -> torch.Tensor:
     num_tokens, hidden_size = x.shape
     num_experts = w13.shape[0]
@@ -441,6 +468,24 @@ def _route_outputs(
 
     expert_route_ids, expert_counts = _routing(topk_ids, num_experts, expert_start)
     route_count = num_tokens * top_k
+    gate_up_delta = None
+    if lora is not None:
+        if expert_start != 0:
+            raise NotImplementedError("MoE LoRA with expert parallelism")
+        lora_routes, lora_starts = routed_lora_groups(lora, topk_ids, num_experts)
+        gate_up_delta = torch.zeros(
+            (route_count, w13.shape[1]), device=x.device, dtype=x.dtype
+        )
+        routed_lora_add(
+            x,
+            gate_up_delta,
+            lora_routes,
+            lora_starts,
+            lora.gate_up_a,
+            lora.gate_up_b,
+            top_k=top_k,
+            src_is_token=True,
+        )
     intermediate = torch.empty(
         (route_count, intermediate_size), device=x.device, dtype=x.dtype
     )
@@ -501,6 +546,7 @@ def _route_outputs(
         x,
         w13,
         intermediate,
+        gate_up_delta,
         expert_route_ids,
         expert_counts,
         num_tokens,
@@ -513,6 +559,7 @@ def _route_outputs(
         ACTIVATION=activation,
         HAS_LINEAR_BETA=situ_linear_beta is not None,
         ROUND_GEMM_OUTPUTS=round_intermediates,
+        HAS_DELTA=gate_up_delta is not None,
         BLOCK_M=stage1.block_m,
         BLOCK_N=stage1.block_n,
         BLOCK_K=stage1.block_k,
@@ -537,6 +584,18 @@ def _route_outputs(
         num_warps=stage2.num_warps,
         num_stages=stage2.num_stages,
     )
+    if lora is not None:
+        # The down delta joins each route's output before the weighted combine.
+        routed_lora_add(
+            intermediate,
+            route_output,
+            lora_routes,
+            lora_starts,
+            lora.down_a,
+            lora.down_b,
+            top_k=top_k,
+            src_is_token=False,
+        )
     return route_output.view(num_tokens, top_k, hidden_size)
 
 
@@ -551,6 +610,8 @@ def _moe(
     situ_linear_beta: float | None,
     round_intermediates: bool,
     output_scale: float,
+    *,
+    lora: RoutedLora | None,
 ) -> torch.Tensor:
     if x.shape[0] == 0:
         return torch.empty_like(x)
@@ -569,6 +630,7 @@ def _moe(
         situ_linear_beta,
         0,
         round_intermediates,
+        lora=lora,
     )
     output = torch.empty_like(x)
     _combine(

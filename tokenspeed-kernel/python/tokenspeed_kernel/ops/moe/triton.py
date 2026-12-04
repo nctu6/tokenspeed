@@ -61,6 +61,7 @@ from tokenspeed_kernel.ops.moe._triton.softmax_topk import triton_softmax_topk
 from tokenspeed_kernel.ops.moe._triton.sqrt_softplus_topk import (
     triton_sqrt_softplus_topk,
 )
+from tokenspeed_kernel.ops.moe_lora.triton import RoutedLora
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement, pdl_enabled
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import (
@@ -563,6 +564,7 @@ def triton_bf16_moe_routes(
         expert_start,
         False,
         output,
+        lora=None,
     )
 
 
@@ -635,6 +637,56 @@ def triton_bf16_precomputed_moe_apply(
         getattr(w, "activation_situ_linear_beta", None),
         plan.get("precision_policy", "default") == "bf16_route_accum_fp32",
         float(plan.get("output_scale", 1.0)),
+        lora=None,
+    )
+
+
+def triton_bf16_moe_lora_apply(
+    plan: dict,
+    x: torch.Tensor,
+    w: torch.nn.Module,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    lora: RoutedLora,
+) -> torch.Tensor:
+    """:func:`triton_bf16_precomputed_moe_apply` plus per-expert LoRA deltas.
+
+    Not a registry entry: the deltas hook into this solution's two route
+    stages (the gate/up delta before the activation, the down delta on each
+    route's output before the weighted combine), which no other solution
+    exposes. A caller with LoRA on its experts selects it directly.
+
+    Args:
+        plan: The layer's plan; its apply kernel must be
+            ``triton_bf16_precomputed_moe_apply``.
+        x: Contiguous hidden states ``[tokens, hidden]``.
+        w: Module with ``w13_weight`` ``[E, 2I, H]`` and ``w2_weight`` ``[E, H, I]``.
+        topk_weights: Route weights ``[tokens, top_k]``.
+        topk_ids: Expert ids ``[tokens, top_k]``.
+        lora: The layer's adapter weights and per-row slots.
+
+    Returns:
+        Finalized hidden states ``[tokens, hidden]``.
+    """
+    if plan["apply_kernel_name"] != "triton_bf16_precomputed_moe_apply":
+        raise ValueError(
+            f"MoE LoRA runs on the Triton BF16 experts, not {plan['apply_kernel_name']}"
+        )
+    topk_weights, topk_ids, activation = _validate_bf16_moe(
+        plan, x, w, topk_weights, topk_ids, True
+    )
+    return _triton_bf16_moe_impl(
+        x,
+        w.w13_weight,
+        w.w2_weight,
+        topk_weights,
+        topk_ids,
+        activation,
+        float(getattr(w, "activation_situ_beta", 1.0) or 1.0),
+        getattr(w, "activation_situ_linear_beta", None),
+        plan.get("precision_policy", "default") == "bf16_route_accum_fp32",
+        float(plan.get("output_scale", 1.0)),
+        lora=lora,
     )
 
 

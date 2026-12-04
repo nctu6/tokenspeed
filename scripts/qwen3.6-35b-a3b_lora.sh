@@ -18,5 +18,7 @@ source "$SCRIPT_DIR/lora_common.sh"
 
 MODEL_PATH="${MODEL_PATH:-/models/Qwen/Qwen3.6-35B-A3B}"
 LORA_MODULES="${LORA_MODULES:-dialog=/models/LORA/AlisherAmirbek/Qwen3.6-35B-A3B-heretic-dialog-lora}"
+# Routed-expert LoRA runs on the Triton BF16 experts.
+EXTRA_SERVE_ARGS="${EXTRA_SERVE_ARGS:---moe-backend triton}"
 
 lora_serve qwen3.6-35b-a3b_lora

@@ -29,6 +29,7 @@ from tokenspeed_kernel.ops.lora.triton import (
     lora_expand_prefill_fwd,
     lora_shrink_fwd,
 )
+from tokenspeed_kernel.ops.moe_lora.triton import RoutedLora
 
 # The slot of a request served by the base model.
 NO_LORA_SLOT = -1
@@ -166,3 +167,87 @@ class LoraLinear:
             self.max_slice_size,
             base_output=out2,
         )
+
+
+class LoraExperts:
+    """LoRA weights of one routed-MoE layer's experts for every slot.
+
+    Set as ``MoELayer.lora``; the layer then runs the Triton BF16 experts
+    with per-route deltas (``triton_bf16_moe_lora_apply``). Slot ``s``,
+    expert ``e`` is weight group ``s * num_experts + e``; the rank is padded
+    to a power of two (at least 16) for the kernel, and gate/up rows follow
+    the layer's ``w13_weight`` layout (gate in ``[0, I)``, up in
+    ``[I_pad, I_pad + I)``, ``I_pad`` its padded intermediate size).
+
+    Args:
+        row_slots: The manager's per-row slot buffer.
+        num_slots: Number of GPU-resident adapters.
+        num_experts: Experts of the layer (no expert parallelism).
+        hidden_size: Layer hidden size.
+        intermediate_size: The layer's padded intermediate size.
+        max_rank: Largest adapter rank a slot holds.
+        dtype: Activation dtype.
+        device: Layer device.
+    """
+
+    def __init__(
+        self,
+        *,
+        row_slots: torch.Tensor,
+        num_slots: int,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size: int,
+        max_rank: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        rank = max(16, 1 << (max_rank - 1).bit_length())
+        groups = num_slots * num_experts
+        self.num_experts = num_experts
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
+
+        def zeros(*shape):
+            return torch.zeros(shape, dtype=dtype, device=device)
+
+        self.routed = RoutedLora(
+            row_slots=row_slots,
+            num_slots=num_slots,
+            gate_up_a=zeros(groups, rank, hidden_size),
+            gate_up_b=zeros(groups, 2 * intermediate_size, rank),
+            down_a=zeros(groups, rank, intermediate_size),
+            down_b=zeros(groups, hidden_size, rank),
+        )
+
+    def write_slot(
+        self,
+        slot: int,
+        gate_up: tuple[torch.Tensor, torch.Tensor] | None,
+        down: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> None:
+        """Write one adapter's expert deltas into ``slot``.
+
+        Args:
+            slot: The slot to overwrite.
+            gate_up: ``(A (E, r, hidden), B (E, 2 * I, r))``, gate rows first,
+                or None to leave gate/up unchanged.
+            down: ``(A (E, r, I), B (E, hidden, r))``, or None.
+        """
+        e = self.num_experts
+        groups = slice(slot * e, (slot + 1) * e)
+        lora = self.routed
+        for t in (lora.gate_up_a, lora.gate_up_b, lora.down_a, lora.down_b):
+            t[groups].zero_()
+        padded = self.intermediate_size
+        if gate_up is not None:
+            a, b = gate_up
+            r, inter = a.shape[1], b.shape[1] // 2
+            lora.gate_up_a[groups, :r].copy_(a)
+            lora.gate_up_b[groups, :inter, :r].copy_(b[:, :inter])
+            lora.gate_up_b[groups, padded : padded + inter, :r].copy_(b[:, inter:])
+        if down is not None:
+            a, b = down
+            r, inter = a.shape[1], a.shape[2]
+            lora.down_a[groups, :r, :inter].copy_(a)
+            lora.down_b[groups, :, :r].copy_(b)

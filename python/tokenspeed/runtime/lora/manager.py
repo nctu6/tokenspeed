@@ -39,8 +39,14 @@ from tokenspeed.runtime.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from tokenspeed.runtime.layers.moe.expert import MoELayer
 from tokenspeed.runtime.lora.adapter import LoraAdapter, load_peft_adapter
-from tokenspeed.runtime.lora.layer import NO_LORA_SLOT, LoraLinear, LoraSegments
+from tokenspeed.runtime.lora.layer import (
+    NO_LORA_SLOT,
+    LoraExperts,
+    LoraLinear,
+    LoraSegments,
+)
 from tokenspeed.runtime.utils import get_colorful_logger
 
 logger = get_colorful_logger(__name__)
@@ -116,7 +122,76 @@ def _align(ours: list[str], hf: list[str]) -> int | None:
     return matched
 
 
-def _slice_layout(module: LinearBase) -> tuple[tuple[int, ...], int]:
+def _resolve_experts(hf_module: str, moe_layers: dict[str, MoELayer]) -> str:
+    """The MoE layer a PEFT fused-expert module path adapts.
+
+    PEFT nests one wrapper per target parameter (``experts`` and
+    ``experts.base_layer``); either names the layer's experts.
+    """
+    path = hf_module
+    while path.endswith(".base_layer"):
+        path = path[: -len(".base_layer")]
+    parent, _, leaf = path.rpartition(".")
+    scored = []
+    for name in moe_layers:
+        our_parent, _, our_leaf = name.rpartition(".")
+        if our_leaf != leaf:
+            continue
+        score = _align(our_parent.split("."), parent.split("."))
+        if score is not None:
+            scored.append((score, name))
+    if not scored:
+        raise ValueError(f"LoRA experts {hf_module!r} match no MoE layer")
+    top = max(score for score, _ in scored)
+    best = [name for score, name in scored if score == top]
+    if len(best) != 1:
+        raise ValueError(f"LoRA experts {hf_module!r} are ambiguous: {best}")
+    return best[0]
+
+
+def _expert_projection(hf_module: str, weights, lora: LoraExperts) -> str:
+    """Whether fused-expert weights adapt gate/up or down, by their shapes."""
+    num_experts, _, in_features = weights.a.shape
+    out_features = weights.b.shape[1]
+    if num_experts != lora.num_experts:
+        raise ValueError(
+            f"LoRA experts {hf_module!r} cover {num_experts} experts, the layer "
+            f"has {lora.num_experts} (expert parallelism is not supported)"
+        )
+    hidden, inter = lora.hidden_size, lora.intermediate_size
+    gate_up = (
+        in_features == hidden and out_features % 2 == 0 and out_features // 2 <= inter
+    )
+    down = out_features == hidden and in_features <= inter
+    if gate_up == down:
+        raise ValueError(
+            f"LoRA experts {hf_module!r} with A {tuple(weights.a.shape)} and "
+            f"B {tuple(weights.b.shape)} fit neither or both expert projections"
+        )
+    return "gate_up" if gate_up else "down"
+
+
+def _replicated_slices(
+    module: ReplicatedLinear, stacked_params: Sequence[tuple[str, str, ShardId]]
+) -> int:
+    """How many equal sub-projections a fused replicated linear packs.
+
+    A replicated linear does not record its packing; the stacked table does
+    (``gate_up_proj`` <- ``gate_proj`` 0, ``up_proj`` 1).
+    """
+    leaf = module.prefix.rpartition(".")[2]
+    shards = [shard for fused, _, shard in stacked_params if fused.strip(".") == leaf]
+    if any(isinstance(shard, str) for shard in shards):
+        raise NotImplementedError(
+            f"LoRA on {module.prefix}: a replicated QKV linear has unequal slices"
+        )
+    indices = {i for shard in shards for i in _slice_indices(shard)}
+    return max(indices) + 1 if indices else 1
+
+
+def _slice_layout(
+    module: LinearBase, stacked_params: Sequence[tuple[str, str, ShardId]]
+) -> tuple[tuple[int, ...], int]:
     """This rank's (output width per sub-projection, input width)."""
     if isinstance(module, (DPColumnParallelLinear, DPRowParallelLinear)):
         raise NotImplementedError(f"LoRA on {type(module).__name__} ({module.prefix})")
@@ -137,7 +212,7 @@ def _slice_layout(module: LinearBase) -> tuple[tuple[int, ...], int]:
             raise NotImplementedError(f"LoRA on {module.prefix}: presharded weights")
         return (module.output_size,), module.input_size_per_partition
     if isinstance(module, ReplicatedLinear):
-        return (module.output_size,), module.input_size
+        return _full_slice_sizes(module, stacked_params), module.input_size
     raise NotImplementedError(f"LoRA on {type(module).__name__} ({module.prefix})")
 
 
@@ -161,7 +236,9 @@ def _shard(module: LinearBase, slice_index: int, a: torch.Tensor, b: torch.Tenso
     return a, b
 
 
-def _full_slice_sizes(module: LinearBase) -> tuple[int, ...]:
+def _full_slice_sizes(
+    module: LinearBase, stacked_params: Sequence[tuple[str, str, ShardId]]
+) -> tuple[int, ...]:
     """The unsharded output width of each sub-projection."""
     if isinstance(module, QKVParallelLinear):
         return (
@@ -171,6 +248,14 @@ def _full_slice_sizes(module: LinearBase) -> tuple[int, ...]:
         )
     if isinstance(module, ColumnParallelLinear):
         return tuple(module.output_sizes)
+    if isinstance(module, ReplicatedLinear):
+        slices = _replicated_slices(module, stacked_params)
+        if module.output_size % slices:
+            raise ValueError(
+                f"LoRA on {module.prefix}: {module.output_size} rows do not split "
+                f"into {slices} equal sub-projections"
+            )
+        return (module.output_size // slices,) * slices
     return (module.output_size,)
 
 
@@ -225,13 +310,19 @@ class LoraManager:
         # Adapter id -> slot; every loaded adapter stays resident.
         self._slot_of_id: dict[int, int] = {i + 1: i for i in range(len(adapters))}
 
-        # seg_lens | seg_indptr | row permutation in one buffer: one H2D copy
-        # per forward. Segment s holds the rows of slot s (the kernels'
-        # sorted-by-adapter layout), so the launch grid depends only on the
-        # slot count and the forward's row count, never on its requests.
+        # seg_lens | seg_indptr | row slots | row permutation in one buffer:
+        # one H2D copy per forward. Segment s holds the rows of slot s (the
+        # kernels' sorted-by-adapter layout), so the launch grid depends only
+        # on the slot count and the forward's row count, never on its
+        # requests. Row slots (-1 = base model) cover the whole capacity, so
+        # a padded graph row never keeps an earlier step's adapter; routed
+        # expert LoRA reads them per token.
+        self._rows_at = 2 * num_slots + 1
+        self._perm_at = self._rows_at + max_num_tokens
         self._meta = torch.zeros(
-            2 * num_slots + 1 + max_num_tokens, dtype=torch.int32, device=device
+            self._perm_at + max_num_tokens, dtype=torch.int32, device=device
         )
+        self._meta[self._rows_at : self._perm_at].fill_(NO_LORA_SLOT)
         self._all_base = True
         # Pinned staging for that copy, reused round-robin. A slot is
         # rewritten only after the event of its last copy completes: with
@@ -251,7 +342,7 @@ class LoraManager:
             seg_lens=self._meta[:num_slots],
             seg_indptr=self._meta[num_slots : 2 * num_slots + 1],
             weight_indices=torch.arange(num_slots, dtype=torch.int32, device=device),
-            permutation=self._meta[2 * num_slots + 1 :],
+            permutation=self._meta[self._perm_at :],
             lora_ranks=torch.tensor(
                 [a.rank for a in adapters] + [0] * (num_slots - len(adapters)),
                 dtype=torch.int32,
@@ -274,7 +365,7 @@ class LoraManager:
             module = linears[name]
             if module.lora is not None:
                 raise RuntimeError(f"{name} already has LoRA weights attached")
-            slice_sizes, input_size = _slice_layout(module)
+            slice_sizes, input_size = _slice_layout(module, stacked_params)
             lora = LoraLinear(
                 segments=self.segments,
                 slice_sizes=slice_sizes,
@@ -288,7 +379,63 @@ class LoraManager:
             module.lora = lora
             self.linears[name] = lora
         for slot, (adapter, targets) in enumerate(zip(adapters, resolved, strict=True)):
-            self._write_adapter(slot, adapter, targets, linears)
+            self._write_adapter(slot, adapter, targets, linears, stacked_params)
+
+        moe_layers = {
+            name: module
+            for name, module in model.named_modules()
+            if isinstance(module, MoELayer)
+        }
+        expert_targets = [
+            {hf: _resolve_experts(hf, moe_layers) for hf in adapter.experts}
+            for adapter in adapters
+        ]
+        self.experts: dict[str, LoraExperts] = {}
+        for name in sorted({t for r in expert_targets for t in r.values()}):
+            layer = moe_layers[name]
+            if layer.lora is not None:
+                raise RuntimeError(f"{name} already has LoRA weights attached")
+            if layer.plan["apply_kernel_name"] != "triton_bf16_precomputed_moe_apply":
+                raise NotImplementedError(
+                    f"LoRA on the experts of {name} runs on the Triton BF16 "
+                    f"experts (--moe-backend triton), not "
+                    f"{layer.plan['apply_kernel_name']}"
+                )
+            w2 = layer.w2_weight
+            lora = LoraExperts(
+                row_slots=self.row_slots,
+                num_slots=num_slots,
+                num_experts=w2.shape[0],
+                hidden_size=w2.shape[1],
+                intermediate_size=w2.shape[2],
+                max_rank=max_rank,
+                dtype=w2.dtype,
+                device=device,
+            )
+            layer.lora = lora
+            self.experts[name] = lora
+        for slot, (adapter, targets) in enumerate(
+            zip(adapters, expert_targets, strict=True)
+        ):
+            per_layer: dict[str, dict[str, tuple]] = {}
+            for hf_module, name in targets.items():
+                lora = self.experts[name]
+                weights = adapter.experts[hf_module]
+                kind = _expert_projection(hf_module, weights, lora)
+                if kind in per_layer.setdefault(name, {}):
+                    raise ValueError(
+                        f"LoRA {adapter.name}: two modules adapt the {kind} "
+                        f"projection of {name}"
+                    )
+                per_layer[name][kind] = (
+                    weights.a.to(lora.routed.gate_up_a.dtype),
+                    weights.b.to(lora.routed.gate_up_a.dtype),
+                )
+            for name, lora in self.experts.items():
+                projections = per_layer.get(name, {})
+                lora.write_slot(
+                    slot, projections.get("gate_up"), projections.get("down")
+                )
 
     @staticmethod
     def _resolve(
@@ -337,11 +484,12 @@ class LoraManager:
         adapter: LoraAdapter,
         targets: dict[str, _Target],
         linears: dict[str, LinearBase],
+        stacked_params: Sequence[tuple[str, str, ShardId]],
     ) -> None:
         per_module: dict[str, list] = {}
         for hf_module, target in targets.items():
             module = linears[target.module_name]
-            full = _full_slice_sizes(module)
+            full = _full_slice_sizes(module, stacked_params)
             weights = adapter.modules[hf_module]
             if weights.a.shape[1] != module.input_size:
                 raise ValueError(
@@ -427,7 +575,7 @@ class LoraManager:
         )
         counts = np.bincount(row_slots, minlength=self.num_slots + 1)[: self.num_slots]
         n = self.num_slots
-        size = 2 * n + 1 + num_rows
+        size = self._perm_at + num_rows
         slot = self._staging_next
         self._staging_next = (slot + 1) % _STAGING_SLOTS
         done = self._staging_done[slot]
@@ -438,7 +586,10 @@ class LoraManager:
         meta[:n] = counts
         meta[n] = 0
         meta[n + 1 : 2 * n + 1] = np.cumsum(counts)
-        meta[2 * n + 1 :] = np.argsort(row_slots, kind="stable")
+        rows = meta[self._rows_at : self._perm_at]
+        rows[:num_rows] = np.where(row_slots == n, NO_LORA_SLOT, row_slots)
+        rows[num_rows:] = NO_LORA_SLOT
+        meta[self._perm_at :] = np.argsort(row_slots, kind="stable")
         self._meta[:size].copy_(host, non_blocking=True)
         if done is None:
             done = self._staging_done[slot] = torch.Event(device=self.device)
@@ -448,7 +599,13 @@ class LoraManager:
     def clear(self) -> None:
         """Empty every segment (before dummy or captured forwards)."""
         self._meta.zero_()
+        self._meta[self._rows_at : self._perm_at].fill_(NO_LORA_SLOT)
         self._all_base = True
+
+    @property
+    def row_slots(self) -> torch.Tensor:
+        """``(max_num_tokens,)`` int32 adapter slot of each row, -1 for base."""
+        return self._meta[self._rows_at : self._perm_at]
 
 
 def load_lora_manager(
@@ -490,5 +647,8 @@ def load_lora_manager(
             f"LoRA adapter {adapter.name!r} (id {manager.adapter_id(adapter.name)}, "
             f"rank {adapter.rank}) from {adapter.path}: {len(adapter.modules)} modules"
         )
-    logger.info(f"LoRA deltas attached to {len(manager.linears)} linear layers")
+    logger.info(
+        f"LoRA deltas attached to {len(manager.linears)} linear layers and "
+        f"{len(manager.experts)} MoE expert layers"
+    )
     return manager
