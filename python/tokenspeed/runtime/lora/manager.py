@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -43,6 +44,11 @@ from tokenspeed.runtime.lora.layer import NO_LORA_SLOT, LoraLinear, LoraSegments
 from tokenspeed.runtime.utils import get_colorful_logger
 
 logger = get_colorful_logger(__name__)
+
+# Pinned staging buffers for the segment metadata; more than the forwards
+# overlap scheduling keeps in flight, so waiting on a slot's last copy
+# never stalls the CPU in steady state.
+_STAGING_SLOTS = 4
 
 # Hugging Face projections the common fused linears pack, as
 # ``(fused name, HF name, shard id)``; used when a model defines no table.
@@ -134,7 +140,7 @@ class LoraManager:
         adapters: Adapters to make resident, one GPU slot each.
         num_slots: GPU slots; at least ``len(adapters)``.
         max_rank: Largest rank a slot holds; at least every adapter's rank.
-        max_num_segments: Most requests one forward carries.
+        max_num_tokens: Most rows one forward carries.
         stacked_params: The model's ``(fused, HF name, shard id)`` table.
         device: Model device.
     """
@@ -146,7 +152,7 @@ class LoraManager:
         adapters: Sequence[LoraAdapter],
         num_slots: int,
         max_rank: int,
-        max_num_segments: int,
+        max_num_tokens: int,
         stacked_params: Sequence[tuple[str, str, int | str]],
         device: torch.device,
     ) -> None:
@@ -165,7 +171,7 @@ class LoraManager:
                 )
         self.num_slots = num_slots
         self.max_rank = max_rank
-        self.capacity = max_num_segments
+        self.max_num_tokens = max_num_tokens
         self.device = device
         self.adapter_ids: dict[str, int] = {
             adapter.name: i + 1 for i, adapter in enumerate(adapters)
@@ -173,17 +179,33 @@ class LoraManager:
         # Adapter id -> slot; every loaded adapter stays resident.
         self._slot_of_id: dict[int, int] = {i + 1: i for i in range(len(adapters))}
 
-        cap = max_num_segments
-        # seg_lens | seg_indptr | weight_indices in one buffer: one H2D copy.
-        self._meta = torch.zeros(3 * cap + 1, dtype=torch.int32, device=device)
-        self._meta[2 * cap + 1 :].fill_(NO_LORA_SLOT)
+        # seg_lens | seg_indptr | row permutation in one buffer: one H2D copy
+        # per forward. Segment s holds the rows of slot s (the kernels'
+        # sorted-by-adapter layout), so the launch grid depends only on the
+        # slot count and the forward's row count, never on its requests.
+        self._meta = torch.zeros(
+            2 * num_slots + 1 + max_num_tokens, dtype=torch.int32, device=device
+        )
         self._all_base = True
+        # Pinned staging for that copy, reused round-robin. A slot is
+        # rewritten only after the event of its last copy completes: with
+        # overlap scheduling the CPU prepares step N+1 while step N's copy may
+        # still be queued, and a fresh pinned allocation per step was observed
+        # to be reused before its copy ran (a later request's prefill then
+        # read another step's segments).
+        self._staging = [
+            torch.empty(self._meta.numel(), dtype=torch.int32, pin_memory=True)
+            for _ in range(_STAGING_SLOTS)
+        ]
+        self._staging_done: list[torch.Event | None] = [None] * _STAGING_SLOTS
+        self._staging_next = 0
         self.segments = LoraSegments(
-            bs=0,
+            bs=num_slots,
             max_len=0,
-            seg_lens=self._meta[:cap],
-            seg_indptr=self._meta[cap : 2 * cap + 1],
-            weight_indices=self._meta[2 * cap + 1 :],
+            seg_lens=self._meta[:num_slots],
+            seg_indptr=self._meta[num_slots : 2 * num_slots + 1],
+            weight_indices=torch.arange(num_slots, dtype=torch.int32, device=device),
+            permutation=self._meta[2 * num_slots + 1 :],
             lora_ranks=torch.tensor(
                 [a.rank for a in adapters] + [0] * (num_slots - len(adapters)),
                 dtype=torch.int32,
@@ -330,18 +352,16 @@ class LoraManager:
             ) from None
 
     def prepare(self, lora_ids: Sequence[int], input_lengths: Sequence[int]) -> None:
-        """Refill the segment metadata for one forward, in row order.
+        """Refill the segment metadata for one forward.
 
         Args:
-            lora_ids: Each request's adapter id, 0 for the base model.
+            lora_ids: Each request's adapter id, 0 for the base model, in
+                forward row order.
             input_lengths: Each request's row count in this forward.
         """
-        n = len(lora_ids)
-        if n != len(input_lengths):
-            raise ValueError(f"{n} adapter ids for {len(input_lengths)} requests")
-        if n > self.capacity:
+        if len(lora_ids) != len(input_lengths):
             raise ValueError(
-                f"{n} requests exceed the LoRA segment capacity {self.capacity}"
+                f"{len(lora_ids)} adapter ids for {len(input_lengths)} requests"
             )
         slots = []
         for lora_id in lora_ids:
@@ -353,51 +373,43 @@ class LoraManager:
                 raise KeyError(f"LoRA adapter id {lora_id} is not loaded")
         all_base = all(slot == NO_LORA_SLOT for slot in slots)
         if all_base and self._all_base:
-            # Every kernel already skips every segment.
+            # Every segment is already empty.
             return
-        cap = self.capacity
-        host = torch.empty(3 * cap + 1, dtype=torch.int32, pin_memory=True)
-        host[:n] = torch.as_tensor(list(input_lengths), dtype=torch.int32)
-        host[n:cap] = 0
-        indptr = host[cap : 2 * cap + 1]
-        indptr[0] = 0
-        torch.cumsum(host[:cap], dim=0, out=indptr[1:])
-        host[2 * cap + 1 : 2 * cap + 1 + n] = torch.as_tensor(slots, dtype=torch.int32)
-        host[2 * cap + 1 + n :] = NO_LORA_SLOT
-        # A fresh pinned buffer per step: the caching host allocator keeps
-        # it alive until the copy runs, so overlapped steps cannot race it.
-        self._meta.copy_(host, non_blocking=True)
+        lengths = np.asarray(input_lengths, dtype=np.int64)
+        num_rows = int(lengths.sum())
+        if num_rows > self.max_num_tokens:
+            raise ValueError(
+                f"{num_rows} rows exceed the LoRA row capacity {self.max_num_tokens}"
+            )
+        # Base rows sort last, past every slot's segment.
+        row_slots = np.repeat(
+            np.where(np.asarray(slots) == NO_LORA_SLOT, self.num_slots, slots),
+            lengths,
+        )
+        counts = np.bincount(row_slots, minlength=self.num_slots + 1)[: self.num_slots]
+        n = self.num_slots
+        size = 2 * n + 1 + num_rows
+        slot = self._staging_next
+        self._staging_next = (slot + 1) % _STAGING_SLOTS
+        done = self._staging_done[slot]
+        if done is not None:
+            done.synchronize()
+        host = self._staging[slot][:size]
+        meta = host.numpy()
+        meta[:n] = counts
+        meta[n] = 0
+        meta[n + 1 : 2 * n + 1] = np.cumsum(counts)
+        meta[2 * n + 1 :] = np.argsort(row_slots, kind="stable")
+        self._meta[:size].copy_(host, non_blocking=True)
+        if done is None:
+            done = self._staging_done[slot] = torch.Event(device=self.device)
+        done.record()
         self._all_base = all_base
 
     def clear(self) -> None:
-        """Mark every segment as base model (before dummy or captured forwards)."""
+        """Empty every segment (before dummy or captured forwards)."""
         self._meta.zero_()
-        self.segments.weight_indices.fill_(NO_LORA_SLOT)
         self._all_base = True
-
-    def set_launch_bounds(
-        self, *, num_requests: int, num_tokens: int, decode: bool
-    ) -> None:
-        """Size the kernels' launch grid for one forward.
-
-        Args:
-            num_requests: Requests (segments) the forward carries, padded
-                ones included.
-            num_tokens: Rows the forward carries, padding included.
-            decode: Whether every request carries the same number of rows
-                (decode), so one request's rows are ``num_tokens / num_requests``.
-        """
-        if num_requests > self.capacity:
-            raise ValueError(
-                f"{num_requests} requests exceed the LoRA segment capacity {self.capacity}"
-            )
-        self.segments.bs = num_requests
-        if num_requests == 0:
-            self.segments.max_len = 0
-        elif decode:
-            self.segments.max_len = -(-num_tokens // num_requests)
-        else:
-            self.segments.max_len = num_tokens
 
 
 def load_lora_manager(
@@ -406,7 +418,7 @@ def load_lora_manager(
     lora_modules: Sequence[tuple[str, str]],
     max_loras: int | None,
     max_lora_rank: int | None,
-    max_num_segments: int,
+    max_num_tokens: int,
     stacked_params: Sequence[tuple[str, str, int | str]],
     device: torch.device,
 ) -> LoraManager:
@@ -417,7 +429,7 @@ def load_lora_manager(
         lora_modules: Adapters in id order (id 1 first).
         max_loras: GPU slots; None for one per adapter.
         max_lora_rank: Largest slot rank; None for the largest adapter rank.
-        max_num_segments: Most requests one forward carries.
+        max_num_tokens: Most rows one forward carries.
         stacked_params: The model's fused-projection table; empty for
             :data:`DEFAULT_STACKED_PARAMS`.
         device: Model device.
@@ -430,7 +442,7 @@ def load_lora_manager(
         max_rank=(
             max(a.rank for a in adapters) if max_lora_rank is None else max_lora_rank
         ),
-        max_num_segments=max_num_segments,
+        max_num_tokens=max_num_tokens,
         stacked_params=stacked_params or DEFAULT_STACKED_PARAMS,
         device=device,
     )

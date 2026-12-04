@@ -193,7 +193,7 @@ def _manager(model, adapters, num_slots=4):
         adapters=[a for a, _ in adapters],
         num_slots=num_slots,
         max_rank=16,
-        max_num_segments=8,
+        max_num_tokens=64,
         stacked_params=DEFAULT_STACKED_PARAMS,
         device=torch.device("cuda"),
     )
@@ -251,11 +251,8 @@ def _expected(base, truths, rows, x):
     return exp
 
 
-def _run(model, manager, ids, lengths, x, *, decode):
+def _run(model, manager, ids, lengths, x):
     manager.prepare(ids, lengths)
-    manager.set_launch_bounds(
-        num_requests=len(ids), num_tokens=x.shape[0], decode=decode
-    )
     return _forward(model, x)
 
 
@@ -271,7 +268,7 @@ def test_mixed_batch_matches_peft(adapters):
     lengths = [3, 2, 4, 1, 3]
     ids = [0 if n is None else manager.adapter_id(n) for n in order]
     rows = [n for n, k in zip(order, lengths) for _ in range(k)]
-    out = _run(model, manager, ids, lengths, x, decode=False)
+    out = _run(model, manager, ids, lengths, x)
     exp = _expected(base, {n: t for n, (_, t) in zip(names, adapters)}, rows, x)
     for o, e, b in zip(out, exp, base):
         for t, adapter in enumerate(rows):
@@ -286,37 +283,45 @@ def test_base_only_batch_is_bit_identical(adapters):
     x = torch.randn(6, HIDDEN, device="cuda").to(DTYPE)
     base = _forward(model, x)
     manager = _manager(model, adapters)
-    _run(model, manager, [1, 2], [3, 3], x, decode=True)
-    out = _run(model, manager, [0, 0], [3, 3], x, decode=True)
+    _run(model, manager, [1, 2], [3, 3], x)
+    out = _run(model, manager, [0, 0], [3, 3], x)
     for o, b in zip(out, base):
         assert torch.equal(o, b)
 
 
 def test_graph_replay_follows_refilled_segments(adapters):
+    # Captured as one base-model request; replayed with other request counts
+    # and adapter mixes: the launch grid must not depend on either.
     model = _model()
     manager = _manager(model, adapters)
     names = [a.name for a, _ in adapters]
     truths = {n: t for n, (_, t) in zip(names, adapters)}
-    bs = 4
-    x = torch.zeros(bs, HIDDEN, device="cuda", dtype=DTYPE)
+    rows = 8
+    x = torch.zeros(rows, HIDDEN, device="cuda", dtype=DTYPE)
     manager.clear()
-    manager.set_launch_bounds(num_requests=bs, num_tokens=bs, decode=True)
-    _forward(model, x)  # warm up (compile) outside capture
+    _forward(model, x)  # compile outside capture
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = _forward(model, x)
-    for order in (["a3", None, "a1", "a2"], ["a1", "a1", None, None], [None] * 4):
-        x.copy_(torch.randn(bs, HIDDEN, device="cuda").to(DTYPE))
+    batches = [
+        (["a3", None, "a1", "a2"], [2, 2, 3, 1]),
+        (["a1"] * 8, [1] * 8),
+        (["a2", "a1"], [7, 1]),
+        ([None, "a3"], [5, 3]),
+        ([None], [8]),
+    ]
+    for order, lengths in batches:
+        x.copy_(torch.randn(rows, HIDDEN, device="cuda").to(DTYPE))
         ids = [0 if n is None else manager.adapter_id(n) for n in order]
-        manager.prepare(ids, [1] * bs)
+        manager.prepare(ids, lengths)
         graph.replay()
         torch.cuda.synchronize()
         replayed = [c.clone() for c in captured]
-        manager.set_launch_bounds(num_requests=bs, num_tokens=bs, decode=True)
         eager = _forward(model, x)
         for r, e in zip(replayed, eager):
             assert torch.equal(r, e)
-        exp = _expected(_base_of(model, x), truths, order, x)
+        per_row = [n for n, k in zip(order, lengths) for _ in range(k)]
+        exp = _expected(_base_of(model, x), truths, per_row, x)
         for r, e in zip(replayed, exp):
             torch.testing.assert_close(r.float(), e, atol=3e-2, rtol=2e-2)
 

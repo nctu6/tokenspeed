@@ -68,7 +68,6 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.configs.model_config import ModelConfig
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
-    from tokenspeed.runtime.lora.manager import LoraManager
     from tokenspeed.runtime.multimodal.inputs import MultimodalForwardContext
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -169,9 +168,6 @@ class ModelRunner:
         )
         # Set by load_model from the model's forward signature.
         self._model_forward_accepts_spec_step_idx: bool = False
-        # The target's LoRA adapters, set by ModelExecutor after loading;
-        # None on a runner without adapters (and on the draft runner).
-        self.lora_manager: LoraManager | None = None
         self.mambaish_config = getattr(model_config, "mambaish_config", None)
         self.is_hybrid_gdn = getattr(model_config, "is_hybrid_gdn", False)
         # Target and draft alike: the envelope covers every model that serves.
@@ -365,15 +361,6 @@ class ModelRunner:
             kwargs["multimodal_context"] = multimodal_context
         if spec_step_idx is not None and self.forward_accepts_spec_step_idx:
             kwargs["spec_step_idx"] = spec_step_idx
-        if self.lora_manager is not None:
-            # Every eager forward and every graph capture runs here, so the
-            # LoRA launch grid is sized from this forward's (padded) shape;
-            # a replayed graph keeps the bounds it was captured with.
-            self.lora_manager.set_launch_bounds(
-                num_requests=ctx.bs,
-                num_tokens=ctx.input_num_tokens,
-                decode=ctx.forward_mode.is_decode(),
-            )
 
         return self.model.forward(
             ctx,

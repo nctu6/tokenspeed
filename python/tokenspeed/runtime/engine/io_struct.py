@@ -153,6 +153,9 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     cache_group_id: str | None = None
     # Bounded remote checkpoint hints; actual input tokens still determine keys.
     shared_prefix_tokens: list[int] = []
+    # The LoRA adapter (a --lora-modules name) to serve the request with;
+    # None for the base model. The control plane resolves it to an id.
+    lora_name: str | None = None
     # array_like declaration order is the wire contract; append new fields here.
 
 

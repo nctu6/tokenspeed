@@ -30,31 +30,32 @@ from tokenspeed_kernel.ops.lora.triton import (
     lora_shrink_fwd,
 )
 
-# weight_indices value of a request served by the base model.
+# The slot of a request served by the base model.
 NO_LORA_SLOT = -1
 
 
 @dataclass
 class LoraSegments:
-    """Which adapter slot each request's rows use, in the kernels' layout.
+    """Which rows use which adapter slot, in the kernels' sorted layout.
 
-    One segment per request, in forward row order. The tensors are views
-    of one persistent device buffer, refilled in place before every
-    forward, so a captured CUDA graph reads the current step's values.
-    ``bs`` and ``max_len`` only size the launch grid; they are bounds set
-    from the forward's shape (``LoraManager.set_launch_bounds``), so a
-    graph captured with them covers every batch it replays.
+    Segment ``s`` is slot ``s``: rows ``permutation[seg_indptr[s] :
+    seg_indptr[s + 1]]`` use adapter slot ``s``; base-model rows are in no
+    segment. The tensors are views of one persistent device buffer,
+    refilled in place before every forward, so a captured CUDA graph reads
+    the current step's values. The launch grid is ``bs`` (the slot count,
+    fixed) by ``max_len`` (the forward's row count, set from the input of
+    each call), so it never depends on how many requests a batch holds:
+    a graph captured for one request count replays for any other.
     """
 
-    bs: int
-    max_len: int
-    seg_lens: torch.Tensor  # (capacity,) int32
-    seg_indptr: torch.Tensor  # (capacity + 1,) int32
-    weight_indices: torch.Tensor  # (capacity,) int32, NO_LORA_SLOT = base model
+    bs: int  # number of slots
+    max_len: int  # rows of the current call; a bound on every segment
+    seg_lens: torch.Tensor  # (num_slots,) int32
+    seg_indptr: torch.Tensor  # (num_slots + 1,) int32
+    weight_indices: torch.Tensor  # (num_slots,) int32: segment s uses slot s
+    permutation: torch.Tensor  # (max_num_tokens,) int32: rows sorted by slot
     lora_ranks: torch.Tensor  # (num_slots,) int32
     scalings: torch.Tensor  # (num_slots,) float32; scaling is folded into B
-    # The kernels' sorted-by-adapter layout; this runtime keeps row order.
-    permutation: None = None
 
 
 class LoraLinear:
@@ -144,7 +145,7 @@ class LoraLinear:
                 all-reduce, ``(..., sum(slice_sizes))``.
         """
         seg = self.segments
-        if seg.bs == 0 or x.numel() == 0:
+        if x.numel() == 0:
             return
         x2 = x.reshape(-1, self.input_size)
         if not x2.is_contiguous():
@@ -154,6 +155,8 @@ class LoraLinear:
                 f"LoRA input dtype {x2.dtype} differs from adapter dtype {self.a.dtype}"
             )
         out2 = out.view(-1, self.offsets[-1])
+        # Static within a captured graph: the padded row count.
+        seg.max_len = x2.shape[0]
         lora_a = lora_shrink_fwd(x2, self.a, seg, stack_num=len(self.slice_sizes))
         lora_expand_prefill_fwd(
             lora_a,

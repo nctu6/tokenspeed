@@ -736,7 +736,7 @@ class ModelExecutor:
                     lora_modules=config.lora_modules,
                     max_loras=config.max_loras,
                     max_lora_rank=config.max_lora_rank,
-                    max_num_segments=max_bs,
+                    max_num_tokens=self.input_buffers.max_num_tokens,
                     stacked_params=(
                         model.get_stacked_params_mapping()
                         if isinstance(model, BaseCausalLM)
@@ -744,7 +744,6 @@ class ModelExecutor:
                     ),
                     device=torch.device(self.device),
                 )
-            model_runner.lora_manager = self.lora_manager
         with self.memory_saver_adapter.named_region("runtime_states"):
             self.runtime_states = RuntimeStates(
                 req_pool_size=config.max_req_pool_size,

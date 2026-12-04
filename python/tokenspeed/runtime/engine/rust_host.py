@@ -613,6 +613,9 @@ class HostConfig:
     # rounds and single_round; None plans prefill every round. See
     # ``ServerArgs.prefill_delay``.
     prefill_delay: tuple[int, int, bool] | None
+    # The ``--lora-modules`` names in id order (adapter ``i`` has id
+    # ``i + 1``); the ingress resolves a request's ``lora_name`` against them.
+    lora_adapters: tuple[str, ...]
 
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
@@ -1589,6 +1592,11 @@ class HostBootstrap:
                 ),
                 eager_grammar=specs.uses_eager_grammar,
                 prefill_delay=server_args.prefill_delay,
+                lora_adapters=(
+                    tuple(name for name, _ in server_args.lora_module_paths())
+                    if server_args.enable_lora
+                    else ()
+                ),
                 eplb=(
                     EplbSettings(
                         specs=specs.expert_rebalance,
