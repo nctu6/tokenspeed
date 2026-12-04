@@ -102,6 +102,9 @@ def materialize_ngram_table_on_host(embedding: VocabParallelEmbedding) -> None:
     )
     for name, value in vars(source).items():
         setattr(host_weight, name, value)
+    # Read in place through UVA: the loader must not stage it on the device
+    # for post-load processing (the table can exceed device memory).
+    host_weight.host_resident = True
     del embedding.weight
     embedding.register_parameter("weight", host_weight)
 

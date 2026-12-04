@@ -85,9 +85,12 @@ def device_loading_context(
 
     original_device_states: dict[str, torch.device] = {}
 
-    # Store original device states and move parameters to GPU if they're on CPU
+    # Store original device states and move parameters to GPU if they're on CPU.
+    # Host-resident parameters (read in place through UVA, such as the PLE
+    # n-gram table) stay put: they can exceed device memory and their
+    # post-load processing does not touch them.
     for name, p in module.named_parameters():
-        if p.device.type == "cpu":
+        if p.device.type == "cpu" and not getattr(p, "host_resident", False):
             original_device_states[name] = p.device
             p.data = p.data.to(target_device)
         # Parameters already on target device are not touched
