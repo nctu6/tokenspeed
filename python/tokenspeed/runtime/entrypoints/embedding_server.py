@@ -116,7 +116,9 @@ def _json_response(payload: dict) -> Response:
     return Response(content=body, media_type="application/json")
 
 
-def create_app(engine, served_model_name: str, api_key: str | None) -> FastAPI:
+def create_app(
+    engine, served_model_name: str, api_key: str | None, lora_names: frozenset[str]
+) -> FastAPI:
     """Build the HTTP app around a running embedding ``Engine``.
 
     Args:
@@ -175,13 +177,24 @@ def create_app(engine, served_model_name: str, api_key: str | None) -> FastAPI:
                 f"supported: {list(_ENCODING_FORMATS)}",
                 "invalid_request_error",
             )
+        # A LoRA adapter by its --lora-modules name, the field the gateway's
+        # generate requests use; None pools with the base model.
+        lora_name = body.get("lora_path")
+        if lora_name is not None and lora_name not in lora_names:
+            return _error(
+                400,
+                f"unknown LoRA adapter {lora_name!r}; loaded: {sorted(lora_names)}",
+                "invalid_request_error",
+            )
         if body.get("dimensions") is not None:
             # Truncating a vector changes its meaning; refuse rather than
             # return full-width vectors to a caller that asked for fewer.
             return _error(400, "`dimensions` is not supported", "invalid_request_error")
         try:
             texts, input_ids = parse_embedding_input(body.get("input"))
-            outputs = engine.encode(prompt=texts, input_ids=input_ids)
+            outputs = engine.encode(
+                prompt=texts, input_ids=input_ids, lora_name=lora_name
+            )
         except ValueError as exc:
             return _error(400, str(exc), "invalid_request_error")
         if isinstance(outputs, dict):
@@ -242,7 +255,16 @@ def serve(server_args, *, host: str, port: int, api_key: str | None) -> None:
             "embedding server started without --api-key: /v1/* accepts "
             "unauthenticated requests"
         )
-    app = create_app(engine, served_model_name=served, api_key=api_key)
+    app = create_app(
+        engine,
+        served_model_name=served,
+        api_key=api_key,
+        lora_names=(
+            frozenset(name for name, _ in server_args.lora_module_paths())
+            if server_args.enable_lora
+            else frozenset()
+        ),
+    )
     try:
         uvicorn.run(app, host=host, port=port, log_level="info")
     finally:

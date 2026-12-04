@@ -201,6 +201,7 @@ class Engine(EngineBase):
         bootstrap_port: list[int] | int | None = None,
         bootstrap_room: list[int] | int | None = None,
         data_parallel_rank: int | None = None,
+        lora_name: str | None = None,
     ) -> dict | Iterator[dict]:
         """
         The arguments of this function match
@@ -224,6 +225,7 @@ class Engine(EngineBase):
             bootstrap_port=bootstrap_port,
             bootstrap_room=bootstrap_room,
             data_parallel_rank=data_parallel_rank,
+            lora_name=lora_name,
         )
         if stream:
             return self.llm.generate_stream(obj)
@@ -234,12 +236,14 @@ class Engine(EngineBase):
         self,
         prompt: list[str] | str | None = None,
         input_ids: list[list[int]] | list[int] | None = None,
+        lora_name: str | None = None,
     ) -> dict | list[dict]:
         """Embed one prompt or a batch; returns ``{"embedding": [...], ...}``.
 
-        The pooling counterpart of :meth:`generate`.
+        The pooling counterpart of :meth:`generate`; ``lora_name`` pools every
+        item with that ``--lora-modules`` adapter (None: the base model).
         """
-        obj = EmbeddingReqInput(text=prompt, input_ids=input_ids)
+        obj = EmbeddingReqInput(text=prompt, input_ids=input_ids, lora_name=lora_name)
         return self.llm.generate(obj)
 
     async def async_generate(

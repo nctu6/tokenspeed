@@ -832,6 +832,24 @@ class RequestHandler:
         self._device.set_l3_weight_version(str(version))
         return True, msg
 
+    def _resolve_lora(self, name: str | None) -> tuple[int, str | None]:
+        """A request's LoRA adapter id (0 = base model) and a refusal, if any.
+
+        Ids follow --lora-modules order from 1, as the ts-host ingress does.
+        """
+        if name is None:
+            return 0, None
+        names = (
+            [n for n, _ in self.server_args.lora_module_paths()]
+            if self.server_args.enable_lora
+            else []
+        )
+        if name in names:
+            return names.index(name) + 1, None
+        if not names:
+            return 0, f"LoRA adapter {name!r} requested, but the engine serves none"
+        return 0, f"unknown LoRA adapter {name!r}; loaded: {', '.join(names)}"
+
     def handle_embedding_request(
         self,
         recv_req: TokenizedEmbeddingReqInput,
@@ -849,6 +867,7 @@ class RequestHandler:
             max_cached_prefix_tokens=0,
             max_new_tokens=0,
         )
+        lora_id, lora_error = self._resolve_lora(recv_req.lora_name)
         req_state = RequestState(
             prompt_input_ids=recv_req.input_ids,
             sampling_params=recv_req.sampling_params,
@@ -857,12 +876,15 @@ class RequestHandler:
             computes_prompt_logprobs=False,
             eos_token_ids=self.hf_eos_token_id,
             created_time=recv_req.created_time,
+            lora_id=lora_id,
         )
         req_state.embedding = None
         if getattr(recv_req, "validation_error", None):
             req_state.finished_reason = FINISH_ABORT(
                 f"Invalid request: {recv_req.validation_error}"
             )
+        elif lora_error is not None:
+            req_state.finished_reason = FINISH_ABORT(f"Invalid request: {lora_error}")
         req_state.sampling_params.max_new_tokens = 0
         return req_spec, req_state, BootstrapInfo(None, None, None)
 
@@ -877,12 +899,16 @@ class RequestHandler:
         # the prompt logprobs), so it neither accumulates them nor caps its
         # admission probe for them.
         computes_prompt_logprobs = self.server_args.disaggregation_mode != "decode"
+        lora_id, lora_error = self._resolve_lora(recv_req.lora_name)
         req_state = RequestState.from_recv_req(
             recv_req,
             tokenizer=self.tokenizer,
             eos_token_ids=self.hf_eos_token_id,
             computes_prompt_logprobs=computes_prompt_logprobs,
+            lora_id=lora_id,
         )
+        if lora_error is not None and not getattr(recv_req, "validation_error", None):
+            recv_req.validation_error = lora_error
         # Prompt logprobs need logits for every position from the start on, so
         # the admission probe may not match those positions from the prefix
         # cache.

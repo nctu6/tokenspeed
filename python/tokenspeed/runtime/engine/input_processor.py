@@ -507,6 +507,7 @@ class InputProcessor:
                 input_extra_infos=obj.input_extra_infos,
                 input_ids_unpadded=input_ids_unpadded,
                 multimodal_inputs=multimodal_inputs,
+                lora_name=obj.lora_name,
             )
 
         return TokenizedEmbeddingReqInput(
@@ -515,4 +516,5 @@ class InputProcessor:
             input_ids=input_ids,
             sampling_params=sampling_params,
             created_time=time.time(),
+            lora_name=obj.lora_name,
         )

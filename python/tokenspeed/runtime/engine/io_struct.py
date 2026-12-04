@@ -818,6 +818,10 @@ class GenerateReqInput:
     # disaggregation engines, where the bootstrap_room residue is authoritative.
     data_parallel_rank: list[int] | int | None = None
 
+    # The LoRA adapter (a --lora-modules name) every item is served with;
+    # None for the base model.
+    lora_name: str | None = None
+
     def normalize_batch_and_arguments(self):
         provided_sources = sum(
             source is not None
@@ -1116,6 +1120,7 @@ class GenerateReqInput:
                 if self.data_parallel_rank is not None
                 else None
             ),
+            lora_name=self.lora_name,
         )
         sub.rid = self.rid[i]
         return sub
@@ -1138,6 +1143,9 @@ class EmbeddingReqInput:
     input_embeds: list[list[list[float]]] | list[list[float]] | None = None
     # Whether to log metrics for this request (e.g. health_generate calls do not log metrics)
     log_metrics: bool = True
+    # The LoRA adapter (a --lora-modules name) every item is pooled with;
+    # None for the base model.
+    lora_name: str | None = None
 
     def normalize_batch_and_arguments(self):
         if (self.text is None and self.input_ids is None) or (
@@ -1209,6 +1217,7 @@ class EmbeddingReqInput:
             input_ids=self.input_ids[i] if self.input_ids is not None else None,
             sampling_params=self.sampling_params[i],
             user_rid=self.user_rid[i],
+            lora_name=self.lora_name,
         )
         sub.rid = self.rid[i]
         return sub
@@ -1224,6 +1233,8 @@ class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
     sampling_params: SamplingParams
     # Time at object instantiated
     created_time: float = 0.0
+    # The LoRA adapter name; None for the base model.
+    lora_name: str | None = None
 
 
 class BatchTokenIDOut(BaseBatchReq, kw_only=True):

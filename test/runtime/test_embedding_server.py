@@ -48,8 +48,10 @@ class FakeEngine:
     def __init__(self):
         self.calls: list[dict] = []
 
-    def encode(self, prompt=None, input_ids=None):
-        self.calls.append({"prompt": prompt, "input_ids": input_ids})
+    def encode(self, prompt=None, input_ids=None, lora_name=None):
+        self.calls.append(
+            {"prompt": prompt, "input_ids": input_ids, "lora_name": lora_name}
+        )
         items = prompt if prompt is not None else input_ids
         outputs = [
             {
@@ -67,8 +69,12 @@ def engine():
     return FakeEngine()
 
 
-def _client(engine, api_key=None):
-    return TestClient(create_app(engine, served_model_name=MODEL, api_key=api_key))
+def _client(engine, api_key=None, lora_names=frozenset()):
+    return TestClient(
+        create_app(
+            engine, served_model_name=MODEL, api_key=api_key, lora_names=lora_names
+        )
+    )
 
 
 def test_parse_embedding_input_forms():
@@ -90,12 +96,14 @@ def test_embeddings_texts_and_usage(engine):
     assert [d["index"] for d in body["data"]] == [0, 1]
     assert body["data"][1]["embedding"] == [1.0, 0.5, -1.0]
     assert body["usage"] == {"prompt_tokens": 5, "total_tokens": 5}
-    assert engine.calls == [{"prompt": ["abc", "de"], "input_ids": None}]
+    assert engine.calls == [
+        {"prompt": ["abc", "de"], "input_ids": None, "lora_name": None}
+    ]
 
 
 def test_embeddings_vector_survives_json_exactly(engine):
     vector = np.random.default_rng(0).standard_normal(4096).astype(np.float32)
-    engine.encode = lambda prompt=None, input_ids=None: {
+    engine.encode = lambda prompt=None, input_ids=None, lora_name=None: {
         "embedding": vector.tolist(),
         "meta_info": {"prompt_tokens": 3},
     }
@@ -108,7 +116,7 @@ def test_embeddings_vector_survives_json_exactly(engine):
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
 def test_embeddings_non_finite_vector_fails_instead_of_null(engine, bad):
-    engine.encode = lambda prompt=None, input_ids=None: {
+    engine.encode = lambda prompt=None, input_ids=None, lora_name=None: {
         "embedding": [0.5, bad],
         "meta_info": {"prompt_tokens": 1},
     }
@@ -120,7 +128,9 @@ def test_embeddings_single_token_list_is_one_input(engine):
     resp = _client(engine).post("/v1/embeddings", json={"input": [7, 8, 9]})
     assert resp.status_code == 200
     assert len(resp.json()["data"]) == 1
-    assert engine.calls == [{"prompt": None, "input_ids": [[7, 8, 9]]}]
+    assert engine.calls == [
+        {"prompt": None, "input_ids": [[7, 8, 9]], "lora_name": None}
+    ]
 
 
 def test_embeddings_base64_round_trips(engine):
@@ -163,3 +173,17 @@ def test_api_key_guards_v1_but_not_health(engine):
         client.post("/v1/embeddings", json={"input": "x"}, headers=ok).status_code
         == 200
     )
+
+
+def test_lora_path_selects_a_loaded_adapter(engine):
+    client = _client(engine, lora_names=frozenset({"tibetan"}))
+    response = client.post(
+        "/v1/embeddings", json={"input": "hi", "lora_path": "tibetan"}
+    )
+    assert response.status_code == 200
+    assert engine.calls[-1]["lora_name"] == "tibetan"
+    response = client.post("/v1/embeddings", json={"input": "hi", "lora_path": "x"})
+    assert response.status_code == 400
+    assert "unknown LoRA adapter" in response.json()["error"]["message"]
+    client.post("/v1/embeddings", json={"input": "hi"})
+    assert engine.calls[-1]["lora_name"] is None

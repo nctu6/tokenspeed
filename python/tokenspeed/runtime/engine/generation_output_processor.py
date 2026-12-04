@@ -113,6 +113,7 @@ class RequestState:
         multimodal_inputs=None,
         prompt_input_ids_unpadded: list[int] | None = None,
         created_time: float = 0.0,
+        lora_id: int = 0,
     ) -> None:
         """Per-request output state.
 
@@ -134,6 +135,8 @@ class RequestState:
             else prompt_input_ids
         )
         self.multimodal_inputs = multimodal_inputs
+        # The LoRA adapter id the request is served with; 0 for the base model.
+        self.lora_id: int = lora_id
         self.sampling_params = sampling_params
         self.stream = stream
         self.eos_token_ids = eos_token_ids
@@ -271,6 +274,7 @@ class RequestState:
         eos_token_ids: list[int],
         *,
         computes_prompt_logprobs: bool,
+        lora_id: int,
     ) -> RequestState:
         """Build the state for an admitted request.
 
@@ -281,6 +285,7 @@ class RequestState:
             computes_prompt_logprobs: Whether this engine runs the prompt rows
                 (False on the PD decode role, whose prefill node returns the
                 prompt logprobs).
+            lora_id: The request's resolved LoRA adapter id, 0 for none.
         """
         return cls(
             prompt_input_ids=recv_req.input_ids,
@@ -296,6 +301,7 @@ class RequestState:
             multimodal_inputs=recv_req.multimodal_inputs,
             prompt_input_ids_unpadded=recv_req.input_ids_unpadded,
             created_time=recv_req.created_time,
+            lora_id=lora_id,
         )
 
     @property
