@@ -73,6 +73,7 @@ from tokenspeed.runtime.distributed.mapping import VisionTowerMapping
 from tokenspeed.runtime.distributed.process_group_manager import (
     process_group_manager,
 )
+from tokenspeed.runtime.lora.layer import EncoderLoraHost
 from tokenspeed.runtime.multimodal.encoder_batching import (
     pack_encoder_batches_in_order,
 )
@@ -363,7 +364,7 @@ class MultimodalEmbedder:
 
         total_started = time.perf_counter() if LOG_MM_TIMING else None
         plan_started = time.perf_counter() if LOG_MM_TIMING else None
-        plan = self._plan(ctx)
+        plan = self._plan(ctx, multimodal_model)
         plan_elapsed_ms = (
             (time.perf_counter() - plan_started) * 1000
             if plan_started is not None
@@ -452,7 +453,9 @@ class MultimodalEmbedder:
 
     # --- phase 1: plan -----------------------------------------------------
 
-    def _plan(self, ctx: MultimodalForwardContext) -> EncodePlan:
+    def _plan(
+        self, ctx: MultimodalForwardContext, multimodal_model: nn.Module
+    ) -> EncodePlan:
         plan = EncodePlan()
         if not ctx.mm_inputs:
             return plan
@@ -488,6 +491,16 @@ class MultimodalEmbedder:
                     continue
 
                 if item.encoded is not None:
+                    if (
+                        item.encode_handshake is not None
+                        and item.lora_id != 0
+                        and isinstance(multimodal_model, EncoderLoraHost)
+                        and multimodal_model.encoder_lora is not None
+                    ):
+                        # An encode worker computed it without the adapter.
+                        raise NotImplementedError(
+                            "LoRA on the vision tower with embeddings from an encode worker"
+                        )
                     canonical = item
                 elif (
                     item.hash is not None

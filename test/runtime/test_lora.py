@@ -495,6 +495,7 @@ def test_lora_server_args_accept_a_supported_configuration():
         ({"lora_modules": ["a=/x", "a=/y"]}, "must be unique"),
         ({"enable_prefix_caching": True}, "--disable-prefix-caching"),
         ({"decode_monokernel": True}, "--decode-monokernel"),
+        ({"disaggregation_mode": "encode"}, "--disaggregation-mode encode"),
     ],
 )
 def test_lora_server_args_refuse_unsupported_configurations(overrides, message):

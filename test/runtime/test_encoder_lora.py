@@ -207,3 +207,36 @@ def test_vision_tower_lora_applies_the_active_adapter_only(tmp_path):
     with pytest.raises(KeyError):
         with model.encoder_lora.active(3):
             pass
+
+
+class _EncoderLoraModel(EncoderLoraHost, nn.Module):
+    lora_encoder_prefixes = ("vision_tower.",)
+
+    def __init__(self):
+        super().__init__()
+        self.encoder_lora: EncoderLora | None = EncoderLora({1: 0})
+
+
+def test_embeddings_from_an_encode_worker_are_refused_for_encoder_lora():
+    model = _EncoderLoraModel()
+    item = MultimodalDataItem(
+        modality=Modality.IMAGE,
+        hash=5,
+        offsets=[(1, 2)],
+        encoded=torch.zeros(2, 4),
+        encode_handshake={"bootstrap_room": 1},
+    )
+    inputs = MultimodalInputs(mm_items=[item], im_token_id=7)
+    bind_lora_adapter(inputs, 1)
+    context = MultimodalForwardContext(
+        mm_inputs=[inputs],
+        request_ids=["r0"],
+        request_pool_indices=[0],
+        extend_prefix_lens=[0],
+        extend_seq_lens=[3],
+        max_encoder_tokens=8192,
+    )
+    with pytest.raises(NotImplementedError, match="encode worker"):
+        MultimodalEmbedder().apply(
+            torch.tensor([1, 7, 7]), nn.Embedding(8, 4), context, {}, model
+        )

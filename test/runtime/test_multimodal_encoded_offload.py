@@ -279,7 +279,7 @@ def test_consumed_image_cannot_supply_a_fresh_same_hash_request(
 
     fresh = _image(9, 0, 3)
     ctx = _ctx([[old], [fresh]], [4, 0], [2, 4])
-    plan = embedder._plan(ctx)
+    plan = embedder._plan(ctx, nn.Module())
     assert plan.misses_by_modality[Modality.IMAGE] == [fresh]
     assert not plan.aliases_by_canonical
 

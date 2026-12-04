@@ -1111,6 +1111,12 @@ class ServerArgs:
         # weights, so the LoRA delta added in LinearBase.forward never runs.
         if self.decode_monokernel:
             raise ValueError("--enable-lora does not support --decode-monokernel")
+        # An encode worker runs the vision tower for prefill servers and holds
+        # no adapters, so encoder LoRA could not apply to what it ships.
+        if self.disaggregation_mode == "encode":
+            raise ValueError(
+                "--enable-lora does not support --disaggregation-mode encode"
+            )
 
     def validate_dsv41_adaptive_dspark(self):
         if (
