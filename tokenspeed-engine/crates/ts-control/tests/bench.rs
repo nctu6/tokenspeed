@@ -420,6 +420,7 @@ fn round_loop_config(shape: &RoundShape, pages: usize) -> LoopConfig {
                 computes_prompt_logprobs: true,
             },
             lora_adapters: Vec::new(),
+            lora_prefix_namespaces: Vec::new(),
         },
         kv_total_pages: pages as i64,
         kv_token_capacity: (pages * shape.page) as i64,

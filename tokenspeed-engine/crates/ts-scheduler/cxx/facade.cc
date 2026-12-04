@@ -71,6 +71,7 @@ void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const Request
                 .tokens = to_std({spec.tokens.data(), spec.tokens.size()}),
                 .max_new_tokens = spec.max_new_tokens,
                 .max_cached_prefix_tokens = spec.max_cached_prefix_tokens,
+                .prefix_namespace = std::string(spec.prefix_namespace),
             });
         }
     }

@@ -91,6 +91,7 @@ from tokenspeed.runtime.engine.scheduler_utils import (
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.types import MAX_STOP_TOKEN_IDS
 from tokenspeed.runtime.grammar.grammar_manager import GrammarManager
+from tokenspeed.runtime.lora.adapter import lora_prefix_namespaces
 from tokenspeed.runtime.moe.expert_location import (
     EXPERT_LOAD_RECORD_SUFFIX,
     expert_load_recording_enabled,
@@ -237,6 +238,8 @@ class RequestHandler:
         # data plane so it is ordered against forwards. The scheduler worker
         # passes the handle in; None elsewhere (e.g. unit tests).
         self._device = device
+        # Indexed by LoRA id - 1, as RequestSpec.prefix_namespace of a request.
+        self._lora_prefix_namespaces = lora_prefix_namespaces(server_args)
 
         # Prefill coalescing (--prefill-coalesce-ms): the input rank holds new
         # generate requests while others decode and releases them together.
@@ -850,6 +853,10 @@ class RequestHandler:
             return 0, f"LoRA adapter {name!r} requested, but the engine serves none"
         return 0, f"unknown LoRA adapter {name!r}; loaded: {', '.join(names)}"
 
+    def _prefix_namespace(self, lora_id: int) -> str:
+        """The prefix-cache namespace a request on adapter ``lora_id`` hashes under."""
+        return "" if lora_id == 0 else self._lora_prefix_namespaces[lora_id - 1]
+
     def handle_embedding_request(
         self,
         recv_req: TokenizedEmbeddingReqInput,
@@ -861,13 +868,14 @@ class RequestHandler:
         Prefix-cache claim is forced to 0 — pooling needs every prompt
         position's hidden state, and embedding servers disable prefix caching.
         """
+        lora_id, lora_error = self._resolve_lora(recv_req.lora_name)
         req_spec = make_spec(
             rid=recv_req.rid,
             tokens=recv_req.input_ids,
             max_cached_prefix_tokens=0,
+            prefix_namespace=self._prefix_namespace(lora_id),
             max_new_tokens=0,
         )
-        lora_id, lora_error = self._resolve_lora(recv_req.lora_name)
         req_state = RequestState(
             prompt_input_ids=recv_req.input_ids,
             sampling_params=recv_req.sampling_params,
@@ -921,6 +929,7 @@ class RequestHandler:
             rid=recv_req.rid,
             tokens=recv_req.input_ids,
             max_cached_prefix_tokens=max_cached_prefix_tokens,
+            prefix_namespace=self._prefix_namespace(lora_id),
         )
 
         # A transport that validates requests itself (msgpack ZMQ) marks

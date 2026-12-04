@@ -131,6 +131,7 @@ from tokenspeed.runtime.grammar.reasoning_structural_tag import (
     ReasoningGrammar,
     reasoning_grammar,
 )
+from tokenspeed.runtime.lora.adapter import lora_prefix_namespaces
 from tokenspeed.runtime.metrics.config import metrics_enabled, raw_metrics_enabled
 from tokenspeed.runtime.metrics.events import MetricEvent, MetricEventSink
 from tokenspeed.runtime.metrics.service import metrics_service
@@ -617,6 +618,9 @@ class HostConfig:
     # The ``--lora-modules`` names in id order (adapter ``i`` has id
     # ``i + 1``); the ingress resolves a request's ``lora_name`` against them.
     lora_adapters: tuple[str, ...]
+    # Each adapter's prefix-cache namespace (``adapter_prefix_namespace``),
+    # parallel to ``lora_adapters``; empty strings without prefix caching.
+    lora_prefix_namespaces: tuple[str, ...]
 
 
 def host_in_flight_depth(server_args: ServerArgs) -> int:
@@ -1599,6 +1603,7 @@ class HostBootstrap:
                     if server_args.enable_lora
                     else ()
                 ),
+                lora_prefix_namespaces=lora_prefix_namespaces(server_args),
                 eplb=(
                     EplbSettings(
                         specs=specs.expert_rebalance,

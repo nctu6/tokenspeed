@@ -138,6 +138,7 @@ fn requests(s: Shape, prompt: usize, steps: usize) -> Vec<RequestSpec> {
                 tokens,
                 max_new_tokens: steps as i32,
                 max_cached_prefix_tokens: i32::MAX,
+                prefix_namespace: String::new(),
             }
         })
         .collect()

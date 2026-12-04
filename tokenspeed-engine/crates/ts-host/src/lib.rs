@@ -449,6 +449,16 @@ impl HostConfig {
         };
         let reasoning = reasoning_grammar(&config.getattr("reasoning")?)?;
         let grammar_enabled = !config.getattr("grammar")?.is_none();
+        let lora_adapters: Vec<String> = config.getattr("lora_adapters")?.extract()?;
+        let lora_prefix_namespaces: Vec<String> =
+            config.getattr("lora_prefix_namespaces")?.extract()?;
+        if lora_prefix_namespaces.len() != lora_adapters.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "HostConfig: {} lora_prefix_namespaces for {} lora_adapters",
+                lora_prefix_namespaces.len(),
+                lora_adapters.len()
+            )));
+        }
         Ok(Self {
             handshake_address: config.getattr("handshake_address")?.extract()?,
             engine_index: config.getattr("engine_index")?.extract()?,
@@ -491,7 +501,8 @@ impl HostConfig {
                         computes_prompt_logprobs: role != Role::Decode,
                     }
                 },
-                lora_adapters: config.getattr("lora_adapters")?.extract()?,
+                lora_adapters,
+                lora_prefix_namespaces,
             },
             stream_interval: config.getattr("stream_interval")?.extract()?,
             spec_num_tokens: config.getattr("spec_num_tokens")?.extract()?,

@@ -102,6 +102,7 @@ fn spec(request_id: &str, tokens: Vec<i32>) -> RequestSpec {
         tokens,
         max_new_tokens: 4,
         max_cached_prefix_tokens: i32::MAX,
+        prefix_namespace: String::new(),
     }
 }
 

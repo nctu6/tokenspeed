@@ -1345,6 +1345,7 @@ def make_spec(
     tokens: list[int],
     *,
     max_cached_prefix_tokens: int,
+    prefix_namespace: str,
     max_new_tokens: int = 0,
 ) -> RequestSpec:
     """Build the C++ scheduler's admission record for one request.
@@ -1356,6 +1357,9 @@ def make_spec(
             claim from the prefix cache. ``UNBOUNDED_CACHED_PREFIX_TOKENS``
             keeps the ordinary rule; a request returning prompt logprobs from
             position ``s`` passes ``s`` so those positions are recomputed.
+        prefix_namespace: Prefix-cache namespace the prompt hashes under: its
+            LoRA adapter's (``lora_prefix_namespaces``), or ``""`` for the base
+            model's shared namespace.
         max_new_tokens: Declared generation budget (0 = undeclared).
     """
     spec = RequestSpec()
@@ -1363,6 +1367,7 @@ def make_spec(
     spec.tokens = tokens
     spec.max_new_tokens = max_new_tokens
     spec.max_cached_prefix_tokens = max_cached_prefix_tokens
+    spec.prefix_namespace = prefix_namespace
     return spec
 
 

@@ -524,6 +524,7 @@ class TestWriteBackOfPagesThePlanReusesCudaTest:
                             rid,
                             tokens,
                             max_cached_prefix_tokens=UNBOUNDED_CACHED_PREFIX_TOKENS,
+                            prefix_namespace="",
                         )
                         for rid, tokens in prompts.items()
                     ]

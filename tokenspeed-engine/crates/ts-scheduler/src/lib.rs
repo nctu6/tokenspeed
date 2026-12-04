@@ -61,6 +61,10 @@ mod ffi {
         /// Most prompt tokens a prefix-cache hit may cover; `i32::MAX` is
         /// no bound.
         max_cached_prefix_tokens: i32,
+        /// Cache namespace of the prompt's content (a LoRA adapter); requests
+        /// in different namespaces never share a cached prefix. Empty is the
+        /// shared namespace.
+        prefix_namespace: String,
     }
 
     /// The kind of a [`ForwardEvent`].

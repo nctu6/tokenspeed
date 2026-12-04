@@ -62,8 +62,7 @@
 #   ENABLE_EXPERT_PARALLEL  default: 1 when MOE_BACKEND=mega_moe, else 0.
 #                        Non-empty/1 = --enable-expert-parallel (ep_size=world).
 #   ENABLE_DSPARK        default: 1 (--speculative-algorithm DSPARK). 0 to disable.
-#   ENABLE_PREFIX_CACHING default: 1. 0 passes --disable-prefix-caching (LoRA
-#                        serving needs it: pages are not keyed by adapter).
+#   ENABLE_PREFIX_CACHING default: 1. 0 passes --disable-prefix-caching.
 #   ENABLE_KVSTORE       default: 0 (--disable-kvstore). 1 keeps the Host KVStore
 #                        (L2) on; add --kvstore-* / L3 flags via EXTRA_SERVE_ARGS.
 #   DTYPE                default: bfloat16

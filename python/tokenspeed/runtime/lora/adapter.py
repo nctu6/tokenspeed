@@ -22,13 +22,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.utils.server_args import ServerArgs
 
 _PEFT_PREFIX = "base_model.model."
 _KEY = re.compile(r"(?P<module>.+)\.lora_(?P<ab>A|B)\.weight")
@@ -105,6 +110,42 @@ def _expert_parameter(module: str, target_parameters: list[str]) -> str | None:
     if depth >= len(params):
         return None
     return f"{base}.{params[len(params) - 1 - depth]}"
+
+
+def adapter_prefix_namespace(path: str) -> str:
+    """The prefix-cache namespace of a PEFT adapter directory.
+
+    A digest of its config and weight files, so cached KV is shared only by
+    requests on byte-identical adapters, also across restarts (the L3 store)
+    and when a name is pointed at another adapter.
+    """
+    digest = hashlib.sha256()
+    for name in (
+        "adapter_config.json",
+        "adapter_model.safetensors",
+        "adapter_model.bin",
+    ):
+        file_path = os.path.join(path, name)
+        if not os.path.exists(file_path):
+            continue
+        digest.update(name.encode())
+        with open(file_path, "rb") as f:
+            digest.update(hashlib.file_digest(f, "sha256").digest())
+    return f"lora:{digest.hexdigest()}"
+
+
+def lora_prefix_namespaces(server_args: ServerArgs) -> tuple[str, ...]:
+    """Each served adapter's prefix-cache namespace, in ``--lora-modules`` order.
+
+    Adapter id ``i + 1`` hashes its prompts under entry ``i``. Without prefix
+    caching nothing is matched, so every entry is empty and no file is hashed.
+    """
+    if not server_args.enable_lora:
+        return ()
+    paths = [path for _, path in server_args.lora_module_paths()]
+    if not server_args.enable_prefix_caching:
+        return ("",) * len(paths)
+    return tuple(adapter_prefix_namespace(path) for path in paths)
 
 
 def _load_tensors(path: str) -> dict[str, torch.Tensor]:

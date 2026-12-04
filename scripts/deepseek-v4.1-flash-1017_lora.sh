@@ -13,7 +13,6 @@
 #   ENABLE_DSPARK=0      speculative decoding with LoRA is not verified
 #   MOE_BACKEND=marlin   MegaMoE fuses the shared expert, whose down_proj the
 #                        adapter targets (the LoRA manager refuses that)
-#   ENABLE_PREFIX_CACHING=0  pages are not keyed by adapter yet
 #   LORA_MODULES         default: uncensored=/models/LORA/PhalaCloud/DeepSeek-V4.1-Flash-1017-Uncensored-LoRA
 #
 # Usage:
@@ -23,6 +22,5 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 LORA_MODULES="${LORA_MODULES:-uncensored=/models/LORA/PhalaCloud/DeepSeek-V4.1-Flash-1017-Uncensored-LoRA}"
 export ENABLE_DSPARK="${ENABLE_DSPARK:-0}"
 export MOE_BACKEND="${MOE_BACKEND:-marlin}"
-export ENABLE_PREFIX_CACHING=0
 export EXTRA_SERVE_ARGS="--enable-lora --lora-modules ${LORA_MODULES} ${EXTRA_SERVE_ARGS:-}"
 exec "$SCRIPT_DIR/deepseek-v4.1-flash-1017.sh" "$@"

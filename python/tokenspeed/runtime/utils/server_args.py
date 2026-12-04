@@ -1100,13 +1100,6 @@ class ServerArgs:
             raise ValueError("--enable-lora does not support attention DP yet")
         if self.mapping.has_pp:
             raise ValueError("--enable-lora does not support pipeline parallelism yet")
-        # Prefix-cache pages are not keyed by adapter yet, so a request could
-        # reuse KV another adapter (or the base model) computed.
-        if self.enable_prefix_caching:
-            raise ValueError(
-                "--enable-lora requires --disable-prefix-caching until prefix-cache "
-                "pages are keyed by adapter"
-            )
         # Monokernel decode layers run their own GEMMs on the projection
         # weights, so the LoRA delta added in LinearBase.forward never runs.
         if self.decode_monokernel:

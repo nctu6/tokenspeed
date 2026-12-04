@@ -485,6 +485,53 @@ def _lora_server_args(**overrides):
 def test_lora_server_args_accept_a_supported_configuration():
     args = _lora_server_args()
     assert args.lora_module_paths() == [("code", "/adapters/code")]
+    # Prompts hash under their adapter's namespace, so prefix caching stays on.
+    assert _lora_server_args(enable_prefix_caching=True, disable_kvstore=False)
+
+
+def test_adapter_prefix_namespace_follows_the_adapter_content(tmp_path):
+    from tokenspeed.runtime.lora.adapter import adapter_prefix_namespace
+
+    def adapter(name, weights):
+        path = tmp_path / name
+        path.mkdir()
+        (path / "adapter_config.json").write_text('{"r": 4}')
+        (path / "adapter_model.safetensors").write_bytes(weights)
+        return str(path)
+
+    first = adapter("a", b"weights")
+    assert adapter_prefix_namespace(first).startswith("lora:")
+    # A copy under another name shares the namespace; other weights do not.
+    assert adapter_prefix_namespace(
+        adapter("b", b"weights")
+    ) == adapter_prefix_namespace(first)
+    assert adapter_prefix_namespace(adapter("c", b"other")) != adapter_prefix_namespace(
+        first
+    )
+
+
+def test_lora_prefix_namespaces_follow_the_module_order(tmp_path):
+    from tokenspeed.runtime.lora.adapter import (
+        adapter_prefix_namespace,
+        lora_prefix_namespaces,
+    )
+
+    paths = []
+    for name, weights in (("a", b"one"), ("b", b"two")):
+        path = tmp_path / name
+        path.mkdir()
+        (path / "adapter_model.safetensors").write_bytes(weights)
+        paths.append(str(path))
+    modules = [f"a={paths[0]}", f"b={paths[1]}"]
+
+    cached = _lora_server_args(
+        lora_modules=modules, enable_prefix_caching=True, disable_kvstore=False
+    )
+    assert lora_prefix_namespaces(cached) == tuple(
+        adapter_prefix_namespace(path) for path in paths
+    )
+    # Without prefix caching nothing is matched, so no adapter is hashed.
+    assert lora_prefix_namespaces(_lora_server_args(lora_modules=modules)) == ("", "")
 
 
 @pytest.mark.parametrize(
@@ -493,7 +540,6 @@ def test_lora_server_args_accept_a_supported_configuration():
         ({"enable_lora": False}, "require --enable-lora"),
         ({"lora_modules": None}, "requires --lora-modules"),
         ({"lora_modules": ["a=/x", "a=/y"]}, "must be unique"),
-        ({"enable_prefix_caching": True}, "--disable-prefix-caching"),
         ({"decode_monokernel": True}, "--decode-monokernel"),
         ({"disaggregation_mode": "encode"}, "--disaggregation-mode encode"),
     ],

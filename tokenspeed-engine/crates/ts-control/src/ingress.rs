@@ -74,6 +74,11 @@ pub struct IngressLimits {
     /// The `--lora-modules` adapter names; adapter `i` has id `i + 1`, and
     /// id 0 is the base model.
     pub lora_adapters: Vec<String>,
+    /// Prefix-cache namespace of each adapter, parallel to `lora_adapters`
+    /// (derived from the adapter's content): a request on an adapter hashes
+    /// its prompt under it, so it never reuses another adapter's (or the base
+    /// model's) cached KV. Empty strings without prefix caching.
+    pub lora_prefix_namespaces: Vec<String>,
 }
 
 /// Most top-k alternatives a request may ask for per position.
@@ -389,6 +394,12 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         });
     }
 
+    let lora_id = lora_id.and_then(Result::ok).unwrap_or(0);
+    // `lora_prefix_namespaces` parallels `lora_adapters` (checked where the
+    // limits are built), so every resolved id has a namespace.
+    let prefix_namespace = usize::try_from(lora_id - 1)
+        .map(|index| limits.lora_prefix_namespaces[index].clone())
+        .unwrap_or_default();
     let spec = RequestSpec {
         request_id: rid.clone(),
         session_id: request.cache_session_id.unwrap_or_default(),
@@ -403,6 +414,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         } else {
             i32::MAX
         },
+        prefix_namespace,
     };
     let grammar = crate::grammar::GrammarKey::of(&params);
     Some(Admitted::Run(Box::new(Admission {
@@ -414,7 +426,7 @@ pub fn admit(mut request: TokenizedGenerateReqInput, limits: &IngressLimits) -> 
         multimodal,
         embeddings: embeddings.unwrap_or_default(),
         grammar,
-        lora_id: lora_id.and_then(Result::ok).unwrap_or(0),
+        lora_id,
     })))
 }
 
@@ -652,6 +664,7 @@ mod tests {
                 computes_prompt_logprobs: true,
             },
             lora_adapters: Vec::new(),
+            lora_prefix_namespaces: Vec::new(),
         }
     }
 
@@ -689,17 +702,24 @@ mod tests {
     fn a_lora_name_resolves_to_its_load_order_id() {
         let served = IngressLimits {
             lora_adapters: vec!["sql".to_owned(), "code".to_owned()],
+            lora_prefix_namespaces: vec!["lora:sql".to_owned(), "lora:code".to_owned()],
             ..limits()
         };
         let lora = |name: Option<&str>| TokenizedGenerateReqInput {
             lora_name: name.map(str::to_owned),
             ..request("r1", vec![1, 2, 3], SamplingParams::default())
         };
-        for (name, id) in [(None, 0), (Some("sql"), 1), (Some("code"), 2)] {
+        for (name, id, namespace) in [
+            (None, 0, ""),
+            (Some("sql"), 1, "lora:sql"),
+            (Some("code"), 2, "lora:code"),
+        ] {
             let Some(Admitted::Run(admission)) = admit(lora(name), &served) else {
                 panic!("expected {name:?} to be admitted");
             };
             assert_eq!(admission.lora_id, id, "{name:?}");
+            // The prompt hashes under its adapter's prefix-cache namespace.
+            assert_eq!(admission.spec.prefix_namespace, namespace, "{name:?}");
         }
         let message = refused_message(admit(lora(Some("chat")), &served).unwrap());
         assert!(

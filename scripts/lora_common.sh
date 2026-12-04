@@ -23,11 +23,13 @@
 #   GPU_MEMORY_UTILIZATION  default: empty (engine default)
 #   ENFORCE_EAGER        non-empty = --enforce-eager (no CUDA graphs)
 #   EXTRA_SERVE_ARGS     appended verbatim to `tokenspeed serve`
+#   ENABLE_KVSTORE       default: 0 (--disable-kvstore). 1 keeps the Host KVStore
+#                        (L2) behind the prefix cache on
 #   VENV_DIR             default: <repo>/.venv
 #
-# LoRA serving keeps --disable-prefix-caching (and so --disable-kvstore, the
-# Host tier behind it): prefix-cache pages are not keyed by adapter yet
-# (tokenspeed_lora.md), and the engine refuses LoRA with prefix caching on.
+# Prefix caching stays on: the engine hashes a LoRA request's prompt under its
+# adapter's namespace (a digest of the adapter files), so requests reuse only
+# KV computed with the same adapter, and base-model requests only base KV.
 #
 # Probe (after the server is up):
 #   curl -sS http://127.0.0.1:${HOST_PORT}/v1/completions \
@@ -88,11 +90,10 @@ lora_serve() {
         --dtype "$DTYPE"
         --max-num-seqs "$MAX_NUM_SEQS"
         --max-model-len "$MAX_MODEL_LEN"
-        --disable-prefix-caching
-        --disable-kvstore
         --enable-lora
         --lora-modules "${modules[@]}"
     )
+    [[ "${ENABLE_KVSTORE:-0}" == "1" ]] || cmd+=(--disable-kvstore)
     [[ -n "${MAX_LORAS:-}" ]] && cmd+=(--max-loras "$MAX_LORAS")
     [[ -n "${MAX_LORA_RANK:-}" ]] && cmd+=(--max-lora-rank "$MAX_LORA_RANK")
     [[ -n "$KV_CACHE_DTYPE" ]] && cmd+=(--kv-cache-dtype "$KV_CACHE_DTYPE")

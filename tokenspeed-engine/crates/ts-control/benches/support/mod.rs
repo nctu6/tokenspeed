@@ -214,6 +214,7 @@ pub fn limits(config: &Config) -> IngressLimits {
             computes_prompt_logprobs: true,
         },
         lora_adapters: Vec::new(),
+        lora_prefix_namespaces: Vec::new(),
     }
 }
 
