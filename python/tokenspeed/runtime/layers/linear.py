@@ -187,6 +187,9 @@ class LinearBase(torch.nn.Module):
         # LoRA adapter deltas this linear adds to its output; set by
         # LoraManager after loading, None without adapters on this layer.
         self.lora: LoraLinear | None = None
+        # Why this linear's own forward no longer runs (a fused kernel reads
+        # its weights instead), which rules out LoRA on it; None when it runs.
+        self.lora_bypassed_by: str | None = None
 
         self.quant_config = quant_config
         if quant_config is None or should_ignore_quant_layer(
@@ -242,6 +245,21 @@ class LinearBase(torch.nn.Module):
             raise NotImplementedError(
                 f"LoRA on {self.prefix} with a pre-quantized input"
             )
+
+    def _lora_activation(
+        self, x: torch.Tensor, quantized_input: bool, lora_input: torch.Tensor | None
+    ) -> torch.Tensor:
+        """The activation the LoRA shrink reads.
+
+        A pre-quantized ``x`` (FP8 codes with ``block_scale``) is no
+        activation; the caller then passes the BF16 activation it quantized
+        as ``lora_input``. Unused without LoRA.
+        """
+        if not quantized_input:
+            return x
+        if lora_input is None:
+            self._require_unquantized_lora_input(True)
+        return lora_input
 
 
 class ReplicatedLinear(LinearBase):
@@ -334,11 +352,11 @@ class ReplicatedLinear(LinearBase):
         output_dtype=None,
         *,
         ctx: "ForwardContext | None" = None,
+        lora_input: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # ctx keeps the DP Linear call interface; replicated GEMM needs no owner counts.
         bias = self.bias if not self.skip_bias_add else None
         assert self.quant_method is not None
-        self._require_unquantized_lora_input(block_scale is not None)
         if block_scale is not None:
             # Note: block_scale is not None means flashinfer reduce-scatter fusion is used for fp8 block quant
             # in this case, the input_ is already quantized to a fp8 tensor
@@ -346,7 +364,9 @@ class ReplicatedLinear(LinearBase):
         else:
             output = self.quant_method.apply(self, x, bias)
         if self.lora is not None:
-            self.lora.add_delta(x, output)
+            self.lora.add_delta(
+                self._lora_activation(x, block_scale is not None, lora_input), output
+            )
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
 
@@ -528,13 +548,13 @@ class ColumnParallelLinear(LinearBase):
         output_dtype=None,
         *,
         ctx: "ForwardContext | None" = None,
+        lora_input: torch.Tensor | None = None,
     ):
         # ctx keeps the DP Linear call interface; ordinary TP needs no owner counts.
         bias = self.bias if not self.skip_bias_add else None
 
         # Matrix multiply.
         assert self.quant_method is not None
-        self._require_unquantized_lora_input(block_scale is not None)
         if block_scale is not None:
             # Note: block_scale is not None means flashinfer all-reduce fusion is used for fp8 block quant
             # in this case, the input_ is already quantized to a fp8 tensor
@@ -545,7 +565,10 @@ class ColumnParallelLinear(LinearBase):
             output_parallel = self.quant_method.apply(self, input_, bias)
         if self.lora is not None:
             # This rank's output columns: B is sharded like the weight.
-            self.lora.add_delta(input_, output_parallel)
+            self.lora.add_delta(
+                self._lora_activation(input_, block_scale is not None, lora_input),
+                output_parallel,
+            )
         if self.gather_output and self.tp_size > 1:
             # All-gather across the partitions.
             output = all_gather(output_parallel, self.tp_group, dim=-1)
@@ -1330,6 +1353,7 @@ class RowParallelLinear(LinearBase):
         *,
         ctx: "ForwardContext | None" = None,
         out: torch.Tensor | None = None,
+        lora_input: torch.Tensor | None = None,
     ):
         # ctx keeps the DP Linear call interface; ordinary TP needs no owner counts.
         if self.input_is_parallel:
@@ -1339,6 +1363,10 @@ class RowParallelLinear(LinearBase):
                 input_, num_partitions=self.tp_size
             )
             input_parallel = splitted_input[self.tp_rank].contiguous()
+            if lora_input is not None:
+                lora_input = split_tensor_along_last_dim(
+                    lora_input, num_partitions=self.tp_size
+                )[self.tp_rank].contiguous()
 
         # Matrix multiply.
         assert self.quant_method is not None
@@ -1362,10 +1390,12 @@ class RowParallelLinear(LinearBase):
         else:
             output_parallel = self.quant_method.apply(self, input_parallel, bias=bias_)
         if self.lora is not None:
-            self._require_unquantized_lora_input(scale is not None)
             # Before the all-reduce: each rank adds B @ (A_r @ x_r), and the
             # reduction that sums the partial outputs sums the delta too.
-            self.lora.add_delta(input_parallel, output_parallel)
+            self.lora.add_delta(
+                self._lora_activation(input_parallel, scale is not None, lora_input),
+                output_parallel,
+            )
         if self.reduce_results and self.tp_size > 1:
             output = all_reduce(output_parallel, self.tp_group)
         else:

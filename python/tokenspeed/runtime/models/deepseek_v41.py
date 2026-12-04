@@ -1412,6 +1412,8 @@ class DeepseekV41Attention(nn.Module):
         # rows this layer rotates itself.
         fused_decode = (
             self.fused_q_weight is not None
+            # The fused copy of wq_b would skip its LoRA delta.
+            and self.wq_b.lora is None
             and query_gather is None
             and (
                 (mode.is_decode() and backend.supports_fused_attention)
@@ -1472,6 +1474,8 @@ class DeepseekV41Attention(nn.Module):
                 hidden_states if hidden_codes is None else hidden_codes,
                 block_scale=hidden_scales,
                 output_dtype=None if hidden_codes is None else hidden_states.dtype,
+                # The BF16 rows the codes quantize, for a LoRA delta.
+                lora_input=hidden_states,
             )
         else:
             qkv = hidden_states.new_empty(
@@ -1675,6 +1679,7 @@ class DeepseekV41Attention(nn.Module):
                         q_input,
                         block_scale=q_scale,
                         output_dtype=qr.dtype if q_scale is not None else None,
+                        lora_input=qr,
                     )
             else:
                 q = qr.new_empty((0, self.n_local_heads * self.head_dim))
@@ -1790,7 +1795,9 @@ class DeepseekV41Attention(nn.Module):
                 codes, scales = self.rotary_emb.inverse_quantize_grouped(
                     out, positions, self.n_local_groups
                 )
-            if self.wo_b_fp8:
+            # The direct FP8 wo_b projection would skip its LoRA delta; with
+            # LoRA, wo_a writes BF16 and wo_b runs its own forward.
+            if self.wo_b_fp8 and self.wo_b.lora is None:
                 # wo_a writes wo_b's FP8 input and scales; nothing quantizes between.
                 codes, scales = grouped_fp8_projection_quantize_fp8(
                     codes, scales, weight, weight_scales
@@ -3197,6 +3204,22 @@ class _DeepseekV41LogitsProcessor(LogitsProcessor):
 
 
 class DeepseekV41ForCausalLM(BaseCausalLM):
+    # PEFT names of the projections this model fuses, for LoRA resolution
+    # (the checkpoint loader maps them itself).
+    _LORA_STACKED_PARAMS = (
+        ("wq_a_wkv", "wq_a", 0),
+        ("wq_a_wkv", "wkv", 1),
+        ("gate_up_proj", "gate_proj", 0),
+        ("gate_up_proj", "up_proj", 1),
+    )
+
+    def get_stacked_params_mapping(self) -> list[tuple[str, str, int | str]]:
+        return list(self._LORA_STACKED_PARAMS)
+
+    def lora_module_path(self, hf_module: str) -> str:
+        # SGLang-trained adapters call a layer's FFN ``mlp``; it is ``ffn`` here.
+        return re.sub(r"(^|\.)layers\.(\d+)\.mlp\.", r"\1layers.\2.ffn.", hf_module)
+
     """V4.1 language and vision model with strict checkpoint coverage."""
 
     model_cls = DeepseekV41Model

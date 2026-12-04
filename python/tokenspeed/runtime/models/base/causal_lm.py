@@ -496,6 +496,15 @@ class BaseCausalLM(nn.Module):
 
         return []
 
+    def lora_module_path(self, hf_module: str) -> str:
+        """Map a PEFT adapter's module path onto this model's naming.
+
+        Adapters name modules after the training framework's model tree; a
+        model whose tree differs by more than namespaces renames them here
+        before the LoRA manager resolves them. Identity by default.
+        """
+        return hf_module
+
     def get_skip_weight_names(self) -> list[str]:
 
         return ["rotary_emb.inv_freq"]

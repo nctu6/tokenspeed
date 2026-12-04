@@ -190,6 +190,7 @@ def adapters(tmp_path):
 def _manager(model, adapters, num_slots=4):
     return LoraManager(
         model=model,
+        module_path=str,
         adapters=[a for a, _ in adapters],
         num_slots=num_slots,
         max_rank=16,
@@ -423,6 +424,7 @@ def test_a_module_spanning_several_slices_shares_its_a(tmp_path):
     base = linear(x)[0]
     manager = LoraManager(
         model=model,
+        module_path=str,
         adapters=[load_peft_adapter("gdn", str(path))],
         num_slots=1,
         max_rank=rank,
@@ -598,3 +600,48 @@ def test_expert_lora_keeps_each_tensor_parallel_rank_partition():
         assert not a2[:, :, n:].any()
         torch.testing.assert_close(lora.routed.gate_up_a.cpu()[:, :rank], gate_up[0])
         torch.testing.assert_close(lora.routed.down_b.cpu()[:, :, :rank], down[1])
+
+
+def test_deepseek_v41_adapter_names_resolve_onto_its_fused_projections():
+    from tokenspeed.runtime.models.deepseek_v41 import DeepseekV41ForCausalLM
+
+    ours = [
+        f"model.layers.3.attn.{leaf}"
+        for leaf in ("wq_a_wkv", "wq_b", "wo_b", "compressor.wkv", "indexer.wq_b")
+    ] + ["model.layers.3.ffn.shared_experts.down_proj"]
+    linears = dict.fromkeys(ours)
+    stacked = DeepseekV41ForCausalLM._LORA_STACKED_PARAMS
+    rename = DeepseekV41ForCausalLM.lora_module_path
+    expected = {
+        "layers.3.attn.wq_a": ("model.layers.3.attn.wq_a_wkv", (0,)),
+        "layers.3.attn.wkv": ("model.layers.3.attn.wq_a_wkv", (1,)),
+        "layers.3.attn.wq_b": ("model.layers.3.attn.wq_b", (0,)),
+        "layers.3.attn.wo_b": ("model.layers.3.attn.wo_b", (0,)),
+        "layers.3.mlp.shared_experts.down_proj": (
+            "model.layers.3.ffn.shared_experts.down_proj",
+            (0,),
+        ),
+    }
+    for hf, (name, slices) in expected.items():
+        target = LoraManager._resolve(rename(None, hf), linears, stacked)
+        assert (target.module_name, target.slice_indices) == (name, slices), hf
+
+
+def test_lora_refuses_a_linear_whose_forward_a_fused_kernel_replaces(
+    tmp_path, adapters
+):
+    model = _model()
+    model.model.layers[0].self_attn.o_proj.lora_bypassed_by = "a fused kernel"
+    with pytest.raises(NotImplementedError, match="a fused kernel"):
+        _manager(model, adapters)
+
+
+def test_pre_quantized_input_takes_the_lora_activation_from_lora_input(adapters):
+    model = _model()
+    _manager(model, adapters)
+    linear = model.model.layers[0].self_attn.o_proj
+    x, bf16 = torch.zeros(2, 4), torch.ones(2, 4)
+    assert linear._lora_activation(x, False, bf16) is x
+    assert linear._lora_activation(x, True, bf16) is bf16
+    with pytest.raises(NotImplementedError, match="pre-quantized"):
+        linear._lora_activation(x, True, None)

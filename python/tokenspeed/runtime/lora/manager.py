@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -280,6 +280,8 @@ class LoraManager:
 
     Args:
         model: The loaded target model.
+        module_path: Maps an adapter's module path onto the model's naming
+            (``BaseCausalLM.lora_module_path``).
         adapters: Adapters to make resident, one GPU slot each.
         num_slots: GPU slots; at least ``len(adapters)``.
         max_rank: Largest rank a slot holds; at least every adapter's rank.
@@ -292,6 +294,7 @@ class LoraManager:
         self,
         *,
         model: nn.Module,
+        module_path: Callable[[str], str],
         adapters: Sequence[LoraAdapter],
         num_slots: int,
         max_rank: int,
@@ -380,11 +383,22 @@ class LoraManager:
         candidates = {**linears, **encoder_linears}
         all_targets = [
             {
-                hf: self._resolve(hf, candidates, stacked_params)
+                hf: self._resolve(module_path(hf), candidates, stacked_params)
                 for hf in adapter.modules
             }
             for adapter in adapters
         ]
+        for targets in all_targets:
+            for hf, target in targets.items():
+                module = candidates[target.module_name]
+                bypassed = (
+                    module.lora_bypassed_by if isinstance(module, LinearBase) else None
+                )
+                if bypassed is not None:
+                    raise NotImplementedError(
+                        f"LoRA module {hf!r} adapts {target.module_name}, whose "
+                        f"forward does not run: {bypassed}"
+                    )
         resolved = [
             {hf: t for hf, t in r.items() if t.module_name in linears}
             for r in all_targets
@@ -469,7 +483,10 @@ class LoraManager:
             if isinstance(module, MoELayer)
         }
         expert_targets = [
-            {hf: _resolve_experts(hf, moe_layers) for hf in adapter.experts}
+            {
+                hf: _resolve_experts(module_path(hf), moe_layers)
+                for hf in adapter.experts
+            }
             for adapter in adapters
         ]
         self.experts: dict[str, LoraExperts] = {}
@@ -700,6 +717,7 @@ class LoraManager:
 def load_lora_manager(
     *,
     model: nn.Module,
+    module_path: Callable[[str], str],
     lora_modules: Sequence[tuple[str, str]],
     max_loras: int | None,
     max_lora_rank: int | None,
@@ -711,6 +729,7 @@ def load_lora_manager(
 
     Args:
         model: The loaded target model.
+        module_path: Maps an adapter's module path onto the model's naming.
         lora_modules: Adapters in id order (id 1 first).
         max_loras: GPU slots; None for one per adapter.
         max_lora_rank: Largest slot rank; None for the largest adapter rank.
@@ -722,6 +741,7 @@ def load_lora_manager(
     adapters = [load_peft_adapter(name, path) for name, path in lora_modules]
     manager = LoraManager(
         model=model,
+        module_path=module_path,
         adapters=adapters,
         num_slots=len(adapters) if max_loras is None else max_loras,
         max_rank=(

@@ -402,6 +402,10 @@ class DeepseekV4MoE(nn.Module):
                 down.weight_scale_inv.data,
             )
             if self.shared_expert_fused:
+                for linear in (gate_up, down):
+                    linear.lora_bypassed_by = (
+                        "the MegaMoE launch runs the shared expert"
+                    )
                 return
             reason = (
                 "the MegaMoE kernel does not take its weight shapes "

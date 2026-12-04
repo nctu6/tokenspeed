@@ -169,6 +169,7 @@ def test_vision_tower_lora_applies_the_active_adapter_only(tmp_path):
     _write(tmp_path / "t", lm, rank=4, alpha=4, seed=2)
     manager = LoraManager(
         model=model,
+        module_path=str,
         adapters=[
             load_peft_adapter("v", str(tmp_path / "v")),
             load_peft_adapter("t", str(tmp_path / "t")),

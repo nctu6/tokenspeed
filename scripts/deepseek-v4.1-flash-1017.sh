@@ -62,6 +62,8 @@
 #   ENABLE_EXPERT_PARALLEL  default: 1 when MOE_BACKEND=mega_moe, else 0.
 #                        Non-empty/1 = --enable-expert-parallel (ep_size=world).
 #   ENABLE_DSPARK        default: 1 (--speculative-algorithm DSPARK). 0 to disable.
+#   ENABLE_PREFIX_CACHING default: 1. 0 passes --disable-prefix-caching (LoRA
+#                        serving needs it: pages are not keyed by adapter).
 #   ENABLE_KVSTORE       default: 0 (--disable-kvstore). 1 keeps the Host KVStore
 #                        (L2) on; add --kvstore-* / L3 flags via EXTRA_SERVE_ARGS.
 #   DTYPE                default: bfloat16
@@ -268,6 +270,11 @@ fi
 
 ENABLE_DSPARK="${ENABLE_DSPARK:-1}"
 ENABLE_KVSTORE="${ENABLE_KVSTORE:-0}"
+ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
+if [[ "${ENABLE_PREFIX_CACHING}" != "0" && "${ENABLE_PREFIX_CACHING}" != "1" ]]; then
+    echo "ERROR: ENABLE_PREFIX_CACHING must be 0 or 1." >&2
+    exit 1
+fi
 DTYPE="${DTYPE:-bfloat16}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
 MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-262144}"
@@ -415,8 +422,12 @@ cmd=(
     --max-total-tokens "$MAX_TOTAL_TOKENS"
     --max-num-seqs "$MAX_NUM_SEQS"
     --chunked-prefill-size "$CHUNKED_PREFILL_SIZE"
-    --enable-prefix-caching
 )
+if [[ "$ENABLE_PREFIX_CACHING" == "1" ]]; then
+    cmd+=(--enable-prefix-caching)
+else
+    cmd+=(--disable-prefix-caching)
+fi
 if [[ -n "$MAX_CUDAGRAPH_CAPTURE_SIZE" ]]; then
     cmd+=(--max-cudagraph-capture-size "$MAX_CUDAGRAPH_CAPTURE_SIZE")
 fi

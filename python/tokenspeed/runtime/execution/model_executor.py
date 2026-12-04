@@ -173,6 +173,12 @@ if TYPE_CHECKING:
 
 logger = get_colorful_logger(__name__)
 
+
+def _identity_module_path(name: str) -> str:
+    """LoRA module paths of a model that names modules like the adapter."""
+    return name
+
+
 LOG_MM_TIMING = envs.TOKENSPEED_LOG_MM_TIMING.get()
 LOG_SPEC_ACCEPT_LENGTHS = envs.TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS.get()
 
@@ -733,6 +739,11 @@ class ModelExecutor:
             with self.memory_saver_adapter.named_region("lora"):
                 self.lora_manager = load_lora_manager(
                     model=model,
+                    module_path=(
+                        model.lora_module_path
+                        if isinstance(model, BaseCausalLM)
+                        else _identity_module_path
+                    ),
                     lora_modules=config.lora_modules,
                     max_loras=config.max_loras,
                     max_lora_rank=config.max_lora_rank,
