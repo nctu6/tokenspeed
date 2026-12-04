@@ -32,8 +32,8 @@ from tokenspeed_kernel.ops.moe._triton.common import (
 )
 from tokenspeed_kernel.ops.moe_lora.triton import (
     RoutedLora,
-    routed_lora_add,
-    routed_lora_groups,
+    routed_lora_down,
+    routed_lora_gate_up,
 )
 
 # Activations whose experts have no gate: w13 holds only the up projection.
@@ -468,23 +468,12 @@ def _route_outputs(
 
     expert_route_ids, expert_counts = _routing(topk_ids, num_experts, expert_start)
     route_count = num_tokens * top_k
-    gate_up_delta = None
+    gate_up_delta = lora_groups = None
     if lora is not None:
         if expert_start != 0:
             raise NotImplementedError("MoE LoRA with expert parallelism")
-        lora_routes, lora_starts = routed_lora_groups(lora, topk_ids, num_experts)
-        gate_up_delta = torch.zeros(
-            (route_count, w13.shape[1]), device=x.device, dtype=x.dtype
-        )
-        routed_lora_add(
-            x,
-            gate_up_delta,
-            lora_routes,
-            lora_starts,
-            lora.gate_up_a,
-            lora.gate_up_b,
-            top_k=top_k,
-            src_is_token=True,
+        gate_up_delta, lora_groups = routed_lora_gate_up(
+            lora, x, topk_ids, w13.shape[1], num_experts
         )
     intermediate = torch.empty(
         (route_count, intermediate_size), device=x.device, dtype=x.dtype
@@ -586,16 +575,7 @@ def _route_outputs(
     )
     if lora is not None:
         # The down delta joins each route's output before the weighted combine.
-        routed_lora_add(
-            intermediate,
-            route_output,
-            lora_routes,
-            lora_starts,
-            lora.down_a,
-            lora.down_b,
-            top_k=top_k,
-            src_is_token=False,
-        )
+        routed_lora_down(lora, lora_groups, intermediate, route_output)
     return route_output.view(num_tokens, top_k, hidden_size)
 
 

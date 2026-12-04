@@ -31,6 +31,11 @@ from tokenspeed_kernel.ops.moe._triton.common import (
     _validate_launch,
     _validate_topk,
 )
+from tokenspeed_kernel.ops.moe_lora.triton import (
+    RoutedLora,
+    routed_lora_down,
+    routed_lora_gate_up,
+)
 
 _FP8_BLOCK = 128
 # Up to this many routed rows (tokens x top-k) the route-parallel kernels run;
@@ -113,6 +118,7 @@ def _stage1_kernel(
     w13_ptr,
     w13_scale_ptr,
     inter_ptr,
+    delta_ptr,
     expert_route_ids_ptr,
     expert_counts_ptr,
     num_tokens,
@@ -125,6 +131,7 @@ def _stage1_kernel(
     swiglu_limit: tl.constexpr,
     swiglu_beta: tl.constexpr,
     HAS_LIMIT: tl.constexpr,
+    HAS_DELTA: tl.constexpr,
     SCALE_BLOCK: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -184,6 +191,21 @@ def _stage1_kernel(
                 scale_col = k_offset // SCALE_BLOCK
                 gate_acc += tl.dot(x, gate.T) * tl.load(gate_scale + scale_col)
                 up_acc += tl.dot(x, up.T) * tl.load(up_scale + scale_col)
+
+            if HAS_DELTA:
+                # Per-route LoRA delta of the gate/up GEMM, before activation;
+                # rows are laid out like w13 (gate, then up).
+                delta_rows = (
+                    delta_ptr
+                    + route_ids.to(tl.int64)[:, None] * (2 * intermediate_size)
+                    + gate_rows[None, :]
+                )
+                gate_acc += tl.load(delta_rows, mask=row_mask[:, None], other=0.0).to(
+                    tl.float32
+                )
+                up_acc += tl.load(
+                    delta_rows + intermediate_size, mask=row_mask[:, None], other=0.0
+                ).to(tl.float32)
 
             activated = _swiglu(
                 gate_acc,
@@ -284,6 +306,7 @@ def _stage1_route_kernel(
     w13_ptr,
     w13_scale_ptr,
     inter_ptr,
+    delta_ptr,
     topk_ids_ptr,
     hidden_size: tl.constexpr,
     intermediate_size: tl.constexpr,
@@ -293,6 +316,7 @@ def _stage1_route_kernel(
     swiglu_limit: tl.constexpr,
     swiglu_beta: tl.constexpr,
     HAS_LIMIT: tl.constexpr,
+    HAS_DELTA: tl.constexpr,
     SCALE_BLOCK: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -343,6 +367,19 @@ def _stage1_route_kernel(
             scale_col = k_offset // SCALE_BLOCK
             gate_acc += tl.dot(x, gate.T) * tl.load(gate_scale + scale_col)
             up_acc += tl.dot(x, up.T) * tl.load(up_scale + scale_col)
+        if HAS_DELTA:
+            delta_rows = tl.broadcast_to(
+                delta_ptr
+                + route.to(tl.int64) * (2 * intermediate_size)
+                + gate_rows[None, :],
+                (BLOCK_M, BLOCK_N),
+            )
+            gate_acc += tl.load(delta_rows, mask=row_mask[:, None], other=0.0).to(
+                tl.float32
+            )
+            up_acc += tl.load(
+                delta_rows + intermediate_size, mask=row_mask[:, None], other=0.0
+            ).to(tl.float32)
         activated = _swiglu(
             gate_acc, up_acc, swiglu_alpha, swiglu_limit, swiglu_beta, HAS_LIMIT
         ).to(tl.bfloat16)
@@ -416,6 +453,8 @@ def _route_parallel_fp8_moe(
     w: torch.nn.Module,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
+    *,
+    lora: RoutedLora | None,
 ) -> torch.Tensor:
     """Block-FP8 MoE for few routed rows: one program per (route, column tile).
 
@@ -438,11 +477,17 @@ def _route_parallel_fp8_moe(
         (route_count, hidden_size), device=x.device, dtype=x.dtype
     )
     output = torch.empty_like(x)
+    gate_up_delta = lora_groups = None
+    if lora is not None:
+        gate_up_delta, lora_groups = routed_lora_gate_up(
+            lora, x, topk_ids, twice_intermediate_size, num_experts
+        )
     _stage1_route_kernel[(route_count, intermediate_size // _ROUTE_STAGE1_BLOCK_N)](
         x,
         w.w13_weight,
         w.w13_weight_scale_inv,
         intermediate,
+        gate_up_delta,
         topk_ids,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
@@ -452,6 +497,7 @@ def _route_parallel_fp8_moe(
         swiglu_limit=1.0 if swiglu_limit is None else swiglu_limit,
         swiglu_beta=swiglu_beta,
         HAS_LIMIT=swiglu_limit is not None,
+        HAS_DELTA=gate_up_delta is not None,
         SCALE_BLOCK=_FP8_BLOCK,
         BLOCK_M=16,
         BLOCK_N=_ROUTE_STAGE1_BLOCK_N,
@@ -475,6 +521,9 @@ def _route_parallel_fp8_moe(
         num_warps=4,
         num_stages=3,
     )
+    if lora is not None:
+        # The down delta joins each route's output before the weighted combine.
+        routed_lora_down(lora, lora_groups, intermediate, route_output)
     _combine(route_output, topk_weights, output, None, 0)
     return output
 
@@ -484,12 +533,14 @@ def _triton_fp8_moe_impl(
     w: torch.nn.Module,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
+    *,
+    lora: RoutedLora | None,
 ) -> torch.Tensor:
     if x.shape[0] == 0:
         return torch.empty_like(x)
     if x.shape[0] * topk_ids.shape[1] <= _ROUTE_PARALLEL_MAX_ROUTES:
-        return _route_parallel_fp8_moe(x, w, topk_weights, topk_ids)
-    return _grouped_fp8_moe(x, w, topk_weights, topk_ids)
+        return _route_parallel_fp8_moe(x, w, topk_weights, topk_ids, lora=lora)
+    return _grouped_fp8_moe(x, w, topk_weights, topk_ids, lora=lora)
 
 
 def _grouped_fp8_moe(
@@ -497,6 +548,8 @@ def _grouped_fp8_moe(
     w: torch.nn.Module,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
+    *,
+    lora: RoutedLora | None,
 ) -> torch.Tensor:
     """Block-FP8 MoE with the routed rows grouped by expert (two persistent kernels)."""
     num_tokens, hidden_size = x.shape
@@ -520,12 +573,18 @@ def _grouped_fp8_moe(
     num_warps = 8
     stage1_programs = _num_programs(x.device, route_count, intermediate_size, block_n)
     stage2_programs = _num_programs(x.device, route_count, hidden_size, block_n)
+    gate_up_delta = lora_groups = None
+    if lora is not None:
+        gate_up_delta, lora_groups = routed_lora_gate_up(
+            lora, x, topk_ids, twice_intermediate_size, num_experts
+        )
 
     _stage1_kernel[(stage1_programs,)](
         x,
         w.w13_weight,
         w.w13_weight_scale_inv,
         intermediate,
+        gate_up_delta,
         expert_route_ids,
         expert_counts,
         num_tokens,
@@ -538,6 +597,7 @@ def _grouped_fp8_moe(
         swiglu_limit=1.0 if swiglu_limit is None else swiglu_limit,
         swiglu_beta=swiglu_beta,
         HAS_LIMIT=swiglu_limit is not None,
+        HAS_DELTA=gate_up_delta is not None,
         SCALE_BLOCK=_FP8_BLOCK,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
@@ -565,6 +625,8 @@ def _grouped_fp8_moe(
         num_warps=num_warps,
         num_stages=3,
     )
+    if lora is not None:
+        routed_lora_down(lora, lora_groups, intermediate, route_output)
     _combine(route_output, topk_weights, output, None, 0)
     return output
 
@@ -812,7 +874,7 @@ def _triton_fp8_act_moe_impl(
     if num_tokens == 0:
         return torch.empty_like(x)
     if not _fp8_act_is_compute_bound(num_tokens * top_k, num_experts):
-        return _triton_fp8_moe_impl(x, w, topk_weights, topk_ids)
+        return _triton_fp8_moe_impl(x, w, topk_weights, topk_ids, lora=None)
     swiglu_alpha, swiglu_limit, swiglu_beta = _swiglu_params(w)
     expert_route_ids, expert_counts, route_output, output = _prepare_routed_output(
         x, topk_ids, num_experts

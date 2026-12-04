@@ -137,3 +137,41 @@ def test_graph_replay_follows_routing_and_slots():
         torch.cuda.synchronize()
         expected = _reference(x, w13, w2, tw, ti, weights, row_slots)
         torch.testing.assert_close(captured.float(), expected, atol=3e-2, rtol=3e-2)
+
+
+class _Fp8Experts(torch.nn.Module):
+    """128 x 128 block-scaled E4M3 experts, the layout the Triton FP8 MoE reads."""
+
+    def __init__(self, w13: torch.Tensor, w2: torch.Tensor):
+        super().__init__()
+        self.w13_weight, self.w13_weight_scale_inv, self.w13_dequant = _quantize(w13)
+        self.w2_weight, self.w2_weight_scale_inv, self.w2_dequant = _quantize(w2)
+
+
+def _quantize(w: torch.Tensor, block: int = 128):
+    e, rows, cols = w.shape
+    tiles = w.float().reshape(e, rows // block, block, cols // block, block)
+    scale = tiles.abs().amax(dim=(2, 4)).clamp_min(1e-12) / 448.0
+    q = (tiles / scale[:, :, None, :, None]).to(torch.float8_e4m3fn)
+    dequant = (q.float() * scale[:, :, None, :, None]).reshape(e, rows, cols)
+    return q.reshape(e, rows, cols).contiguous(), scale.contiguous(), dequant.to(DTYPE)
+
+
+@pytest.mark.parametrize("num_tokens", [8, 37])  # route-parallel, grouped launch
+def test_fp8_experts_match_reference_and_base_rows_are_exact(num_tokens):
+    from tokenspeed_kernel.ops.moe._triton import fp8
+
+    x, w13, w2, tw, ti, weights = _setup(num_tokens, seed=4)
+    experts = _Fp8Experts(w13, w2)
+    row_slots = torch.tensor(
+        [(-1, 0, 1)[t % 3] for t in range(num_tokens)], dtype=torch.int32, device="cuda"
+    )
+    out = fp8._triton_fp8_moe_impl(x, experts, tw, ti, lora=_lora(row_slots, weights))
+    base = fp8._triton_fp8_moe_impl(x, experts, tw, ti, lora=None)
+    expected = _reference(
+        x, experts.w13_dequant, experts.w2_dequant, tw, ti, weights, row_slots
+    )
+    torch.testing.assert_close(out.float(), expected, atol=3e-2, rtol=3e-2)
+    base_rows = row_slots < 0
+    assert torch.equal(out[base_rows], base[base_rows])
+    assert (out[~base_rows] != base[~base_rows]).any(dim=-1).all()

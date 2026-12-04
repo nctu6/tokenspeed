@@ -809,7 +809,42 @@ def triton_fp8_block_precomputed_moe_apply(
     topk_weights, topk_ids = _validate_fp8_moe(
         plan, x, w, topk_weights, topk_ids, do_finalize
     )
-    return _triton_fp8_moe_impl(x, w, topk_weights, topk_ids)
+    return _triton_fp8_moe_impl(x, w, topk_weights, topk_ids, lora=None)
+
+
+def triton_fp8_moe_lora_apply(
+    plan: dict,
+    x: torch.Tensor,
+    w: torch.nn.Module,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    lora: RoutedLora,
+) -> torch.Tensor:
+    """:func:`triton_fp8_block_precomputed_moe_apply` plus per-expert LoRA deltas.
+
+    Not a registry entry, for the reason :func:`triton_bf16_moe_lora_apply`
+    gives: the deltas hook into this solution's route stages.
+
+    Args:
+        plan: The layer's plan; its apply kernel must be
+            ``triton_fp8_block_precomputed_moe_apply``.
+        x: Contiguous BF16 hidden states ``[tokens, hidden]``.
+        w: Module with block-scaled E4M3 ``w13_weight`` / ``w2_weight`` and
+            their ``*_scale_inv`` (see the registered kernel).
+        topk_weights: Route weights ``[tokens, top_k]``.
+        topk_ids: Expert ids ``[tokens, top_k]``.
+        lora: The layer's adapter weights and per-row slots.
+
+    Returns:
+        Finalized BF16 hidden states ``[tokens, hidden]``.
+    """
+    if plan["apply_kernel_name"] != "triton_fp8_block_precomputed_moe_apply":
+        raise ValueError(
+            "MoE LoRA on FP8 experts runs on triton_fp8_block_precomputed_moe_apply, "
+            f"not {plan['apply_kernel_name']}"
+        )
+    topk_weights, topk_ids = _validate_fp8_moe(plan, x, w, topk_weights, topk_ids, True)
+    return _triton_fp8_moe_impl(x, w, topk_weights, topk_ids, lora=lora)
 
 
 @register_kernel(

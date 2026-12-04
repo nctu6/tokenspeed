@@ -276,6 +276,6 @@ def test_triton_fp8_route_parallel_matches_grouped_bitwise(
     plan = _plan(activation, swiglu_limit, hidden_size, intermediate_size)
     kernel_moe_process_weights(plan, weights)
     assert num_tokens * top_k <= fp8._ROUTE_PARALLEL_MAX_ROUTES
-    route = fp8._route_parallel_fp8_moe(x, weights, topk_weights, topk_ids)
-    grouped = fp8._grouped_fp8_moe(x, weights, topk_weights, topk_ids)
+    route = fp8._route_parallel_fp8_moe(x, weights, topk_weights, topk_ids, lora=None)
+    grouped = fp8._grouped_fp8_moe(x, weights, topk_weights, topk_ids, lora=None)
     torch.testing.assert_close(route, grouped, rtol=0, atol=0)

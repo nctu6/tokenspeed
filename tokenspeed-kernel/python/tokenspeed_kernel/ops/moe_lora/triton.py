@@ -223,3 +223,72 @@ def routed_lora_add(
         BLOCK_K=64,
         num_warps=4,
     )
+
+
+@dataclass(frozen=True)
+class RoutedLoraGroups:
+    """One forward's routes grouped by (slot, expert), from :func:`routed_lora_gate_up`."""
+
+    sorted_routes: torch.Tensor
+    group_starts: torch.Tensor
+    top_k: int
+
+
+def routed_lora_gate_up(
+    lora: RoutedLora, x: torch.Tensor, topk_ids: torch.Tensor, w13_rows: int, num_experts: int
+) -> tuple[torch.Tensor, RoutedLoraGroups]:
+    """Group the routes and compute each route's gate/up delta.
+
+    Args:
+        lora: The layer's adapters and per-row slots.
+        x: ``(tokens, hidden)`` contiguous input of the experts.
+        topk_ids: ``(tokens, top_k)`` expert of each route.
+        w13_rows: Output rows of the gate/up projection (``w13_weight.shape[1]``).
+        num_experts: Experts of the layer.
+
+    Returns:
+        ``(delta, groups)``: ``(routes, w13_rows)`` delta in ``x.dtype`` (zero
+        for routes without an adapter), laid out like ``w13_weight`` rows, for
+        the experts' stage 1 to add before the activation; and the grouping
+        :func:`routed_lora_down` reuses.
+    """
+    sorted_routes, group_starts = routed_lora_groups(lora, topk_ids, num_experts)
+    top_k = topk_ids.shape[1]
+    delta = torch.zeros((topk_ids.numel(), w13_rows), device=x.device, dtype=x.dtype)
+    routed_lora_add(
+        x,
+        delta,
+        sorted_routes,
+        group_starts,
+        lora.gate_up_a,
+        lora.gate_up_b,
+        top_k=top_k,
+        src_is_token=True,
+    )
+    return delta, RoutedLoraGroups(sorted_routes, group_starts, top_k)
+
+
+def routed_lora_down(
+    lora: RoutedLora,
+    groups: RoutedLoraGroups,
+    intermediate: torch.Tensor,
+    route_output: torch.Tensor,
+) -> None:
+    """Add each route's down delta to its output, before the weighted combine.
+
+    Args:
+        lora: The layer's adapters.
+        groups: From :func:`routed_lora_gate_up` of the same forward.
+        intermediate: ``(routes, intermediate)`` activated stage-1 output.
+        route_output: ``(routes, hidden)`` stage-2 output, updated in place.
+    """
+    routed_lora_add(
+        intermediate,
+        route_output,
+        groups.sorted_routes,
+        groups.group_starts,
+        lora.down_a,
+        lora.down_b,
+        top_k=groups.top_k,
+        src_is_token=False,
+    )
