@@ -48,6 +48,7 @@ from tokenspeed.runtime.lora.layer import (
     EncoderLoraLinear,
     LoraExperts,
     LoraLinear,
+    LoraRowsHost,
     LoraSegments,
 )
 from tokenspeed.runtime.utils import get_colorful_logger
@@ -364,6 +365,7 @@ class LoraManager:
                 device=device,
             ),
             scalings=torch.ones(num_slots, dtype=torch.float32, device=device),
+            row_slots=self._meta[self._rows_at : self._perm_at],
         )
 
         linears = {
@@ -476,6 +478,11 @@ class LoraManager:
                         ),
                     )
             model.encoder_lora = self.encoder
+
+        # Modules that drop rows mid-forward narrow the segments there.
+        for module in model.modules():
+            if isinstance(module, LoraRowsHost):
+                module.lora_segments = self.segments
 
         moe_layers = {
             name: module

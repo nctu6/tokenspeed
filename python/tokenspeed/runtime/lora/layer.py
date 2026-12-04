@@ -59,6 +59,33 @@ class LoraSegments:
     permutation: torch.Tensor  # (max_num_tokens,) int32: rows sorted by slot
     lora_ranks: torch.Tensor  # (num_slots,) int32
     scalings: torch.Tensor  # (num_slots,) float32; scaling is folded into B
+    row_slots: torch.Tensor  # (max_num_tokens,) int32: slot of each row, -1 base
+
+    def narrow(self, keep_rows: torch.Tensor) -> None:
+        """Make every later call of this forward see rows ``keep_rows`` only.
+
+        A model that drops rows partway through a forward (DeepSeek V4.1's
+        CED decoder layers keep each request's tail) calls this where it
+        drops them: row ``i`` of later inputs is row ``keep_rows[i]`` of
+        the forward. The metadata is rewritten in place with device ops (no
+        host sync, graph-capturable) on the current stream, after the calls
+        that read the full layout, and the next ``prepare`` refills it.
+
+        Args:
+            keep_rows: ``(k,)`` int64 indices of the kept rows, in the order
+                later inputs hold them.
+        """
+        sub = self.row_slots.index_select(0, keep_rows)
+        k = sub.shape[0]
+        # Base rows sort last, past every slot's segment, as in prepare.
+        key = torch.where(sub >= 0, sub, self.bs).long()
+        counts = torch.zeros(self.bs + 1, dtype=torch.int32, device=sub.device)
+        counts.scatter_add_(0, key, torch.ones_like(sub))
+        self.seg_lens.copy_(counts[: self.bs])
+        self.seg_indptr[1:].copy_(counts[: self.bs].cumsum(0))
+        self.permutation[:k].copy_(torch.argsort(key, stable=True))
+        self.row_slots[:k].copy_(sub)
+        self.row_slots[k:].fill_(NO_LORA_SLOT)
 
 
 class LoraLinear:
@@ -359,6 +386,22 @@ class EncoderLoraLinear:
             return output
         x = inputs[0]
         return output + (x @ self.a[slot].T) @ self.b[slot].T
+
+
+class LoraRowsHost:
+    """Mixin for a module that drops rows of the forward it runs in.
+
+    Every LoRA call after the drop must see only the kept rows: the module
+    calls ``narrow_lora_rows(keep_rows)`` where it drops them.
+    ``lora_segments`` is an instance field the module initializes to None
+    and the :class:`LoraManager` sets to its segments.
+    """
+
+    lora_segments: LoraSegments | None
+
+    def narrow_lora_rows(self, keep_rows: torch.Tensor) -> None:
+        if self.lora_segments is not None:
+            self.lora_segments.narrow(keep_rows)
 
 
 class EncoderLoraHost:

@@ -37,6 +37,7 @@ from tokenspeed.runtime.layers.linear import (
     RowParallelLinear,
 )
 from tokenspeed.runtime.lora.adapter import load_peft_adapter
+from tokenspeed.runtime.lora.layer import NO_LORA_SLOT, LoraRowsHost
 from tokenspeed.runtime.lora.manager import DEFAULT_STACKED_PARAMS, LoraManager
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
@@ -277,6 +278,43 @@ def test_mixed_batch_matches_peft(adapters):
                 # A base-model row is bit-identical to the model without LoRA.
                 assert torch.equal(o[t], b[t])
         torch.testing.assert_close(o.float(), e, atol=3e-2, rtol=2e-2)
+
+
+class _RowDropper(nn.Module, LoraRowsHost):
+    """A module that drops rows mid-forward, as DeepSeek V4.1's CED layers do."""
+
+    def __init__(self):
+        super().__init__()
+        self.lora_segments = None
+
+
+def test_narrowed_rows_keep_their_adapters(adapters):
+    """After narrow_lora_rows(keep), row i of every LoRA call is row keep[i]
+    of the forward, with its adapter; the next prepare restores the layout."""
+    model = _model()
+    model.dropper = _RowDropper()
+    torch.manual_seed(6)
+    x = torch.randn(13, HIDDEN, device="cuda").to(DTYPE)
+    manager = _manager(model, adapters)
+    assert model.dropper.lora_segments is manager.segments
+    order = ["a1", None, "a2", "a3", "a1"]
+    lengths = [3, 2, 4, 1, 3]
+    ids = [0 if n is None else manager.adapter_id(n) for n in order]
+    full = _run(model, manager, ids, lengths, x)
+    slots = manager.row_slots[:13].clone()
+
+    # Each request's tail, out of row order, and a base row.
+    keep = torch.tensor([12, 2, 8, 9, 4], device="cuda")
+    model.dropper.narrow_lora_rows(keep)
+    assert torch.equal(manager.row_slots[:5], slots[keep])
+    assert (manager.row_slots[5:] == NO_LORA_SLOT).all()
+    narrowed = _forward(model, x[keep])
+    for n, f in zip(narrowed, full):
+        torch.testing.assert_close(n, f[keep], atol=1e-2, rtol=1e-2)
+
+    manager.prepare(ids, lengths)
+    for again, f in zip(_forward(model, x), full):
+        assert torch.equal(again, f)
 
 
 def test_base_only_batch_is_bit_identical(adapters):

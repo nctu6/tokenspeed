@@ -178,6 +178,7 @@ from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from tokenspeed.runtime.lora.layer import LoraRowsHost, LoraSegments
 from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.base import BaseCausalLM
@@ -1039,7 +1040,7 @@ def _row_plan(layer_id: int, ced_decoder_start: int, ctx: ForwardContext) -> V41
     return V41RowPlan(view.metadata, view.metadata, None, None, None)
 
 
-class DeepseekV41Attention(nn.Module):
+class DeepseekV41Attention(nn.Module, LoraRowsHost):
     def __init__(
         self,
         config,
@@ -1052,6 +1053,8 @@ class DeepseekV41Attention(nn.Module):
         aux_stream: torch.cuda.Stream | None,
     ):
         super().__init__()
+        # The first CED decoder layer drops rows; LoRA calls after it narrow.
+        self.lora_segments: LoraSegments | None = None
         self.stream_fork = StreamFork(aux_stream)
         self.layer_id = layer_id
         self.ced_decoder_start = ced_decoder_start
@@ -1559,6 +1562,8 @@ class DeepseekV41Attention(nn.Module):
                     # Norm and group-32 quantization are row-local, so their
                     # selected rows equal an unnarrowed batch's bit for bit.
                     keep = rows.keep_rows
+                    # wq_b and every LoRA call after it see the kept rows.
+                    self.narrow_lora_rows(keep)
                     shared = index_q_input is q_input
                     hidden_states, qr, swa = (
                         t.index_select(0, keep) for t in (hidden_states, qr, swa)
