@@ -90,13 +90,30 @@
 #                        the vision tower; slightly less memory). Multimodal TP=4
 #                        is verified on sm120 (~85 GB/GPU; vision uses triton_attn).
 #   ROUTED_EXPERTS       default: 128 at TP=2 on <128 GiB cards, else empty (all
-#                        checkpoint experts). N = load only the first N routed
-#                        experts per layer via --hf-overrides
+#                        checkpoint experts). N = load only N routed experts
+#                        per layer via --hf-overrides
 #                        '{"n_routed_experts": N, "num_checkpoint_experts": <ckpt>}'
-#                        (docs/recipes/models.md). The router keeps those N rows,
-#                        so this is a different model than the checkpoint: use it
-#                        for bring-up/numerics on 2 GPUs, not for quality.
+#                        (docs/recipes/models.md), the first N unless
+#                        EXPERT_IDS_FILE names them. The router keeps those N
+#                        rows, so this is a different model than the checkpoint.
 #                        Set empty to load all experts.
+#   EXPERT_IDS_FILE      the checkpoint experts each layer keeps (a JSON from a
+#                        calibration run, see ROUTING_CALIBRATION_FILE). Default
+#                        at ROUTED_EXPERTS=128 of 384:
+#                        scripts/deepseek-v4.1-flash-1017_experts128.json, the
+#                        experts the full model routes the most weight to (74%
+#                        of it vs 33% for the first 128; its "note" has the
+#                        held-out check). Set empty for the first N experts.
+#   ROUTING_CALIBRATION_FILE  default: empty. A path makes this a calibration
+#                        server: every checkpoint expert stays in host memory
+#                        (~145 GB per rank at TP=2) and runs from there, so
+#                        routing is the full model's, and rank 0 writes the
+#                        tokens and routing weight per layer and expert to the
+#                        path after every forward. Eager, slow, MOE_BACKEND
+#                        defaults to marlin (not MegaMoE); send prompts
+#                        (max_tokens 1), then pick the subset:
+#                          python -m tokenspeed.runtime.models.deepseek_v41_expert_calibration \
+#                            select STATS.json 128 EXPERT_IDS.json
 #   ALLOW_TP2_OOM        default: empty. 1 = bypass the TP=2 weight-fit guard and
 #                        attempt TP=2 with all experts anyway (expected CUDA OOM
 #                        on <128 GiB cards).
@@ -255,6 +272,11 @@ _default_devices() {
 }
 CUDA_DEVICES="${CUDA_DEVICES:-$(_default_devices "$TENSOR_PARALLEL_SIZE")}"
 
+# Calibration runs the routed experts as MoE TP partials, which MegaMoE
+# (the auto choice on some GPUs) does not take.
+if [[ -n "${ROUTING_CALIBRATION_FILE:-}" ]]; then
+    MOE_BACKEND="${MOE_BACKEND:-marlin}"
+fi
 case "${_MOE_POLICY}" in
     datacenter_blackwell) MOE_BACKEND="${MOE_BACKEND:-mega_moe}" ;;
     auto)                 MOE_BACKEND="${MOE_BACKEND:-auto}" ;;
@@ -372,6 +394,11 @@ elif [[ "${_tp2_small_gpu}" == "1" && "${ALLOW_TP2_OOM:-}" != "1" ]]; then
     echo "  (partial MoE), use TP=4, or set ALLOW_TP2_OOM=1 to attempt anyway." >&2
     exit 1
 fi
+# The calibrated subset for the default 128 of 384 (EXPERT_IDS_FILE above).
+if [[ "$ROUTED_EXPERTS" == "128" && "$CHECKPOINT_EXPERTS" == "384" \
+        && -z "${ROUTING_CALIBRATION_FILE:-}" ]]; then
+    EXPERT_IDS_FILE="${EXPERT_IDS_FILE-$SCRIPT_DIR/deepseek-v4.1-flash-1017_experts128.json}"
+fi
 if [[ "${ENABLE_DSPARK}" != "0" && "${ENABLE_DSPARK}" != "1" ]]; then
     echo "ERROR: ENABLE_DSPARK must be 0 or 1." >&2
     exit 1
@@ -401,7 +428,7 @@ else
     exit 1
 fi
 
-echo "[deepseek-v4.1-flash-1017] arch=${_CUDA_ARCH:-unknown} gpu_mem=${_GPU_MEM_MIB:-unknown}MiB moe_policy=${_MOE_POLICY} CUDA_DEVICES=${CUDA_DEVICES} TP=${TENSOR_PARALLEL_SIZE} moe_backend=${MOE_BACKEND} expert_parallel=${ENABLE_EXPERT_PARALLEL} dspark=${ENABLE_DSPARK} kvstore=${ENABLE_KVSTORE} MAX_MODEL_LEN=${MAX_MODEL_LEN} MAX_TOTAL_TOKENS=${MAX_TOTAL_TOKENS} MAX_NUM_SEQS=${MAX_NUM_SEQS} cudagraph_cap=${MAX_CUDAGRAPH_CAPTURE_SIZE:-max_num_seqs} gpu_mem_util=${GPU_MEMORY_UTILIZATION:-engine_default} reasoning=${REASONING_PARSER:-none} tool_parser=${TOOL_CALL_PARSER:-none} auto_tool_choice=${ENABLE_AUTO_TOOL_CHOICE:-off} routed_experts=${ROUTED_EXPERTS:-all}${ROUTED_EXPERTS:+/${CHECKPOINT_EXPERTS}} engram_host_table=${ENGRAM_HOST_TABLE:-off} lm_only=${LANGUAGE_MODEL_ONLY:-off} model=${MODEL_PATH}" >&2
+echo "[deepseek-v4.1-flash-1017] arch=${_CUDA_ARCH:-unknown} gpu_mem=${_GPU_MEM_MIB:-unknown}MiB moe_policy=${_MOE_POLICY} CUDA_DEVICES=${CUDA_DEVICES} TP=${TENSOR_PARALLEL_SIZE} moe_backend=${MOE_BACKEND} expert_parallel=${ENABLE_EXPERT_PARALLEL} dspark=${ENABLE_DSPARK} kvstore=${ENABLE_KVSTORE} MAX_MODEL_LEN=${MAX_MODEL_LEN} MAX_TOTAL_TOKENS=${MAX_TOTAL_TOKENS} MAX_NUM_SEQS=${MAX_NUM_SEQS} cudagraph_cap=${MAX_CUDAGRAPH_CAPTURE_SIZE:-max_num_seqs} gpu_mem_util=${GPU_MEMORY_UTILIZATION:-engine_default} reasoning=${REASONING_PARSER:-none} tool_parser=${TOOL_CALL_PARSER:-none} auto_tool_choice=${ENABLE_AUTO_TOOL_CHOICE:-off} routed_experts=${ROUTED_EXPERTS:-all}${ROUTED_EXPERTS:+/${CHECKPOINT_EXPERTS}}${EXPERT_IDS_FILE:+ expert_ids=${EXPERT_IDS_FILE}} engram_host_table=${ENGRAM_HOST_TABLE:-off} lm_only=${LANGUAGE_MODEL_ONLY:-off} model=${MODEL_PATH}" >&2
 
 # --served-model-name is nargs="+": SPACE-separated names, each its own argv
 # item (NOT comma-separated -- a comma becomes part of a single literal name).
@@ -433,8 +460,20 @@ fi
 if [[ "$ENABLE_KVSTORE" == "0" ]]; then
     cmd+=(--disable-kvstore)
 fi
+if [[ -n "${EXPERT_IDS_FILE:-}${ROUTING_CALIBRATION_FILE:-}" && -z "$ROUTED_EXPERTS" ]]; then
+    echo "ERROR: EXPERT_IDS_FILE and ROUTING_CALIBRATION_FILE need ROUTED_EXPERTS." >&2
+    exit 1
+fi
 if [[ -n "$ROUTED_EXPERTS" ]]; then
-    cmd+=(--hf-overrides "{\"n_routed_experts\": ${ROUTED_EXPERTS}, \"num_checkpoint_experts\": ${CHECKPOINT_EXPERTS}}")
+    _overrides="\"n_routed_experts\": ${ROUTED_EXPERTS}, \"num_checkpoint_experts\": ${CHECKPOINT_EXPERTS}"
+    if [[ -n "${EXPERT_IDS_FILE:-}" ]]; then
+        _overrides+=", \"routed_expert_ids_file\": \"$(realpath "$EXPERT_IDS_FILE")\""
+    fi
+    if [[ -n "${ROUTING_CALIBRATION_FILE:-}" ]]; then
+        _overrides+=", \"routing_calibration_file\": \"$(realpath -m "$ROUTING_CALIBRATION_FILE")\""
+        cmd+=(--enforce-eager --disable-prefill-graph)
+    fi
+    cmd+=(--hf-overrides "{${_overrides}}")
 fi
 if [[ -n "$ENGRAM_HOST_TABLE" && "$ENGRAM_HOST_TABLE" != "0" ]]; then
     cmd+=(--engram-host-table --engram-host-table-layout "$ENGRAM_HOST_TABLE_LAYOUT")

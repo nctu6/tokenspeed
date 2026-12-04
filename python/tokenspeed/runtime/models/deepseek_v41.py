@@ -144,6 +144,7 @@ from tokenspeed.runtime.execution.context import (
     ForwardContext,
     report_collective_sizing,
 )
+from tokenspeed.runtime.execution.forward_step import get_is_capture_mode
 from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     V41RowPlan,
@@ -187,6 +188,11 @@ from tokenspeed.runtime.models.deepseek_v41_engram import (
     is_engram_embed_checkpoint_name,
     resolve_engram_host_alloc,
     resolve_engram_host_layout,
+)
+from tokenspeed.runtime.models.deepseek_v41_expert_calibration import (
+    HostRoutedExperts,
+    RoutingStatistics,
+    load_routed_expert_ids,
 )
 from tokenspeed.runtime.models.deepseek_v41_moe import DeepseekV4MoE
 from tokenspeed.runtime.models.deepseek_v41_vision import DeepseekV41Vision
@@ -1892,6 +1898,9 @@ class DeepseekV41MoE(DeepseekV4MoE):
             expert_config, mapping, quant_config, layer_index, prefix, aux_stream
         )
         self.gate.register_parameter("bias_vl", None)
+        # Set by routing calibration: every checkpoint expert of the layer,
+        # routed over and run from host memory (deepseek_v41_expert_calibration).
+        self.host_experts: HostRoutedExperts | None = None
         if padded:
             self.config = config
             self.n_shared_experts = config.n_shared_experts
@@ -1912,6 +1921,39 @@ class DeepseekV41MoE(DeepseekV4MoE):
 
     def _renormalize_routing_weights(self) -> bool:
         return self.config.norm_topk_prob and self.config.num_experts_per_tok > 1
+
+    def forward_normal(
+        self,
+        hidden_states: torch.Tensor,
+        image_mask: torch.Tensor | None,
+        num_global_tokens: int,
+        max_num_tokens_per_gpu: int,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        host = self.host_experts
+        if host is None:
+            return super().forward_normal(
+                hidden_states,
+                image_mask,
+                num_global_tokens,
+                max_num_tokens_per_gpu,
+                out,
+            )
+        # Calibration: route over every checkpoint expert with the layer's
+        # top-k, run the routed ones from host memory, add the shared expert.
+        # Both are this rank's partials, as on the served path.
+        if get_is_capture_mode():
+            raise RuntimeError("Routing calibration runs eager")
+        if hidden_states.shape[0] == 0:
+            return hidden_states if out is None else out.copy_(hidden_states)
+        logits, bias = host.routing_inputs(hidden_states, image_mask)
+        topk = self.topk(hidden_states, logits, routing_correction_bias=bias)
+        routed = host.forward(hidden_states, topk.topk_ids, topk.topk_weights)
+        shared = self._forward_shared_experts(hidden_states)
+        if shared is not None:
+            routed += shared.float()
+        result = routed.to(hidden_states.dtype)
+        return result if out is None else out.copy_(result)
 
     def _routing_inputs(self, hidden_states, image_mask):
         bias_vl = self.gate.bias_vl
@@ -3263,6 +3305,74 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     )
             self.vision_embedder = VisionEmbedder(encoder_mapping=mapping.vision)
             self.image_encoder = self.vision.embed_media
+        # Per layer, checkpoint expert id -> routed-expert slot, for a subset
+        # named by routed_expert_ids_file; None keeps the first experts.
+        self._expert_slots: list[dict[int, int]] | None = None
+        # Per layer, the checkpoint router rows the slots read.
+        self._router_rows: list[torch.Tensor] | None = None
+        self.routing_statistics: RoutingStatistics | None = None
+        if self.model is not None:
+            self._init_expert_subset(config.text_config)
+
+    def _init_expert_subset(self, config) -> None:
+        if config.routed_expert_ids_file is not None:
+            if config.num_checkpoint_experts is None:
+                raise ValueError("routed_expert_ids_file needs num_checkpoint_experts")
+            ids = load_routed_expert_ids(
+                config.routed_expert_ids_file,
+                num_layers=config.num_hidden_layers,
+                num_experts=config.n_routed_experts,
+                num_checkpoint_experts=config.num_checkpoint_experts,
+            )
+            self._expert_slots = [
+                {expert: slot for slot, expert in enumerate(layer)} for layer in ids
+            ]
+            # On the CPU with the checkpoint tensors, whatever device the
+            # model is built under.
+            self._router_rows = [torch.tensor(layer, device="cpu") for layer in ids]
+        if config.routing_calibration_file is None:
+            return
+        if config.num_checkpoint_experts is None:
+            raise ValueError("routing_calibration_file needs num_checkpoint_experts")
+        if not (
+            global_server_args_dict["enforce_eager"]
+            and global_server_args_dict["disable_prefill_graph"]
+        ):
+            raise ValueError(
+                "Routing calibration runs eager: pass --enforce-eager and "
+                "--disable-prefill-graph"
+            )
+        if self.mapping.moe.ep_size > 1 or get_moe_backend().is_mega_moe():
+            raise ValueError(
+                "Routing calibration runs the routed experts as MoE TP partials; "
+                "expert parallelism and MegaMoE are not supported"
+            )
+        device = torch.device("cuda", torch.cuda.current_device())
+        self.routing_statistics = RoutingStatistics(
+            config.routing_calibration_file,
+            config.num_hidden_layers,
+            config.num_checkpoint_experts,
+            device,
+        )
+        for index, layer in enumerate(self.model.layers):
+            layer.ffn.host_experts = HostRoutedExperts(
+                layer=index,
+                num_experts=config.num_checkpoint_experts,
+                hidden_size=config.hidden_size,
+                intermediate_size=config.moe_intermediate_size,
+                tp_rank=self.mapping.moe.tp_rank,
+                tp_size=self.mapping.moe.tp_size,
+                swiglu_limit=config.swiglu_limit,
+                statistics=self.routing_statistics,
+                last_layer=index == len(self.model.layers) - 1,
+                dumps=self.mapping.rank == 0,
+            )
+
+    def _expert_slot(self, layer: int, expert: int) -> int | None:
+        """The routed-expert slot of checkpoint expert ``expert``, None if left out."""
+        if self._expert_slots is not None:
+            return self._expert_slots[layer].get(expert)
+        return expert if expert < self.model.config.n_routed_experts else None
 
     def initialize_engram(self, tokenizer) -> None:
         if self.model is not None:
@@ -3325,12 +3435,14 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         )
 
     def _expert_subset(self) -> bool:
-        """Whether the model keeps only the checkpoint's first routed experts.
+        """Whether the model keeps a subset of the checkpoint's routed experts.
 
         ``num_checkpoint_experts`` (unset unless overridden) is the checkpoint's
         routed expert count when the model builds only ``n_routed_experts`` of
-        them: the router weights and biases keep their first rows, and the
-        other experts are never read.
+        them: the first ones, or per layer those ``routed_expert_ids_file``
+        names. The router weights and biases keep the rows of the kept
+        experts, and the other experts are never read, except by routing
+        calibration.
         """
         config = self.model.config
         if config.num_checkpoint_experts is None:
@@ -3345,10 +3457,16 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
     def _is_left_out_expert(self, name: str) -> bool:
         if not self._expert_subset():
             return False
-        match = re.match(r"layers\.\d+\.ffn\.experts\.(\d+)\.", name)
+        match = re.match(r"layers\.(\d+)\.ffn\.experts\.(\d+)\.", name)
+        if match is None or self.routing_statistics is not None:
+            # Calibration keeps every checkpoint expert on the host.
+            return False
         config = self.model.config
-        return match is not None and (
-            config.n_routed_experts <= int(match[1]) < config.num_checkpoint_experts
+        layer, expert = int(match[1]), int(match[2])
+        return (
+            layer < config.num_hidden_layers
+            and expert < config.num_checkpoint_experts
+            and self._expert_slot(layer, expert) is None
         )
 
     def resolve_lm_head(self, config, quant_config, prefix):
@@ -3620,9 +3738,10 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             if reason is not None:
                 skipped[reason] += 1
                 continue
-            if self._expert_subset() and re.fullmatch(
-                r"layers\.\d+\.ffn\.gate\.(weight|bias|bias_vl)", name
-            ):
+            router = re.fullmatch(
+                r"layers\.(\d+)\.ffn\.gate\.(weight|bias|bias_vl)", name
+            )
+            if self._expert_subset() and router:
                 # Router rows of the kept experts; the full-size check below
                 # still rejects a checkpoint with fewer experts.
                 if tensor.shape[0] != config.num_checkpoint_experts:
@@ -3630,16 +3749,29 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                         f"{raw_name}: expected {config.num_checkpoint_experts} "
                         f"expert rows, got {tensor.shape[0]}"
                     )
-                tensor = tensor[: config.n_routed_experts]
+                layer_id = int(router[1])
+                if layer_id < config.num_hidden_layers:
+                    host = self.model.layers[layer_id].ffn.host_experts
+                    if host is not None:
+                        host.store_router(
+                            router[2], tensor, torch.cuda.current_device()
+                        )
+                tensor = (
+                    tensor[: config.n_routed_experts]
+                    if self._router_rows is None
+                    else tensor[self._router_rows[layer_id]]
+                )
             expert = re.fullmatch(
                 r"layers\.(\d+)\.ffn\.experts\.(\d+)\.(w[123])\.(weight|scale)", name
             )
             if expert:
                 layer_id, expert_id = int(expert[1]), int(expert[2])
-                if (
-                    layer_id >= config.num_hidden_layers
-                    or expert_id >= config.n_routed_experts
-                ):
+                total = (
+                    config.n_routed_experts
+                    if config.num_checkpoint_experts is None
+                    else config.num_checkpoint_experts
+                )
+                if layer_id >= config.num_hidden_layers or expert_id >= total:
                     raise ValueError(f"Unexpected V4.1 expert tensor: {raw_name}")
                 n, k = (
                     (config.hidden_size, config.moe_intermediate_size)
@@ -3660,14 +3792,23 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
                     raise TypeError(
                         f"{raw_name}: expected packed FP4/E8M0, got {tensor.dtype}"
                     )
+                ffn = self.model.layers[layer_id].ffn
+                if ffn.host_experts is not None:
+                    ffn.host_experts.store(expert_id, expert[3], expert[4], tensor)
+                slot = self._expert_slot(layer_id, expert_id)
+                if slot is None:
+                    # Only calibration reads an expert the model leaves out.
+                    skipped["calibration_expert"] += 1
+                    continue
+                # Model parameters and targets count experts by slot.
+                name = f"layers.{layer_id}.ffn.experts.{slot}.{expert[3]}.{expert[4]}"
                 local_count = config.n_routed_experts // self.mapping.moe.ep_size
-                if expert_id // local_count != self.mapping.moe.ep_rank:
+                if slot // local_count != self.mapping.moe.ep_rank:
                     skipped["remote_expert"] += 1
                     continue
                 if name not in targets:
                     raise ValueError(f"Unexpected V4.1 expert tensor: {raw_name}")
                 tensor = tensor.view(torch.uint8)
-                ffn = self.model.layers[layer_id].ffn
                 if ffn.use_mega_moe:
                     extra = ffn.experts.intermediate_size - config.moe_intermediate_size
                     if extra:
@@ -3743,6 +3884,9 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             loaded.add(name)
         self._load_missing_engram_tables(loaded)
         missing = set(targets) - loaded
+        if self.routing_statistics is not None:
+            for layer in self.model.layers:
+                missing.update(layer.ffn.host_experts.missing())
         for key, pair in pending.items():
             if "weight" not in pair:
                 missing.add(key + ".weight")

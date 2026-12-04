@@ -46,6 +46,14 @@ class DeepseekV41TextConfig(PretrainedConfig):
         # run real weights on fewer GPUs; the router then picks among those).
         # None: the model has every checkpoint expert.
         self.num_checkpoint_experts: int | None = kwargs.get("num_checkpoint_experts")
+        # With num_checkpoint_experts: a JSON naming the checkpoint experts
+        # each layer keeps instead of its first ones, and a calibration output
+        # that runs every checkpoint expert from host memory to measure their
+        # use (deepseek_v41_expert_calibration).
+        self.routed_expert_ids_file: str | None = kwargs.get("routed_expert_ids_file")
+        self.routing_calibration_file: str | None = kwargs.get(
+            "routing_calibration_file"
+        )
         self.expert_dtype: str | None = kwargs.get("expert_dtype")
         # These are architectural facts, not V4 defaults: V4.1 has learned,
         # ungrouped routing in every layer and no hash-routed MoE layers.

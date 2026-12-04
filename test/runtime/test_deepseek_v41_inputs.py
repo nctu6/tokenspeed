@@ -1353,6 +1353,10 @@ def test_image_mask_survives_input_clamp(buffers, prefix, length, image_rows):
     # Exercise the real hook and scatter with small, pre-encoded image features.
     adapter = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
     nn.Module.__init__(adapter)
+    # Fields __init__ declares for expert subsets and calibration.
+    adapter._expert_slots = None
+    adapter._router_rows = None
+    adapter.routing_statistics = None
     adapter.config = SimpleNamespace(image_token_id=5)
     adapter.model = nn.Module()
     adapter.model.embed_tokens = nn.Embedding.from_pretrained(

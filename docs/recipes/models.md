@@ -1435,6 +1435,24 @@ checkpoint, but the same one on every kernel path), the other experts are not
 read, and every other tensor keeps the strict coverage check. A layer subset
 does not work: the FlatKV cache packing is fixed for the 40-layer layout.
 
+To keep the experts the model actually uses instead of the first ones, add
+`"routed_expert_ids_file": "<ids.json>"`, which names each layer's kept
+checkpoint experts. A calibration server writes the statistics to choose
+them: `"routing_calibration_file": "<stats.json>"` (with `--enforce-eager
+--disable-prefill-graph`, no expert parallelism or MegaMoE) keeps every
+checkpoint expert in pinned host memory, about 145 GB per rank at TP=2, and
+runs the routed ones from there. Routing and outputs are then the full
+model's, slowly, and rank 0 rewrites the per-layer, per-expert token counts
+and routing weights after each forward. Send a corpus with `max_tokens` 1, then
+`python -m tokenspeed.runtime.models.deepseek_v41_expert_calibration select
+<stats.json> 128 <ids.json>` keeps each layer's experts with the most routing
+weight. `scripts/deepseek-v4.1-flash-1017.sh` exposes both as
+`EXPERT_IDS_FILE` and `ROUTING_CALIBRATION_FILE`, and at 128 of 384 experts
+defaults to `scripts/deepseek-v4.1-flash-1017_experts128.json`: those experts
+carry 74% of the full model's routing weight on its calibration corpus, the
+first 128 carry 33%, and on held-out text the subset's greedy next token
+matches the full model's at 81% of positions (first 128: 65%).
+
 Add `--speculative-algorithm DSPARK` for same-checkpoint DSpark decoding.
 The draft seeds its context windows from the decoder's kept rows, and each
 draft stage attends its 128-row window plus the non-causal proposal block

@@ -151,6 +151,10 @@ def test_target_capture_is_mean_layer_input_after_engram(capture_mode):
 
     target = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
     nn.Module.__init__(target)
+    # Fields __init__ declares for expert subsets and calibration.
+    target._expert_slots = None
+    target._router_rows = None
+    target.routing_statistics = None
     target.model = DeepseekV41Model.__new__(DeepseekV41Model)
     nn.Module.__init__(target.model)
     target.model.config = SimpleNamespace(
@@ -212,6 +216,10 @@ def test_target_capture_is_mean_layer_input_after_engram(capture_mode):
 def test_target_capture_rejects_invalid_taps(layer_ids):
     target = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
     nn.Module.__init__(target)
+    # Fields __init__ declares for expert subsets and calibration.
+    target._expert_slots = None
+    target._router_rows = None
+    target.routing_statistics = None
     target.model = SimpleNamespace(config=SimpleNamespace(num_hidden_layers=40))
     target.set_dspark_layers_to_capture([37, 38, 39])
     with pytest.raises(ValueError, match="ordered target layer IDs"):

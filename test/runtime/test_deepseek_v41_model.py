@@ -181,6 +181,8 @@ def _config():
         topk_group=1,
         n_routed_experts=4,
         num_checkpoint_experts=None,
+        routed_expert_ids_file=None,
+        routing_calibration_file=None,
         n_shared_experts=1,
         num_experts_per_tok=2,
         moe_intermediate_size=128,
@@ -416,6 +418,10 @@ def test_lm_head_checkpoint_and_logits_follow_model_dtype(
     config = _config()
     adapter = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
     nn.Module.__init__(adapter)
+    # Fields __init__ declares for expert subsets and calibration.
+    adapter._expert_slots = None
+    adapter._router_rows = None
+    adapter.routing_statistics = None
     adapter.mapping = _mapping(rank, tp_size, world_size)
     adapter.encoder_only = False
     adapter.vision = None
@@ -482,6 +488,10 @@ def test_generation_token_blacklist_precedes_argmax(
     config.hidden_size = 1
     adapter = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
     nn.Module.__init__(adapter)
+    # Fields __init__ declares for expert subsets and calibration.
+    adapter._expert_slots = None
+    adapter._router_rows = None
+    adapter.routing_statistics = None
     adapter.mapping = _mapping(0, 1, 1)
     with torch.device("cpu"):
         adapter.lm_head = adapter.resolve_lm_head(
@@ -529,6 +539,10 @@ def test_generation_token_blacklist_uses_global_ids_on_vocab_shards(rank, monkey
     config.hidden_size = 1
     adapter = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
     nn.Module.__init__(adapter)
+    # Fields __init__ declares for expert subsets and calibration.
+    adapter._expert_slots = None
+    adapter._router_rows = None
+    adapter.routing_statistics = None
     adapter.mapping = _mapping(rank, 4, 4)
     with torch.device("cpu"):
         adapter.lm_head = adapter.resolve_lm_head(
@@ -2306,6 +2320,10 @@ def test_full_40_layer_backbone_engram_and_final_mix(monkeypatch):
         model.initialize_engram(_Tokenizer())
     adapter = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
     nn.Module.__init__(adapter)
+    # Fields __init__ declares for expert subsets and calibration.
+    adapter._expert_slots = None
+    adapter._router_rows = None
+    adapter.routing_statistics = None
     forwarded = adapter.prepare_model_kwargs(
         ctx, ids, {"engram_hash_ids": hashes, "engram_token_mask": mask}
     )
@@ -4489,6 +4507,129 @@ def test_expert_subset_keeps_the_strict_checkpoint_check(monkeypatch, tmp_path):
         model.checkpoint_weight_name_filter("layers.0.ffn.experts.0.w1.weight")
 
 
+def test_expert_subset_loads_the_experts_an_ids_file_names(monkeypatch, tmp_path):
+    """routed_expert_ids_file picks each layer's kept checkpoint experts: slot
+    i holds the i-th listed id, and the router keeps those rows in that order."""
+    config = _loader_config()
+    config.num_checkpoint_experts = 8
+    ids = [[1, 3, 5, 7], [0, 2, 4, 6], [7, 6, 5, 4]]
+    ids_file = tmp_path / "ids.json"
+    ids_file.write_text(
+        json.dumps({"num_checkpoint_experts": 8, "routed_expert_ids": ids})
+    )
+    config.routed_expert_ids_file = str(ids_file)
+    kept = [sorted(layer) for layer in ids]
+    with set_default_torch_dtype(torch.bfloat16):
+        model = _loader_model(monkeypatch, config, 1, "cpu")
+    weights = _expert_subset_checkpoint(config, 8)
+    for layer, layer_ids in enumerate(kept):
+        for expert in range(8):
+            name = f"layers.{layer}.ffn.experts.{expert}.w1.weight"
+            assert model.checkpoint_weight_name_filter(name) == (expert in layer_ids)
+    (tmp_path / "ckpt").mkdir()
+    rest = _bind_engram_tables(model, weights, tmp_path / "ckpt")
+    model.load_weights(rest.items())
+    assert model.checkpoint_load_report["skipped"]["left_out_expert"] == 3 * 4 * 3 * 2
+    for i, layer in enumerate(model.model.layers):
+        rows = torch.tensor(kept[i])
+        torch.testing.assert_close(
+            layer.ffn.gate.weight, weights[f"layers.{i}.ffn.gate.weight"][rows]
+        )
+        torch.testing.assert_close(
+            layer.ffn.gate.e_score_correction_bias,
+            weights[f"layers.{i}.ffn.gate.bias"][rows],
+        )
+        # EP rank 1 of 4 holds slot 1, the layer's second kept expert.
+        expert = weights[f"layers.{i}.ffn.experts.{kept[i][1]}.w2.weight"]
+        expert = expert.view(torch.uint8)
+        torch.testing.assert_close(
+            layer.ffn.experts.w2_weight[0][:, : expert.shape[1]], expert, rtol=0, atol=0
+        )
+
+
+def _calibration_model(monkeypatch, config, rank):
+    """A MoE-TP-2 model (calibration refuses expert parallelism)."""
+    mapping = v41.Mapping(
+        rank=rank,
+        world_size=2,
+        attn_tp_size=2,
+        attn_dp_size=1,
+        dense_tp_size=2,
+        dense_dp_size=1,
+        moe_tp_size=2,
+        moe_ep_size=1,
+        moe_dp_size=1,
+        vision_tp_size=2,
+        vision_dp_size=1,
+        linear_attn_tp_size=2,
+        pp_size=1,
+        pp_layer_partition=None,
+        nprocs_per_node=2,
+        nnodes=1,
+        base_gpu_id=0,
+        gpu_id_step=1,
+    )
+    _mock_loader_hardware(monkeypatch, mapping)
+    monkeypatch.setattr(v41, "get_moe_backend", lambda: MoeBackend.MARLIN)
+    monkeypatch.setitem(global_server_args_dict, "enforce_eager", True)
+    monkeypatch.setitem(global_server_args_dict, "disable_prefill_graph", True)
+    with set_default_torch_dtype(torch.bfloat16), torch.device("cpu"):
+        return DeepseekV41ForCausalLM(
+            SimpleNamespace(text_config=config),
+            mapping,
+            _quant(),
+            is_multimodal_active=False,
+            mm_attention_backend=None,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pinned host experts")
+def test_calibration_keeps_every_checkpoint_expert_on_the_host(monkeypatch, tmp_path):
+    """Calibration reads the experts the model leaves out too: every one keeps
+    this rank's slice of its intermediate dimension in host memory, and the
+    layer keeps the whole checkpoint router."""
+    config = _loader_config()
+    config.num_checkpoint_experts = 8
+    config.routing_calibration_file = str(tmp_path / "stats.json")
+    model = _calibration_model(monkeypatch, config, 1)
+    assert model.checkpoint_weight_name_filter("layers.0.ffn.experts.7.w1.weight")
+    weights = _expert_subset_checkpoint(config, 8)
+    (tmp_path / "ckpt").mkdir()
+    rest = _bind_engram_tables(model, weights, tmp_path / "ckpt")
+    model.load_weights(rest.items())
+    report = model.checkpoint_load_report["skipped"]
+    assert report["calibration_expert"] == 3 * 4 * 3 * 2
+    assert "left_out_expert" not in report
+    local = config.moe_intermediate_size // 2
+    for i, layer in enumerate(model.model.layers):
+        host = layer.ffn.host_experts
+        torch.testing.assert_close(
+            host.gate_weight.cpu(), weights[f"layers.{i}.ffn.gate.weight"].float()
+        )
+        torch.testing.assert_close(
+            host.bias.cpu(), weights[f"layers.{i}.ffn.gate.bias"]
+        )
+        assert layer.ffn.gate.weight.shape[0] == 4
+        for expert in (0, 7):
+            prefix = f"layers.{i}.ffn.experts.{expert}"
+            w1 = weights[f"{prefix}.w1.weight"].view(torch.uint8)
+            w3 = weights[f"{prefix}.w3.weight"].view(torch.uint8)
+            w2 = weights[f"{prefix}.w2.scale"].view(torch.uint8)
+            assert torch.equal(host.w13[expert, :local], w1[local:])
+            assert torch.equal(host.w13[expert, local:], w3[local:])
+            assert torch.equal(host.w2_scale[expert], w2[:, local // 32 :])
+
+
+def test_calibration_refuses_graphs(monkeypatch, tmp_path):
+    config = _loader_config()
+    config.num_checkpoint_experts = 8
+    config.routing_calibration_file = str(tmp_path / "stats.json")
+    monkeypatch.setitem(global_server_args_dict, "enforce_eager", False)
+    monkeypatch.setitem(global_server_args_dict, "disable_prefill_graph", True)
+    with pytest.raises(ValueError, match="--enforce-eager"):
+        _loader_model(monkeypatch, config, 0, "cpu")
+
+
 def test_load_weights_rejects_engram_embed_in_iterator(monkeypatch):
     config = _loader_config()
     model = _loader_model(monkeypatch, config, 0, "cpu")
@@ -4621,6 +4762,7 @@ def test_routing_matches_reference_bias_and_normalization(topk, vision, with_ima
     image_mask = torch.tensor([False, True]) if with_images else None
     moe = v41.DeepseekV41MoE.__new__(v41.DeepseekV41MoE)
     nn.Module.__init__(moe)
+    moe.host_experts = None
     moe.config = SimpleNamespace(num_experts_per_tok=topk, norm_topk_prob=True)
     moe.gate = SimpleNamespace(
         weight=torch.eye(4), e_score_correction_bias=bias, bias_vl=bias_vl

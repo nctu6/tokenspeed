@@ -325,6 +325,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         # the target's router rows only; the draft stages hold all of their own
         # dspark_n_routed_experts experts.
         draft.num_checkpoint_experts = None
+        draft.routed_expert_ids_file = None
+        draft.routing_calibration_file = None
         draft.num_experts_per_tok = config.dspark_num_experts_per_tok
 
         draft.engram_layer_ids = []
