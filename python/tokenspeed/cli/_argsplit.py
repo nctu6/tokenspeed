@@ -80,6 +80,8 @@ _ENGINE_MULTI_VALUE_FLAGS = {
     "--prefill-graph-capture-token-sizes",
     "--prefill-graph-capture-batch-sizes",
     "--served-model-name",
+    # NAME=PATH per LoRA adapter.
+    "--lora-modules",
 }
 
 

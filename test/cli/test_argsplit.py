@@ -135,6 +135,19 @@ def test_multi_value_capture_sizes_route_to_engine():
         assert r.gateway == []
 
 
+def test_every_lora_module_routes_to_engine():
+    r = _split(["--enable-lora", "--lora-modules", "a=/x", "b=/y", "--max-loras", "2"])
+    assert r.engine == [
+        "--enable-lora",
+        "--lora-modules",
+        "a=/x",
+        "b=/y",
+        "--max-loras",
+        "2",
+    ]
+    assert r.gateway == []
+
+
 def test_unknown_flag_falls_through_to_gateway():
     """smg's clap is the final authority on these."""
     r = _split(["--policy", "cache_aware"])
