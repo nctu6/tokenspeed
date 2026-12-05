@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+#
+# deepseek-v4.1-flash-1017-h200.sh -- serve DeepSeek-V4.1-Flash-1017 on H200 (sm90, TP=4)
+# =============================================================================
+#
+# Dedicated Hopper (sm90) launcher for the DeepSeek-V4.1-Flash-1017 checkpoint
+# on an 8x H200 node. Same knobs and structure as
+# scripts/deepseek-v4.1-flash-1017.sh, but every sm90 choice is fixed here and
+# the script exits when the first GPU is not sm90, instead of resolving
+# defaults by arch. The shared script is unchanged for the other platforms.
+#
+# Fixed sm90 choices (overridable only where a variable is listed below):
+#   - Attention/cache: the engine's sm90 path (FlashMLA, `v4` cache format);
+#     nothing to select here.
+#   - Dense projections: BF16 weights widened from the checkpoint (sm90 has no
+#     32-wide FP8 block GEMM); nothing to select here.
+#   - MoE: --moe-backend marlin, plain TP (no expert parallel). `auto` would
+#     resolve to FlashInfer CUTLASS mixed-input on Hopper (see
+#     docs/recipes/models.md "DeepSeek V4.1-Flash"); try MOE_BACKEND=auto to
+#     compare it.
+#   - Engram tables (~203 GB FP8): host memory (--engram-host-table). Sharded on
+#     GPU they add ~51 GB/GPU at TP=4 on top of ~77 GB/GPU of weights that cannot
+#     be offloaded, which leaves no KV budget on 141 GB cards.
+#   - TP must be 4 or 8 and match the CUDA_DEVICES count. TP=2 needs ~154 GB/GPU
+#     for the non-offloadable weights and cannot fit an H200.
+#
+# Host environment (not a TokenSpeed gate): the AWS OFI NCCL plugin
+# (libnccl-net.so, on the system loader path of AWS images) is mapped next to
+# torch's libnccl.so.2 at NCCL init, and deep_ep's import-time check aborts on
+# any two libnccl* mappings ("Duplicate NCCL runtime"). A single node needs no
+# network plugin, so NCCL_NET_PLUGIN=none keeps it out and deep_ep's check
+# (including its NCCL version comparison) stays on. Do not use
+# EP_SUPPRESS_NCCL_CHECK=1: it disables that whole check.
+#
+# Env vars (defaults in parentheses):
+#   MODEL_PATH           (/workspace/models/unieai/DeepSeek-V4.1-Flash-1017-rft1)
+#                        must be an existing directory.
+#   SERVED_MODEL_NAME    (test) SPACE-separated for several names.
+#   HOST_PORT            (8977) the script exits if it is in use.
+#   CUDA_DEVICES         (0,1,2,3)
+#   TENSOR_PARALLEL_SIZE (4) must match the CUDA_DEVICES count; 4 or 8.
+#   MOE_BACKEND          (marlin) any --moe-backend value. mega_moe is not
+#                        available on sm90.
+#   ENABLE_DSPARK        (1) --speculative-algorithm DSPARK; 0 to disable.
+#   ENABLE_PREFIX_CACHING (1) 0 passes --disable-prefix-caching.
+#   ENABLE_KVSTORE       (0) 0 passes --disable-kvstore.
+#   DTYPE                (bfloat16)
+#   MAX_MODEL_LEN        (32768)
+#   MAX_TOTAL_TOKENS     (262144)
+#   MAX_NUM_SEQS         (32)
+#   CHUNKED_PREFILL_SIZE (8192)
+#   MAX_CUDAGRAPH_CAPTURE_SIZE (32)
+#   GPU_MEMORY_UTILIZATION (empty: engine default)
+#   REASONING_PARSER     (deepseek_v41) empty to omit.
+#   TOOL_CALL_PARSER     (deepseek_v41) empty to omit.
+#   ENGRAM_HOST_TABLE    (1) 0 keeps the Engram tables on the GPUs.
+#   ENGRAM_HOST_TABLE_LAYOUT (sharded) auto|shared|sharded.
+#   LANGUAGE_MODEL_ONLY  (empty = multimodal) 1 adds --language-model-only.
+#   NCCL_NET_PLUGIN      (none) see above.
+#   VENV_DIR             (./.venv)
+#   EXTRA_SERVE_ARGS     extra serve args (space-separated), appended verbatim,
+#                        e.g. EXTRA_SERVE_ARGS="--allow-reload-forward" to apply
+#                        forward/kernel edits with `ts reload-forward`.
+#
+# Usage:
+#   ./scripts/deepseek-v4.1-flash-1017-h200.sh
+#   EXTRA_SERVE_ARGS=--allow-reload-forward ./scripts/deepseek-v4.1-flash-1017-h200.sh
+#   ENABLE_DSPARK=0 ./scripts/deepseek-v4.1-flash-1017-h200.sh
+#   MOE_BACKEND=auto ./scripts/deepseek-v4.1-flash-1017-h200.sh
+set -euo pipefail
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+# scripts/ lives one level below the repo root; keep .venv at REPO_ROOT.
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd)"
+cd "$REPO_ROOT"
+# Scratch files (JIT caches, logs) stay inside the repo.
+export TMPDIR="${TMPDIR:-$REPO_ROOT/tmp}"
+mkdir -p "$TMPDIR"
+
+MODEL_PATH="${MODEL_PATH:-/workspace/models/unieai/DeepSeek-V4.1-Flash-1017-rft1}"
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-test}"
+HOST_PORT="${HOST_PORT:-8977}"
+CUDA_DEVICES="${CUDA_DEVICES:-0,1,2,3}"
+TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-4}"
+MOE_BACKEND="${MOE_BACKEND:-marlin}"
+ENABLE_DSPARK="${ENABLE_DSPARK:-1}"
+ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
+ENABLE_KVSTORE="${ENABLE_KVSTORE:-0}"
+DTYPE="${DTYPE:-bfloat16}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
+MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-262144}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-32}"
+CHUNKED_PREFILL_SIZE="${CHUNKED_PREFILL_SIZE:-8192}"
+MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-32}"
+GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-}"
+REASONING_PARSER="${REASONING_PARSER-deepseek_v41}"
+TOOL_CALL_PARSER="${TOOL_CALL_PARSER-deepseek_v41}"
+ENGRAM_HOST_TABLE="${ENGRAM_HOST_TABLE-1}"
+ENGRAM_HOST_TABLE_LAYOUT="${ENGRAM_HOST_TABLE_LAYOUT:-sharded}"
+LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY-}"
+VENV_DIR="${VENV_DIR:-$REPO_ROOT/.venv}"
+
+if [[ ! -d "$MODEL_PATH" ]]; then
+    echo "ERROR: MODEL_PATH='$MODEL_PATH' is not a directory. Set MODEL_PATH to the checkpoint." >&2
+    exit 1
+fi
+# Fail fast when HOST_PORT is taken (another server, possibly another user's).
+if (exec 3<>"/dev/tcp/127.0.0.1/${HOST_PORT}") 2>/dev/null; then
+    echo "ERROR: port ${HOST_PORT} is already in use. Set HOST_PORT to a free port, e.g. HOST_PORT=18778 $0" >&2
+    exit 1
+fi
+if [[ "${TENSOR_PARALLEL_SIZE}" != "4" && "${TENSOR_PARALLEL_SIZE}" != "8" ]]; then
+    echo "ERROR: TENSOR_PARALLEL_SIZE='${TENSOR_PARALLEL_SIZE}' must be 4 or 8 (TP=2 cannot hold the weights on 141 GB GPUs)." >&2
+    exit 1
+fi
+_NDEV="$(awk -F',' '{print NF}' <<<"$CUDA_DEVICES")"
+if [[ "${_NDEV}" -ne "${TENSOR_PARALLEL_SIZE}" ]]; then
+    echo "ERROR: CUDA_DEVICES='$CUDA_DEVICES' has ${_NDEV} device(s) but TENSOR_PARALLEL_SIZE=${TENSOR_PARALLEL_SIZE}." >&2
+    exit 1
+fi
+for _flag in ENABLE_DSPARK ENABLE_PREFIX_CACHING ENABLE_KVSTORE; do
+    if [[ "${!_flag}" != "0" && "${!_flag}" != "1" ]]; then
+        echo "ERROR: ${_flag} must be 0 or 1." >&2
+        exit 1
+    fi
+done
+# This launcher is sm90 only: refuse any other GPU instead of picking defaults.
+_FIRST_DEVICE="$(echo "${CUDA_DEVICES%%,*}" | tr -d '[:space:]')"
+_CUDA_CAP="$(nvidia-smi --id="$_FIRST_DEVICE" --query-gpu=compute_cap --format=csv,noheader,nounits \
+    | head -1 | tr -d '[:space:]')"
+if [[ "$_CUDA_CAP" != "9.0" ]]; then
+    echo "ERROR: GPU ${_FIRST_DEVICE} has compute capability '${_CUDA_CAP}', expected 9.0 (sm90). Use scripts/deepseek-v4.1-flash-1017.sh for other GPUs." >&2
+    exit 1
+fi
+
+export CUDA_VISIBLE_DEVICES="$CUDA_DEVICES"
+export FLASHINFER_DISABLE_VERSION_CHECK=1
+export HUGGING_FACE_HUB_TOKEN="${HUGGING_FACE_HUB_TOKEN:-}"
+# Keep the AWS OFI NCCL plugin out of the process; see the header.
+export NCCL_NET_PLUGIN="${NCCL_NET_PLUGIN:-none}"
+
+if [[ -f "$VENV_DIR/bin/activate" ]]; then
+    # shellcheck disable=SC1091
+    source "$VENV_DIR/bin/activate"
+else
+    echo "ERROR: no venv at $VENV_DIR. Run ./scripts/install.sh (it builds sm90 kernels) or set VENV_DIR." >&2
+    exit 1
+fi
+
+echo "[deepseek-v4.1-flash-1017-h200] arch=sm90 CUDA_DEVICES=${CUDA_DEVICES} TP=${TENSOR_PARALLEL_SIZE} moe_backend=${MOE_BACKEND} dspark=${ENABLE_DSPARK} kvstore=${ENABLE_KVSTORE} prefix_caching=${ENABLE_PREFIX_CACHING} MAX_MODEL_LEN=${MAX_MODEL_LEN} MAX_TOTAL_TOKENS=${MAX_TOTAL_TOKENS} MAX_NUM_SEQS=${MAX_NUM_SEQS} cudagraph_cap=${MAX_CUDAGRAPH_CAPTURE_SIZE} gpu_mem_util=${GPU_MEMORY_UTILIZATION:-engine_default} engram_host_table=${ENGRAM_HOST_TABLE:-off} lm_only=${LANGUAGE_MODEL_ONLY:-off} NCCL_NET_PLUGIN=${NCCL_NET_PLUGIN} port=${HOST_PORT} model=${MODEL_PATH}" >&2
+
+# --served-model-name is nargs="+": SPACE-separated names, each its own argv item.
+# shellcheck disable=SC2206
+_served_names=($SERVED_MODEL_NAME)
+cmd=(
+    tokenspeed serve "$MODEL_PATH"
+    --served-model-name "${_served_names[@]}"
+    --host 0.0.0.0
+    --port "$HOST_PORT"
+    --trust-remote-code
+    --tensor-parallel-size "$TENSOR_PARALLEL_SIZE"
+    --dtype "$DTYPE"
+    --max-model-len "$MAX_MODEL_LEN"
+    --max-total-tokens "$MAX_TOTAL_TOKENS"
+    --max-num-seqs "$MAX_NUM_SEQS"
+    --chunked-prefill-size "$CHUNKED_PREFILL_SIZE"
+    --max-cudagraph-capture-size "$MAX_CUDAGRAPH_CAPTURE_SIZE"
+    --moe-backend "$MOE_BACKEND"
+)
+if [[ "$ENABLE_PREFIX_CACHING" == "1" ]]; then
+    cmd+=(--enable-prefix-caching)
+else
+    cmd+=(--disable-prefix-caching)
+fi
+if [[ "$ENABLE_KVSTORE" == "0" ]]; then
+    cmd+=(--disable-kvstore)
+fi
+if [[ -n "$ENGRAM_HOST_TABLE" && "$ENGRAM_HOST_TABLE" != "0" ]]; then
+    cmd+=(--engram-host-table --engram-host-table-layout "$ENGRAM_HOST_TABLE_LAYOUT")
+fi
+if [[ -n "$LANGUAGE_MODEL_ONLY" && "$LANGUAGE_MODEL_ONLY" != "0" ]]; then
+    cmd+=(--language-model-only)
+fi
+if [[ "$ENABLE_DSPARK" == "1" ]]; then
+    # Same-checkpoint draft; the block width comes from the checkpoint.
+    cmd+=(--speculative-algorithm DSPARK)
+fi
+if [[ -n "$GPU_MEMORY_UTILIZATION" ]]; then
+    cmd+=(--gpu-memory-utilization "$GPU_MEMORY_UTILIZATION")
+fi
+if [[ -n "$REASONING_PARSER" ]]; then
+    cmd+=(--reasoning-parser "$REASONING_PARSER")
+fi
+if [[ -n "$TOOL_CALL_PARSER" ]]; then
+    cmd+=(--tool-call-parser "$TOOL_CALL_PARSER")
+fi
+# Extra serve args (space-separated), e.g. EXTRA_SERVE_ARGS="--allow-reload-forward".
+if [[ -n "${EXTRA_SERVE_ARGS:-}" ]]; then
+    # shellcheck disable=SC2206
+    _extra=($EXTRA_SERVE_ARGS)
+    cmd+=("${_extra[@]}")
+fi
+exec "${cmd[@]}"

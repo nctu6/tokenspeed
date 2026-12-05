@@ -31,6 +31,12 @@ register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 import pytest  # noqa: E402
 from tokenspeed_kernel.ops.moe import MEGA_MOE_AUTO_FEATURE  # noqa: E402
+from tokenspeed_kernel.platform import (  # noqa: E402
+    ArchVersion,
+    Platform,
+    PlatformInfo,
+    _get_cuda_sm_features,
+)
 from tokenspeed_kernel.registry import KernelRegistry  # noqa: E402
 from transformers import PretrainedConfig  # noqa: E402
 
@@ -134,3 +140,41 @@ def test_a_config_without_a_routed_expert_count_stays_on_auto(
     config = _config()
     del config.n_routed_experts
     assert _resolve(_args(), config) is None
+
+
+def _nvidia(major: int, minor: int) -> PlatformInfo:
+    version = ArchVersion(major, minor)
+    return PlatformInfo(
+        vendor="nvidia",
+        arch_version=version,
+        device_name=f"sm{major}{minor}",
+        device_count=8,
+        total_memory=1 << 37,
+        memory_bandwidth=1.0,
+        sm_count=100,
+        max_threads_per_sm=2048,
+        max_shared_memory_per_sm=1 << 16,
+        sm_features=_get_cuda_sm_features(version),
+        runtime_features=frozenset({"runtime:cuda_graph"}),
+    )
+
+
+@pytest.mark.parametrize("tp", [2, 4, 8])
+@pytest.mark.parametrize("ep", [False, True], ids=["tp", "ep"])
+@pytest.mark.parametrize(
+    "arch", [(8, 0), (9, 0), (10, 0), (10, 3), (12, 0)], ids=lambda a: f"sm{a[0]}{a[1]}"
+)
+def test_default_per_arch_is_unchanged(monkeypatch, arch, ep, tp) -> None:
+    """Baseline before the sm90 work: ``auto`` stays ``auto`` (Marlin) on sm80,
+    sm90, sm100 and sm103, and sm120 follows the leaf's declared feature,
+    for every TP and EP launch of the verified layout."""
+    import tokenspeed_kernel.ops.moe  # noqa: F401  (registers the leaves)
+
+    monkeypatch.setattr(Platform, "_instance", _nvidia(*arch))
+    expected = None
+    if arch == (12, 0):
+        spec = KernelRegistry.get().get_by_name(_LEAF)
+        if spec is not None and MEGA_MOE_AUTO_FEATURE in spec.features:
+            expected = "mega_moe"
+    args = _args(world_size=tp, attn_tp_size=tp, **({"ep_size": tp} if ep else {}))
+    assert _resolve(args) == expected

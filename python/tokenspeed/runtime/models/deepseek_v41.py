@@ -3271,6 +3271,9 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
 
     model_cls = DeepseekV41Model
     logits_processor_cls = _DeepseekV41LogitsProcessor
+    # Overlay checkpoints (BF16 overrides of FP8 tensors) are resolved by the
+    # safetensors index: one file per tensor, unindexed tensors skipped.
+    checkpoint_tensors_from_index = True
 
     def __init__(
         self,

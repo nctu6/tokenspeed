@@ -281,3 +281,146 @@ def test_mixed_rounds_default_on_with_mtp(tmp_path, script, devices):
         args = run(EXTRA_SERVE_ARGS=extra)
         assert args.count("--mixed-prefill-token-budget") == extra.count("budget")
         assert "--enable-mixed-batch" not in args
+
+
+SCRIPT_V41_FLASH = SCRIPTS / "deepseek-v4.1-flash-1017.sh"
+
+
+def _v41_flash_argv(
+    tmp_path: pathlib.Path, arch: str, gpu_mem_mib: int, **env: str
+) -> list[str]:
+    """The ``tokenspeed serve`` argv the shared V4.1-Flash script builds.
+
+    The script runs for real. ``tokenspeed`` prints its arguments one per line,
+    and ``nvidia-smi`` (the script reads the GPU memory from it) reports
+    ``gpu_mem_mib``. ``arch`` goes in through ``TOKENSPEED_CUDA_ARCH``.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in {
+        "tokenspeed": 'printf "%s\\n" "$@"',
+        "nvidia-smi": f"echo {gpu_mem_mib}",
+    }.items():
+        exe = bin_dir / name
+        exe.write_text(f"#!/usr/bin/env bash\n{body}\n")
+        exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+    run_env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "VENV_DIR": str(tmp_path / "no-venv"),
+        "MODEL_PATH": "ckpt",
+        "HOST_PORT": "1",
+        "TOKENSPEED_CUDA_ARCH": arch,
+        **env,
+    }
+    out = subprocess.run(
+        ["bash", str(SCRIPT_V41_FLASH)],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return out.stdout.splitlines()
+
+
+def _v41_flash_expected(
+    tp: int,
+    *,
+    cudagraph_cap: str | None,
+    engram: bool,
+    moe: str | None,
+    expert_parallel: bool,
+    experts128: bool,
+) -> list[str]:
+    argv = [
+        "serve", "ckpt",
+        "--served-model-name", "test",
+        "--host", "0.0.0.0",
+        "--port", "1",
+        "--trust-remote-code",
+        "--tensor-parallel-size", str(tp),
+        "--dtype", "bfloat16",
+        "--max-model-len", "32768",
+        "--max-total-tokens", "262144",
+        "--max-num-seqs", "32",
+        "--chunked-prefill-size", "8192",
+        "--enable-prefix-caching",
+    ]  # fmt: skip
+    if cudagraph_cap:
+        argv += ["--max-cudagraph-capture-size", cudagraph_cap]
+    argv.append("--disable-kvstore")
+    if experts128:
+        experts = SCRIPTS / "deepseek-v4.1-flash-1017_experts128.json"
+        argv += [
+            "--hf-overrides",
+            '{"n_routed_experts": 128, "num_checkpoint_experts": 384, '
+            f'"routed_expert_ids_file": "{experts.resolve()}"}}',
+        ]
+    if engram:
+        argv += ["--engram-host-table", "--engram-host-table-layout", "sharded"]
+    if moe:
+        argv += ["--moe-backend", moe]
+    if expert_parallel:
+        argv.append("--enable-expert-parallel")
+    argv += [
+        "--speculative-algorithm", "DSPARK",
+        "--reasoning-parser", "deepseek_v41",
+        "--tool-call-parser", "deepseek_v41",
+    ]  # fmt: skip
+    return argv
+
+
+# Baseline of the shared script's argv for every platform except Hopper, which
+# has its own launcher: (arch, GPU MiB, env, expected). A TP=2 launch on a
+# 96 GiB SM12x card serves 128 of 384 routed experts.
+V41_FLASH_CASES = [
+    pytest.param(
+        "sm120", 97887, {},
+        dict(tp=2, cudagraph_cap=None, engram=True, moe=None,
+             expert_parallel=False, experts128=True),
+        id="sm120-default",
+    ),
+    pytest.param(
+        "sm121", 97887, {},
+        dict(tp=2, cudagraph_cap=None, engram=True, moe=None,
+             expert_parallel=False, experts128=True),
+        id="sm121-default",
+    ),
+    pytest.param(
+        "sm120", 97887, {"CUDA_DEVICES": "0,1,2,3"},
+        dict(tp=4, cudagraph_cap=None, engram=True, moe=None,
+             expert_parallel=False, experts128=False),
+        id="sm120-tp4",
+    ),
+    pytest.param(
+        "sm120", 97887, {"TENSOR_PARALLEL_SIZE": "4", "CUDA_DEVICES": "4,5,6,7"},
+        dict(tp=4, cudagraph_cap=None, engram=True, moe=None,
+             expert_parallel=False, experts128=False),
+        id="sm120-tp4-other-devices",
+    ),
+    pytest.param(
+        "sm100", 183359, {},
+        dict(tp=4, cudagraph_cap="32", engram=False, moe="mega_moe",
+             expert_parallel=True, experts128=False),
+        id="sm100-default",
+    ),
+    pytest.param(
+        "sm103", 183359, {"CUDA_DEVICES": "0,1"},
+        dict(tp=2, cudagraph_cap="32", engram=False, moe="mega_moe",
+             expert_parallel=True, experts128=False),
+        id="sm103-tp2",
+    ),
+    pytest.param(
+        "sm100", 183359, {"MOE_BACKEND": "marlin", "CUDA_DEVICES": "2,3,4,5"},
+        dict(tp=4, cudagraph_cap="32", engram=False, moe="marlin",
+             expert_parallel=False, experts128=False),
+        id="sm100-marlin",
+    ),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("arch, gpu_mem_mib, env, expected", V41_FLASH_CASES)
+def test_shared_v41_flash_script_argv_is_unchanged(
+    tmp_path, arch, gpu_mem_mib, env, expected
+):
+    argv = _v41_flash_argv(tmp_path, arch, gpu_mem_mib, **env)
+    assert argv == _v41_flash_expected(**expected)

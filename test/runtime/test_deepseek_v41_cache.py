@@ -29,7 +29,13 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.ops.attention.dsv41 import _metadata as dsv41_metadata
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    Platform,
+    PlatformInfo,
+    _get_cuda_sm_features,
+    current_platform,
+)
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
@@ -4989,3 +4995,64 @@ def test_flash_cache_is_one_copy_for_every_attention_tp_rank():
     # Latent FlatKV, compressor/indexer and DSpark rows carry no head axis,
     # so L3 may keep one copy per page for the whole attention-TP group.
     assert _recipe("cpu").setup().kv_identical_across_attn_tp is True
+
+
+@pytest.mark.parametrize(
+    "arch, expected",
+    [
+        ((8, 0), "v41"),
+        ((9, 0), "v4"),
+        ((10, 0), "v41"),
+        ((10, 3), "v41"),
+        ((12, 0), "v41"),
+    ],
+    ids=["sm80", "sm90", "sm100", "sm103", "sm120"],
+)
+def test_cache_format_follows_the_platform(monkeypatch, arch, expected):
+    """Hopper stores the V4 rows its FlashMLA reads; everything else stores V4.1."""
+    version = ArchVersion(*arch)
+    monkeypatch.setattr(
+        Platform,
+        "_instance",
+        PlatformInfo(
+            vendor="nvidia",
+            arch_version=version,
+            device_name=f"sm{arch[0]}{arch[1]}",
+            device_count=8,
+            total_memory=1 << 37,
+            memory_bandwidth=1.0,
+            sm_count=100,
+            max_threads_per_sm=2048,
+            max_shared_memory_per_sm=1 << 16,
+            sm_features=_get_cuda_sm_features(version),
+        ),
+    )
+    hf = _recipe("cpu").model_config.hf_config
+    hf.candidate_topk_blocks, hf.candidate_block_size, hf.index_topk = 2, 8, 4
+    args = ServerArgs(
+        model="x",
+        device="cpu",
+        attn_tp_size=1,
+        deepseek_v41_attention_query_swa_min_tokens=4096,
+        deepseek_v41_attention_query_min_tokens=1024,
+        deepseek_v41_attention_query_parallel_size=1,
+        deepseek_v41_indexer_query_parallel_size=1,
+        data_parallel_size=2,
+        max_num_seqs=4,
+        chunked_prefill_size=3,
+        max_total_tokens=1024,
+        kv_cache_quant_method="none",
+        disaggregation_mode="null",
+        disaggregation_layerwise_interval=1,
+        pipeline_parallel_size=1,
+    )
+    args.mapping.rank = 0
+    model = SimpleNamespace(
+        hf_config=hf,
+        num_attention_layers=40,
+        num_attention_heads=2,
+        dtype=torch.bfloat16,
+        context_len=512,
+    )
+    config = DeepseekV41Config.generate(args, model, False)
+    assert config.component(DeepseekV41Config).cache_format == expected

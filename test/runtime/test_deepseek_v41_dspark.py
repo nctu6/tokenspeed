@@ -302,6 +302,26 @@ def test_draft_loads_all_its_experts_under_a_target_expert_subset(
     assert model.checkpoint_load_report["loaded"] > 0
 
 
+def test_draft_stays_fp8_when_the_checkpoint_ignores_target_layers(monkeypatch):
+    # A checkpoint whose ignored_layers keep the target's ``model.layers.N``
+    # projections BF16 still stores the ``mtp.N`` tensors as FP8 with scales,
+    # so the draft's same-named stage modules must not be built BF16.
+    config = _draft_config()
+    quant = _quant()
+    quant.ignored_layers = [
+        r"re:^model\.layers\.\d+\.attn\.(wq_a_wkv|wq_b|wo_b)$",
+        r"re:^model\.layers\.\d+\.ffn\.shared_experts\.(gate_up_proj|down_proj)$",
+    ]
+    _loader_model(monkeypatch, config, 0, "cpu")
+    model = DeepseekV41ForCausalLMDSpark(
+        SimpleNamespace(text_config=config), _mapping(0, 4, 4), quant
+    )
+    assert model.model.layers[0].attn.wq_a_wkv.weight_scale_inv is not None
+    model.load_weights(_draft_checkpoint(model.model).items())
+    assert model.checkpoint_load_report["loaded"] > 0
+    assert quant.ignored_layers, "the target's quantization config is untouched"
+
+
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
 def test_draft_checkpoint_strict_shards(monkeypatch, rank):
     config = _draft_config()

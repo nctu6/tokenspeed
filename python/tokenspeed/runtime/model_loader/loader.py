@@ -65,7 +65,9 @@ from tokenspeed.runtime.model_loader.weight_utils import (
     non_unit_kv_scale_message,
     np_cache_weights_iterator,
     pt_weights_iterator,
+    read_safetensors_index_tensor_files,
     safetensors_filtered_weights_iterator,
+    safetensors_indexed_weights_iterator,
     safetensors_tensor_shapes,
     safetensors_weights_iterator,
     split_kv_cache_scales,
@@ -196,6 +198,20 @@ class CheckpointFileSelection(Protocol):
 
 
 @runtime_checkable
+class CheckpointIndexedTensors(Protocol):
+    """A model whose checkpoint is an overlay the safetensors index resolves.
+
+    The index names one file per tensor, and a tensor may also sit in other
+    files (an original and its override). A model with this attribute set to
+    ``True`` reads each tensor from the file the index names and skips the
+    tensors the index does not list. Without an index file, every tensor is
+    read as for any other model.
+    """
+
+    checkpoint_tensors_from_index: bool
+
+
+@runtime_checkable
 class KVCacheScaleLoader(Protocol):
     """A model that puts its checkpoint's KV-cache scales on its attention layers."""
 
@@ -260,6 +276,10 @@ class DefaultModelLoader(BaseModelLoader):
 
         fall_back_to_pt: bool = True
         """Whether .pt weights can be used."""
+
+        tensors_from_index: bool = False
+        """Read each tensor from the file the safetensors index names for it
+        and skip unindexed tensors (see ``CheckpointIndexedTensors``)."""
 
     def __init__(self, load_config: LoadConfig) -> None:
         super().__init__(load_config)
@@ -475,6 +495,21 @@ class DefaultModelLoader(BaseModelLoader):
                 index_file,
                 lambda name: weight_name_filter(source.prefix + name),
             )
+        indexed_tensor_files = None
+        if source.tensors_from_index:
+            if self.load_config.load_format not in (
+                LoadFormat.AUTO,
+                LoadFormat.SAFETENSORS,
+            ):
+                raise ValueError(
+                    "Reading tensors from the safetensors index requires "
+                    "load_format auto or safetensors, got "
+                    f"{self.load_config.load_format.value!r}"
+                )
+            if use_safetensors and source.weight_files is None:
+                indexed_tensor_files = read_safetensors_index_tensor_files(
+                    hf_folder, SAFE_WEIGHTS_INDEX_NAME
+                )
         if self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
             if use_safetensors:
@@ -507,6 +542,21 @@ class DefaultModelLoader(BaseModelLoader):
                 process_group = torch.distributed.group.WORLD
             weights_iterator = instanttensor_weights_iterator(
                 hf_weights_files, process_group=process_group
+            )
+        elif indexed_tensor_files is not None:
+            weights_iterator = safetensors_indexed_weights_iterator(
+                hf_weights_files,
+                indexed_tensor_files,
+                (
+                    (lambda name: weight_name_filter(source.prefix + name))
+                    if weight_name_filter is not None
+                    else (lambda name: True)
+                ),
+                prefetch=self.load_config.weight_loader_prefetch_checkpoints,
+                prefetch_num_threads=self.load_config.weight_loader_prefetch_num_threads,
+                local_rank=local_rank,
+                local_world_size=local_world_size,
+                shared_weight_name_filter=shared_filter,
             )
         elif use_safetensors and weight_name_filter is not None:
             weights_iterator = safetensors_filtered_weights_iterator(
@@ -604,6 +654,10 @@ class DefaultModelLoader(BaseModelLoader):
             weight_files=weight_files,
             prefix="",
             fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", False),
+            tensors_from_index=(
+                isinstance(model, CheckpointIndexedTensors)
+                and model.checkpoint_tensors_from_index
+            ),
         )
         yield from self._get_weights_iterator(
             primary_weights,

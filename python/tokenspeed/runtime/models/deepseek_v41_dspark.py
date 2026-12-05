@@ -560,6 +560,14 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
         target_model.set_dspark_layers_to_capture(list(self.model.target_layer_ids))
 
     def __init__(self, config, mapping, quant_config):
+        if quant_config is not None:
+            # The checkpoint's ignored_layers name the target's BF16
+            # ``model.layers.N.*`` modules, but the draft's stage modules use
+            # the same ``model.layers.N`` names for ``mtp.N.*`` tensors, which
+            # the checkpoint keeps FP8 with scales. Matching them would build
+            # BF16 modules without a scale and reject those scales.
+            quant_config = copy(quant_config)
+            quant_config.ignored_layers = []
         super().__init__(
             config=config,
             mapping=mapping,

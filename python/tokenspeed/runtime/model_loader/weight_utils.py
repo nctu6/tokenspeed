@@ -878,6 +878,99 @@ def safetensors_filtered_weights_iterator(
             prefetcher.close()
 
 
+def read_safetensors_index_tensor_files(
+    hf_folder: str, index_file: str
+) -> dict[str, str] | None:
+    """Map each tensor name to the file the safetensors index names for it.
+
+    Returns ``None`` when the checkpoint has no index file.
+    """
+    index_file_name = os.path.join(hf_folder, index_file)
+    if not os.path.isfile(index_file_name):
+        return None
+    with open(index_file_name) as f:
+        weight_map = json.load(f)["weight_map"]
+    return {name: os.path.join(hf_folder, shard) for name, shard in weight_map.items()}
+
+
+def safetensors_indexed_weights_iterator(
+    hf_weights_files: list[str],
+    tensor_files: dict[str, str],
+    accept: Callable[[str], bool],
+    prefetch: bool,
+    prefetch_num_threads: int,
+    *,
+    local_rank: int,
+    local_world_size: int,
+    shared_weight_name_filter: Callable[[str], bool] | None,
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Yield each accepted tensor from the one file the index names for it.
+
+    An overlay checkpoint keeps a tensor in two files (for example an FP8
+    original and a BF16 override) and the index points at the one to use. A
+    tensor the index does not list is skipped wherever it sits, which drops
+    the orphans of the overridden copy. An accepted, indexed tensor that its
+    file does not hold raises ``ValueError`` once every file has been read.
+
+    Args:
+        hf_weights_files: Shards to read, normally the files the index names.
+        tensor_files: Tensor name to the path of the file holding the copy to
+            use, from ``read_safetensors_index_tensor_files``.
+        accept: Predicate on tensor names; rejected tensors are neither read
+            nor expected.
+        prefetch: Whether to prefetch shards into the OS page cache.
+        prefetch_num_threads: Prefetch reader threads.
+        local_rank: This rank's index among the ranks reading the checkpoint.
+        local_world_size: Number of ranks reading the checkpoint.
+        shared_weight_name_filter: Tensors to map shared and writable, or
+            ``None`` (see ``safetensors_filtered_weights_iterator``).
+    """
+    enable_tqdm = (
+        not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+    )
+    expected = {name for name in tensor_files if accept(name)}
+    seen: set[str] = set()
+    prefetcher = None
+    if prefetch:
+        prefetcher = CheckpointPrefetcher(
+            hf_weights_files,
+            num_threads=prefetch_num_threads,
+            local_rank=local_rank,
+            local_world_size=local_world_size,
+        )
+        prefetcher.start()
+    try:
+        for file_idx, st_file in enumerate(
+            tqdm(
+                hf_weights_files,
+                desc="Loading safetensors checkpoint shards",
+                disable=not enable_tqdm,
+                bar_format=_BAR_FORMAT,
+            )
+        ):
+            if prefetcher is not None:
+                prefetcher.wait_file(file_idx)
+            for name, tensor in _safetensors_file_weights(
+                st_file,
+                lambda name, st_file=st_file: tensor_files.get(name) == st_file
+                and accept(name),
+                shared_weight_name_filter,
+            ):
+                seen.add(name)
+                yield name, tensor
+            if prefetcher is not None:
+                prefetcher.advance(file_idx)
+        missing = sorted(expected - seen)
+        if missing:
+            raise ValueError(
+                f"{len(missing)} tensors named by the safetensors index are "
+                f"missing from their files, first: {missing[:5]}"
+            )
+    finally:
+        if prefetcher is not None:
+            prefetcher.close()
+
+
 _SUB_BYTE_SAFETENSORS_DTYPES = frozenset({"F4", "F6_E2M3", "F6_E3M2"})
 
 # Bounds a corrupt length prefix; real headers are a few hundred KB.
