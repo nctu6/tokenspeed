@@ -6,8 +6,9 @@
 #
 # Runs scripts/deepseek-v4.1-flash-1017.sh (all its knobs apply) with the
 # adapter loaded; requests pick it with "lora_path". On two 96 GB GPUs that
-# script keeps 128 of the 384 routed experts per layer (ROUTED_EXPERTS) and
-# the Engram tables in host memory, so the base model itself is a pruned one.
+# script keeps 128 of the 384 routed experts per layer (ROUTED_EXPERTS; the
+# calibrated EXPERT_IDS_FILE) and the Engram tables in host memory, so the
+# base model itself is a pruned one.
 #
 # LoRA-specific defaults:
 #   ENABLE_DSPARK=0      speculative decoding with LoRA is not verified

@@ -97,13 +97,15 @@
 #                        EXPERT_IDS_FILE names them. The router keeps those N
 #                        rows, so this is a different model than the checkpoint.
 #                        Set empty to load all experts.
-#   EXPERT_IDS_FILE      default: empty (the first N). With ROUTED_EXPERTS, a JSON
-#                        naming the checkpoint experts each layer keeps
-#                        (routed_expert_ids_file), as a calibration run writes
-#                        (see ROUTING_CALIBRATION_FILE). Check a subset on the
-#                        tasks you serve: one chosen from chat and code kept 74%
-#                        of their routing weight yet fell from 0.22 to 0.04 on
-#                        multi-step arithmetic.
+#   EXPERT_IDS_FILE      the checkpoint experts each layer keeps (a JSON from a
+#                        calibration run, see ROUTING_CALIBRATION_FILE). Default
+#                        at ROUTED_EXPERTS=128 of 384:
+#                        scripts/deepseek-v4.1-flash-1017_experts128.json,
+#                        calibrated on chat, code and math weighted equally
+#                        (vs the first 128: arithmetic probe 0.84 vs 0.22,
+#                        held-out next-token agreement with the full model
+#                        0.815 vs 0.650, RAG throughput 16-21% lower; its
+#                        "note" has the details). Set empty for the first N.
 #   ROUTING_CALIBRATION_FILE  default: empty. A path makes this a calibration
 #                        server: every checkpoint expert stays in host memory
 #                        (~145 GB per rank at TP=2) and runs from there, so
@@ -394,6 +396,11 @@ elif [[ "${_tp2_small_gpu}" == "1" && "${ALLOW_TP2_OOM:-}" != "1" ]]; then
     echo "  this GPU has ~$(( _mem / 1024 )) GiB. Keep the default ROUTED_EXPERTS=128" >&2
     echo "  (partial MoE), use TP=4, or set ALLOW_TP2_OOM=1 to attempt anyway." >&2
     exit 1
+fi
+# The calibrated subset for the default 128 of 384 (EXPERT_IDS_FILE above).
+if [[ "$ROUTED_EXPERTS" == "128" && "$CHECKPOINT_EXPERTS" == "384" \
+        && -z "${ROUTING_CALIBRATION_FILE:-}" ]]; then
+    EXPERT_IDS_FILE="${EXPERT_IDS_FILE-$SCRIPT_DIR/deepseek-v4.1-flash-1017_experts128.json}"
 fi
 if [[ "${ENABLE_DSPARK}" != "0" && "${ENABLE_DSPARK}" != "1" ]]; then
     echo "ERROR: ENABLE_DSPARK must be 0 or 1." >&2

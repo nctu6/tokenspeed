@@ -1453,7 +1453,12 @@ calibration corpus is no proof of quality elsewhere: 128 experts chosen from
 chat and code kept 74% of that weight (the first 128 keep 33%) and matched the
 full model's next token more often on similar text, but fell from 0.22 to 0.04
 on multi-step arithmetic. Calibrate on the traffic you serve and check the
-subset on it before relying on one.
+subset on it before relying on one. The script's default at 128 of 384,
+`scripts/deepseek-v4.1-flash-1017_experts128.json`, weighs chat and code
+equally with math: 0.84 on the arithmetic probe (first 128: 0.22), 0.815
+held-out next-token agreement with the full model (0.650), and 16-21% less
+RAG throughput with DSpark, about half of it from fewer accepted draft
+tokens (4.11 vs 4.52 per step).
 
 Add `--speculative-algorithm DSPARK` for same-checkpoint DSpark decoding.
 The draft seeds its context windows from the decoder's kept rows, and each
