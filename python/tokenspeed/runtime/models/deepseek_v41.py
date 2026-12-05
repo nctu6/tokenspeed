@@ -1040,6 +1040,20 @@ def _row_plan(layer_id: int, ced_decoder_start: int, ctx: ForwardContext) -> V41
     return V41RowPlan(view.metadata, view.metadata, None, None, None)
 
 
+@dataclass(frozen=True)
+class _V41Front:
+    """What a layer's graph-captured projections hand to its attention break.
+
+    ``qr`` is the normalized Q latent, ``q`` the rotated query heads and ``swa``
+    the sliding-window row, all for every row the graph carries (padding
+    included). The break narrows them to the live rows.
+    """
+
+    qr: torch.Tensor
+    q: torch.Tensor
+    swa: torch.Tensor
+
+
 class DeepseekV41Attention(nn.Module, LoraRowsHost):
     def __init__(
         self,
@@ -1383,7 +1397,39 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
             return "packed"
         return "swizzled" if "swizzled" in layouts else "canonical"
 
-    @break_point
+    def _projects_around_break(
+        self, ctx: ForwardContext, hidden_codes: torch.Tensor | None
+    ) -> bool:
+        """Whether this layer's projections run in the prefill graph segments.
+
+        Under a breakable capture of a pure prefill, the token-local front
+        (``wq_a_wkv``, the Q norm, ``wq_b``, Q RoPE, the SWA norm) and back
+        (inverse RoPE, ``wo_a``, ``wo_b`` and its all-reduce) are captured
+        around the break, which then holds only the cache writes, the indexer
+        and the sparse attention. Every layer that attends all its source rows
+        qualifies. The step-by-step path keeps the whole layer in the break
+        for the narrowing layer, query shards, LoRA, FP8 projections, the fused
+        Blackwell layout and every mixed or decode forward.
+        """
+        mode = ctx.forward_mode
+        if (
+            not is_breakable_capture_active()
+            or mode is None
+            or not mode.is_extend()
+            or mode.is_mixed()
+            or hidden_codes is not None
+            or ctx.query_shard is not None
+            or self.fused_q_weight is not None
+            or self.wo_a_fp8
+            or isinstance(self.wq_b.quant_method, _ReferenceFp8LinearMethod)
+            or self.wq_a_wkv.lora is not None
+            or self.wq_b.lora is not None
+            or self.wo_b.lora is not None
+        ):
+            return False
+        rows = _row_plan(self.layer_id, self.ced_decoder_start, ctx)
+        return rows.keep_rows is None and rows.source_shard is None
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1397,6 +1443,182 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
 
         hidden_codes/hidden_scales optionally carry hidden_states already
         quantized for wq_a_wkv (group-32 E4M3 codes and UE8M0 scales).
+        """
+        if not self._projects_around_break(ctx, hidden_codes):
+            return self._forward_in_break(
+                positions,
+                hidden_states,
+                ctx,
+                reduce_output,
+                hidden_codes,
+                hidden_scales,
+                None,
+            )
+        front = self._project_front(positions, hidden_states)
+        out = self._forward_in_break(
+            positions, hidden_states, ctx, reduce_output, None, None, front
+        )
+        return self._project_back(out, positions, reduce_output, False, None)
+
+    def _project_front(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> _V41Front:
+        """Q latent, query heads and SWA row of every row, for the graph segment."""
+        if hidden_states.is_cuda:
+            self.rotary_emb._prepare_cache(hidden_states.device)
+        qr, swa, q_input, q_scale = self._project_qkv(
+            hidden_states, None, None, None, False
+        )
+        q = self._project_query(q_input, q_scale, qr, False, positions, None)
+        swa, _, _ = self._prepare_swa(swa, positions)
+        return _V41Front(qr, q, swa)
+
+    def _project_qkv(
+        self,
+        hidden_states: torch.Tensor,
+        hidden_codes: torch.Tensor | None,
+        hidden_scales: torch.Tensor | None,
+        rows: V41RowPlan | None,
+        fused_decode: bool,
+    ):
+        """The Q latent, the SWA row, and the Q latent's normalized input and scales."""
+        if hidden_states.shape[0]:
+            qkv, _ = self.wq_a_wkv(
+                hidden_states if hidden_codes is None else hidden_codes,
+                block_scale=hidden_scales,
+                output_dtype=None if hidden_codes is None else hidden_states.dtype,
+                # The BF16 rows the codes quantize, for a LoRA delta.
+                lora_input=hidden_states,
+            )
+        else:
+            qkv = hidden_states.new_empty(
+                (0, self.q_norm.weight.numel() + self.head_dim)
+            )
+        qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
+        if (
+            qr.shape[0] > 0
+            and qr.is_cuda
+            and qr.dtype == torch.bfloat16
+            and (
+                current_platform().is_nvidia
+                or current_platform().is_cdna4
+                or current_platform().is_cdna5
+            )
+            and isinstance(self.wq_b.quant_method, _ReferenceFp8LinearMethod)
+        ):
+            # Write the scales in a layout every projection sharing them reads
+            # as given. Narrowing forces canonical: only it selects by row.
+            qr, q_input, q_scale = rmsnorm_quantize_fp8_group32(
+                qr,
+                self.q_norm.weight,
+                self.q_norm.variance_epsilon,
+                scale_layout=self._q_scale_layout(rows, fused_decode),
+                override=None,
+                solution="triton",
+            )
+        else:
+            qr = q_input = _attention_norm(qr, self.q_norm) if qr.shape[0] else qr
+            q_scale = None
+        return qr, swa, q_input, q_scale
+
+    def _project_query(
+        self,
+        q_input: torch.Tensor,
+        q_scale: torch.Tensor | None,
+        qr: torch.Tensor,
+        fused_decode: bool,
+        positions: torch.Tensor,
+        mode,
+    ) -> torch.Tensor:
+        """Query heads of ``q_input``'s rows, rotated unless the fused kernel does it."""
+        if q_input.shape[0]:
+            if fused_decode and q_scale is not None and q_scale.dtype == torch.int32:
+                q = fp8_projection(
+                    q_input,
+                    q_scale,
+                    self.fused_q_weight,
+                    self.fused_q_projection_scales,
+                    None,
+                )
+            elif fused_decode:
+                q = mm(
+                    q_input,
+                    self.fused_q_weight,
+                    A_scales=q_scale,
+                    B_scales=self.fused_q_scales,
+                    out_dtype=qr.dtype,
+                    quant="mxfp8",
+                    block_size=[1, 32],
+                    prepacked_scales=True,
+                )
+            else:
+                q, _ = self.wq_b(
+                    q_input,
+                    block_scale=q_scale,
+                    output_dtype=qr.dtype if q_scale is not None else None,
+                    lora_input=qr,
+                )
+        else:
+            q = qr.new_empty((0, self.n_local_heads * self.head_dim))
+        q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
+        if (
+            not fused_decode
+            and q.is_cuda
+            and mode is not None
+            and mode.is_decode()
+            and self.head_dim == 512
+            and self.n_local_heads != self.n_kernel_heads
+        ):
+            q = rope_pad_query(q, positions, self.rotary_emb.cos_sin_cache, None)
+        elif not fused_decode and q.shape[0]:
+            q = self.rotary_emb.apply_owned(q, positions, False)
+        return q
+
+    def _swa_rope_args(self, swa: torch.Tensor):
+        """The RoPE table and norm weight the backend's SWA write applies itself.
+
+        Both are None when the model rotates the SWA row before the backend.
+        """
+        if swa.is_cuda and self.head_dim == 512 and self.rotary_emb.dim == 64:
+            self.rotary_emb._prepare_cache(swa.device)
+            blackwell_like = (
+                current_platform().is_blackwell
+                or current_platform().is_cdna4
+                or current_platform().is_cdna5
+            )
+            return (
+                self.rotary_emb.cos_sin_cache,
+                self.kv_norm.weight if blackwell_like else None,
+            )
+        return None, None
+
+    def _prepare_swa(self, swa: torch.Tensor, positions: torch.Tensor):
+        """Normalize (and rotate, when the backend does not) the SWA rows."""
+        rope_cache, norm_weight = self._swa_rope_args(swa)
+        if rope_cache is not None:
+            if norm_weight is None and swa.shape[0]:
+                swa = _attention_norm(swa, self.kv_norm)
+        elif swa.shape[0]:
+            swa = _attention_norm(swa, self.kv_norm)
+            swa = self.rotary_emb.apply_owned(swa, positions, False)
+        return swa, rope_cache, norm_weight
+
+    @break_point
+    def _forward_in_break(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        ctx: ForwardContext,
+        reduce_output: bool,
+        hidden_codes: torch.Tensor | None,
+        hidden_scales: torch.Tensor | None,
+        front: _V41Front | None,
+    ) -> torch.Tensor:
+        """The attention layer's eager part, and its projections without ``front``.
+
+        With ``front`` (see ``_projects_around_break``) the projections ran in
+        the graph: this returns the attention output heads, and the caller
+        projects them back.
         """
         backend, mode = ctx.attn_backend, ctx.forward_mode
         if mode is None:
@@ -1454,6 +1676,10 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
                     hidden_scales,
                 )
             )
+            if front is not None:
+                front = _V41Front(
+                    *slice_to_real_tokens(source_count, front.qr, front.q, front.swa)
+                )
         if (
             positions.shape != (source_count,)
             or positions.numel() != hidden_states.shape[0]
@@ -1478,43 +1704,13 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
                 key_rows=source_gather,
             )
             return hidden_states[:0]
-        if hidden_states.shape[0]:
-            qkv, _ = self.wq_a_wkv(
-                hidden_states if hidden_codes is None else hidden_codes,
-                block_scale=hidden_scales,
-                output_dtype=None if hidden_codes is None else hidden_states.dtype,
-                # The BF16 rows the codes quantize, for a LoRA delta.
-                lora_input=hidden_states,
+        if front is None:
+            qr, swa, q_input, q_scale = self._project_qkv(
+                hidden_states, hidden_codes, hidden_scales, rows, fused_decode
             )
         else:
-            qkv = hidden_states.new_empty(
-                (0, self.q_norm.weight.numel() + self.head_dim)
-            )
-        qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
-        if (
-            qr.shape[0] > 0
-            and qr.is_cuda
-            and qr.dtype == torch.bfloat16
-            and (
-                current_platform().is_nvidia
-                or current_platform().is_cdna4
-                or current_platform().is_cdna5
-            )
-            and isinstance(self.wq_b.quant_method, _ReferenceFp8LinearMethod)
-        ):
-            # Write the scales in a layout every projection sharing them reads
-            # as given. Narrowing forces canonical: only it selects by row.
-            qr, q_input, q_scale = rmsnorm_quantize_fp8_group32(
-                qr,
-                self.q_norm.weight,
-                self.q_norm.variance_epsilon,
-                scale_layout=self._q_scale_layout(rows, fused_decode),
-                override=None,
-                solution="triton",
-            )
-        else:
-            qr = q_input = _attention_norm(qr, self.q_norm) if qr.shape[0] else qr
-            q_scale = None
+            qr = q_input = front.qr
+            swa, q_scale = front.swa, None
         index_q_input, index_q_scale = qr, None
         if (
             q_scale is not None
@@ -1661,66 +1857,14 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
                             projected_partition=partition,
                         )
                         index_q = index_weights = None
-            if q_input.shape[0]:
-                if (
-                    fused_decode
-                    and q_scale is not None
-                    and q_scale.dtype == torch.int32
-                ):
-                    q = fp8_projection(
-                        q_input,
-                        q_scale,
-                        self.fused_q_weight,
-                        self.fused_q_projection_scales,
-                        None,
-                    )
-                elif fused_decode:
-                    q = mm(
-                        q_input,
-                        self.fused_q_weight,
-                        A_scales=q_scale,
-                        B_scales=self.fused_q_scales,
-                        out_dtype=qr.dtype,
-                        quant="mxfp8",
-                        block_size=[1, 32],
-                        prepacked_scales=True,
-                    )
-                else:
-                    q, _ = self.wq_b(
-                        q_input,
-                        block_scale=q_scale,
-                        output_dtype=qr.dtype if q_scale is not None else None,
-                        lora_input=qr,
-                    )
+            if front is None:
+                q = self._project_query(
+                    q_input, q_scale, qr, fused_decode, positions, mode
+                )
+                swa, swa_rope_cache, swa_norm_weight = self._prepare_swa(swa, positions)
             else:
-                q = qr.new_empty((0, self.n_local_heads * self.head_dim))
-            q = q.unflatten(-1, (self.n_local_heads, self.head_dim))
-            if (
-                not fused_decode
-                and q.is_cuda
-                and mode.is_decode()
-                and self.head_dim == 512
-                and self.n_local_heads != self.n_kernel_heads
-            ):
-                q = rope_pad_query(q, positions, self.rotary_emb.cos_sin_cache, None)
-            elif not fused_decode and q.shape[0]:
-                q = self.rotary_emb.apply_owned(q, positions, False)
-            swa_rope_cache = None
-            swa_norm_weight = None
-            if swa.is_cuda and self.head_dim == 512 and self.rotary_emb.dim == 64:
-                self.rotary_emb._prepare_cache(swa.device)
-                swa_rope_cache = self.rotary_emb.cos_sin_cache
-                if (
-                    current_platform().is_blackwell
-                    or current_platform().is_cdna4
-                    or current_platform().is_cdna5
-                ):
-                    swa_norm_weight = self.kv_norm.weight
-                else:
-                    swa = _attention_norm(swa, self.kv_norm) if swa.shape[0] else swa
-            elif swa.shape[0]:
-                swa = _attention_norm(swa, self.kv_norm)
-                swa = self.rotary_emb.apply_owned(swa, positions, False)
+                q = front.q
+                swa_rope_cache, swa_norm_weight = self._swa_rope_args(swa)
             if (
                 mode.is_decode()
                 and self.is_index_source
@@ -1781,12 +1925,34 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
             fused_decode_groups=self.n_local_groups if fused_decode else None,
             key_rows=query_gather,
         )
+        if front is not None:
+            # Hand the graph only the heads the projection reads.
+            return out[:, : self.n_local_heads]
+        return self._project_back(
+            out, positions, reduce_output, fused_decode, query_gather
+        )
+
+    def _project_back(
+        self,
+        out: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        positions: torch.Tensor,
+        reduce_output: bool,
+        fused_decode: bool,
+        query_gather: QueryShardGather | None,
+    ) -> torch.Tensor:
+        """Output projection of the attention heads ``out``, and its TP reduction."""
+        out_rope_cache = (
+            self.rotary_emb.inverse_cos_sin_cache
+            if self.attn_sink.is_cuda
+            and (current_platform().is_cdna4 or current_platform().is_cdna5)
+            else None
+        )
         if fused_decode:
             codes, scales = out
             weight, weight_scales = self.fused_wo_a_weight, self.fused_wo_a_scales
         else:
             if out.shape[0] == 0 and query_gather is not None:
-                return hidden_states.new_empty((0, self.wo_b.output_size))
+                return out.new_empty((0, self.wo_b.output_size))
             out = out[:, : self.n_local_heads]
             weight = self.wo_a.weight.reshape(self.n_local_groups, self.o_lora_rank, -1)
             weight_scales = self.wo_a_scales

@@ -3629,6 +3629,10 @@ def _assert_split_prefill_graph_matches_eager(adapter, backend, tables):
             encoder_state = encoder(ctx)
         encoder_capture.replay()
     assert encoder_state.rows == bucket
+    # The layers below the narrowing layer capture their projections around the
+    # break, so the break hands the graph attention heads ([rows, heads, dim])
+    # rather than the projected [rows, hidden] output.
+    assert any(len(shape) == 3 for shape, _, _, _ in encoder_capture._handoff)
     # Decoder capture: two completing requests of at most a window each, so
     # the dummy decoder view keeps exactly the bucket's rows. The eager
     # encoder and narrowing stages run first: the reuse layers need the index

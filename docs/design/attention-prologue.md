@@ -321,6 +321,20 @@ K/V of an extend round through `write_kv_at` from the drafter's K/V writer
 graph, with no break, and step 0 then runs from each request's last row as a
 decode step.
 
+DeepSeek V4.1 attention is not a `PagedAttention` layer, but its prefill break
+follows the same rule: the break holds only what reads live metadata. Under a
+breakable capture of a pure prefill, a layer that attends all its source rows
+(every layer but the CED narrowing layer; not under a model query shard, LoRA,
+FP8 projections or the fused Blackwell layout) captures its token-local front
+in the segment before the break (`wq_a_wkv`, the Q norm, `wq_b`, Q RoPE, the SWA
+norm) and its back in the segment after it (inverse RoPE, `wo_a`, `wo_b` and the
+head-TP all-reduce). The break keeps the global KV write, the indexer, the SWA
+write and the sparse attention, and hands the graph the `[rows, heads, 512]`
+attention output (`DeepseekV41Attention._projects_around_break`). The graph
+projects the padded bucket rows with the forward's `positions`, which equal the
+backend's positions on the live rows. Eager forwards, decode, MIXED rounds and
+the other layers run the whole layer in the break as before.
+
 ## Formats and scales
 
 KV caches run at unit scale unless the checkpoint gives a GQA layer per-tensor
