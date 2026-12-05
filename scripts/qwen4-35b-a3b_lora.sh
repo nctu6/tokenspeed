@@ -19,7 +19,9 @@ source "$SCRIPT_DIR/lora_common.sh"
 MODEL_PATH="${MODEL_PATH:-/models/Qwen/Qwen4-35B-A3B}"
 LORA_MODULES="${LORA_MODULES:-uncensored=/models/LORA/OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA}"
 # Routed-expert LoRA runs on the Triton BF16 experts. The checkpoint ships
-# its tokenizer as custom code (tokenization_qwen4.py).
-EXTRA_SERVE_ARGS="${EXTRA_SERVE_ARGS:---moe-backend triton --trust-remote-code}"
+# its tokenizer as custom code (tokenization_qwen4.py) and, for Jinja chat
+# templates such as the gateway applies, the same vocabulary with a template
+# in tokenizer-compat/.
+EXTRA_SERVE_ARGS="${EXTRA_SERVE_ARGS:---moe-backend triton --trust-remote-code --tokenizer $MODEL_PATH/tokenizer-compat}"
 
 lora_serve qwen4-35b-a3b_lora
