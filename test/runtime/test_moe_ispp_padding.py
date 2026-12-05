@@ -403,5 +403,90 @@ def test_fp8_block_scales_follow_each_ranks_channels(monkeypatch, backend):
     assert ispps == [(256, 256)] * _FP8_TP
 
 
+# DeepSeek-V4.1-Flash experts at TP4: 2304 / 4 = 576 channels per rank.
+_MXFP4_TP, _MXFP4_INTERMEDIATE, _MXFP4_HIDDEN = 4, 2304, 256
+
+
+def _mxfp4_layer(monkeypatch, backend: str, tp_rank: int):
+    from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
+
+    plans = []
+
+    def fake_plan(weight_dtype, **kwargs):
+        plans.append(kwargs)
+        return {"solution": "fake", "apply_kernel_name": "fake"}
+
+    monkeypatch.setattr(
+        expert_mod, "get_moe_backend", lambda: SimpleNamespace(value=backend)
+    )
+    monkeypatch.setattr(expert_mod, "kernel_moe_plan", fake_plan)
+    monkeypatch.setitem(global_server_args_dict, "moe_mxfp4_fp8_activation", False)
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    layer = MoELayer(
+        top_k=1,
+        num_experts=1,
+        hidden_size=_MXFP4_HIDDEN,
+        intermediate_size=_MXFP4_INTERMEDIATE,
+        quant_config=Mxfp4Config(
+            is_checkpoint_mxfp4_serialized=True, quant_method="mxfp4"
+        ),
+        layer_index=0,
+        prefix="model.layers.0.mlp",
+        tp_rank=tp_rank,
+        tp_size=_MXFP4_TP,
+        ep_token_layout=None,
+    )
+    (plan,) = plans
+    return layer, plan
+
+
+@pytest.mark.parametrize(
+    "backend, planned", [("flashinfer_cutlass", 640), ("marlin", 576)]
+)
+def test_cutlass_mxfp4_pads_ispp_to_its_alignment(monkeypatch, backend, planned):
+    """Only an explicit flashinfer_cutlass backend pads 576 to the next
+    multiple of the CUTLASS MXFP4 alignment; Marlin keeps the checkpoint size."""
+    assert expert_mod.CUTLASS_MXFP4_ISPP_ALIGNMENT == 128
+    _, plan = _mxfp4_layer(monkeypatch, backend, tp_rank=0)
+    assert plan["ispp"] == planned
+
+
+def test_cutlass_mxfp4_padded_shards_hold_every_channel_once(monkeypatch):
+    """Packed FP4 bytes and E8M0 group scales shard by the padded partition:
+    each rank's leading slots hold consecutive checkpoint channels, the ranks
+    together hold each channel once, and the tail stays zero (FP4 code 0)."""
+    packed = _MXFP4_INTERMEDIATE // 2
+    groups = _MXFP4_INTERMEDIATE // 32
+    # Byte i of a w2 row / w13 column carries (i % 251) + 1: nonzero, traceable.
+    w13_ckpt = (torch.arange(_MXFP4_INTERMEDIATE) % 251 + 1).to(torch.uint8)
+    w13_ckpt = w13_ckpt[:, None].expand(-1, _MXFP4_HIDDEN // 2).contiguous()
+    w2_ckpt = (torch.arange(packed) % 251 + 1).to(torch.uint8)
+    w2_ckpt = w2_ckpt[None, :].expand(_MXFP4_HIDDEN, -1).contiguous()
+    w2_scale_ckpt = (torch.arange(groups) + 1).to(torch.uint8)
+    w2_scale_ckpt = w2_scale_ckpt[None, :].expand(_MXFP4_HIDDEN, -1).contiguous()
+    rows, bytes_, scales = [], [], []
+    for tp_rank in range(_MXFP4_TP):
+        layer, plan = _mxfp4_layer(monkeypatch, "flashinfer_cutlass", tp_rank)
+        assert plan["ispp"] == 640
+        w13, w2, w2_scale = layer.w13_weight, layer.w2_weight, layer.w2_weight_scale
+        assert w13.shape[1] == 2 * 640 and w2.shape[2] == 320
+        w13.weight_loader(w13, w13_ckpt, "w1", 0)
+        w2.weight_loader(w2, w2_ckpt, "w2", 0)
+        w2_scale.weight_loader(w2_scale, w2_scale_ckpt, "w2", 0)
+        gate = w13.data[0, :640, 0]
+        rows.append(gate[gate != 0])
+        assert torch.all(gate[len(rows[-1]) :] == 0)
+        row = w2.data[0, 0]
+        bytes_.append(row[row != 0])
+        assert torch.all(row[len(bytes_[-1]) :] == 0)
+        scale = w2_scale.data[0, 0]
+        scales.append(scale[scale != 0])
+    assert torch.equal(torch.cat(rows), w13_ckpt[:, 0])
+    assert torch.equal(torch.cat(bytes_), w2_ckpt[0])
+    assert torch.equal(torch.cat(scales), w2_scale_ckpt[0])
+    # Uneven real slices: 640 channels on ranks 0-2, the remaining 384 on rank 3.
+    assert [len(r) for r in rows] == [640, 640, 640, 384]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -1556,6 +1556,10 @@ MXFP4_GROUP = 32
 # quant_scales are E8M0 bytes viewed as int32 along K, so K/32 must be a
 # multiple of 4 for both GEMMs: hidden (fc1) and intermediate (fc2).
 _ALIGNMENT = 4 * MXFP4_GROUP
+# The intermediate size per partition the SM90 CUTLASS MXFP4 kernels accept;
+# the expert layer pads to it when --moe-backend flashinfer_cutlass is asked
+# for (DeepSeek-V4.1-Flash at TP=4: 576 -> 640).
+CUTLASS_MXFP4_ISPP_ALIGNMENT = _ALIGNMENT
 _W4A16 = "w4a16"
 _W4A8 = "w4a8"
 

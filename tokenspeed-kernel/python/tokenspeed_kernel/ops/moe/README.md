@@ -428,6 +428,18 @@ Choose the value before warmup and CUDA graph capture; changing it after
 capture does not update recorded kernels. This controls
 one reduction, rather than the complete deployment's determinism contract.
 
+### SM90 CUTLASS MXFP4 intermediate sizes
+
+The SM90 CUTLASS MXFP4 kernels (`flashinfer_cutlass_mxfp4_w4a16_moe_apply`
+and the W4A8 Humming variant) read the E8M0 scales of both GEMM K dimensions
+as int32 words, so they declare `hidden_alignment` and `ispp_alignment`
+`CUTLASS_MXFP4_ISPP_ALIGNMENT` (128). With an explicit
+`--moe-backend flashinfer_cutlass`, `MoELayer` pads a partition that is not a
+multiple, e.g. DeepSeek-V4.1-Flash at TP=4 from 576 to 640. As for the other
+padded backends, the loaders shard the checkpoint by the padded partition, so
+the last rank holds the shorter real slice plus a zero tail (FP4 code 0), which
+adds nothing. The padding costs 640/576 of the expert weight bytes and FLOPs.
+
 ### FP8 per-channel experts
 
 The FP8 per-channel TRT-LLM section of `flashinfer.py` runs `fp8_channel`

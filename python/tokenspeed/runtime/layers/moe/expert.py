@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.moe import moe_apply as kernel_moe_apply
 from tokenspeed_kernel.ops.moe import moe_plan as kernel_moe_plan
 from tokenspeed_kernel.ops.moe import moe_process_weights as kernel_moe_process_weights
 from tokenspeed_kernel.ops.moe.flashinfer import (
+    CUTLASS_MXFP4_ISPP_ALIGNMENT,
     TRTLLM_NVFP4_ISPP_ALIGNMENT,
     TRTLLM_NVFP4_RELU2_ISPP_ALIGNMENT,
     TRTLLM_UNQUANT_ISPP_ALIGNMENT,
@@ -294,6 +295,16 @@ class MoELayer(torch.nn.Module):
                 "the flashinfer_trtllm NVFP4 weight layout accepts it",
             )
         if self._quant_kind == "mxfp4":
+            # The SM90 CUTLASS MXFP4 kernels (W4A16 and W4A8) read E8M0 scales
+            # as int32 words along the intermediate dimension, so they declare
+            # ispp_alignment={CUTLASS_MXFP4_ISPP_ALIGNMENT}. An explicit
+            # --moe-backend flashinfer_cutlass pads a partition that is not a
+            # multiple; the zero tail (zero FP4 codes) adds nothing.
+            if get_moe_backend().value == "flashinfer_cutlass":
+                self._pad_ispp(
+                    CUTLASS_MXFP4_ISPP_ALIGNMENT,
+                    "the FlashInfer cutlass MXFP4 kernels accept it",
+                )
             if self.quant_config.is_w4a8_fp8:
                 internal_activation_dtype = "fp8"
             elif getattr(self.quant_config, "use_dynamic_mxfp4_activations", False):

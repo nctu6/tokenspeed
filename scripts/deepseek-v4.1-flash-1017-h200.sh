@@ -14,10 +14,12 @@
 #     nothing to select here.
 #   - Dense projections: BF16 weights widened from the checkpoint (sm90 has no
 #     32-wide FP8 block GEMM); nothing to select here.
-#   - MoE: --moe-backend marlin, plain TP (no expert parallel). `auto` would
-#     resolve to FlashInfer CUTLASS mixed-input on Hopper (see
-#     docs/recipes/models.md "DeepSeek V4.1-Flash"); try MOE_BACKEND=auto to
-#     compare it.
+#   - MoE: --moe-backend marlin, plain TP (no expert parallel). The FlashInfer
+#     CUTLASS MXFP4 kernels need a per-rank intermediate size that is a
+#     multiple of 128 (576 at TP=4), so `auto` keeps Marlin here;
+#     MOE_BACKEND=flashinfer_cutlass pads it to 640 (+11% expert weight bytes),
+#     which leaves no KV pages next to the 1024-request reserve of the default
+#     MAX_NUM_SEQS (it fits at MAX_NUM_SEQS=512).
 #   - Engram tables (~203 GB FP8): host memory (--engram-host-table). Sharded on
 #     GPU they add ~51 GB/GPU at TP=4 on top of ~77 GB/GPU of weights that cannot
 #     be offloaded, which leaves no KV budget on 141 GB cards.
