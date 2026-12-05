@@ -424,3 +424,104 @@ def test_shared_v41_flash_script_argv_is_unchanged(
 ):
     argv = _v41_flash_argv(tmp_path, arch, gpu_mem_mib, **env)
     assert argv == _v41_flash_expected(**expected)
+
+
+SCRIPT_V41_FLASH_H200 = SCRIPTS / "deepseek-v4.1-flash-1017-h200.sh"
+
+
+def _v41_flash_h200_run(
+    tmp_path: pathlib.Path, compute_cap: str = "9.0", **env: str
+) -> subprocess.CompletedProcess:
+    """Run the H200 launcher with a ``tokenspeed`` that prints its arguments.
+
+    ``nvidia-smi`` (the script reads the first GPU's compute capability from
+    it) reports ``compute_cap``.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True, exist_ok=True)
+    (venv / "bin" / "activate").write_text(f'export PATH="{venv}/bin:$PATH"\n')
+    for path, body in {
+        venv / "bin" / "tokenspeed": 'printf "%s\\n" "$@"',
+        bin_dir / "nvidia-smi": f"echo {compute_cap}",
+    }.items():
+        path.write_text(f"#!/usr/bin/env bash\n{body}\n")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir(exist_ok=True)
+    run_env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "VENV_DIR": str(venv),
+        "MODEL_PATH": str(ckpt),
+        "HOST_PORT": "1",
+        "TMPDIR": str(tmp_path),
+        **env,
+    }
+    return subprocess.run(
+        ["bash", str(SCRIPT_V41_FLASH_H200)],
+        env=run_env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _flag(argv: list[str], name: str) -> str:
+    return argv[argv.index(name) + 1]
+
+
+def test_h200_script_defaults_match_the_compared_vllm_limits(tmp_path):
+    out = _v41_flash_h200_run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert argv[:2] == ["serve", str(tmp_path / "ckpt")]
+    expected = {
+        "--tensor-parallel-size": "4",
+        "--port": "1",
+        "--max-num-seqs": "1024",
+        "--chunked-prefill-size": "8192",
+        "--max-cudagraph-capture-size": "256",
+        "--max-model-len": "262144",
+        "--max-total-tokens": "8154069",
+        "--moe-backend": "marlin",
+        "--speculative-algorithm": "DSPARK",
+        "--engram-host-table-layout": "sharded",
+    }
+    assert {name: _flag(argv, name) for name in expected} == expected
+    assert "--enable-prefix-caching" in argv
+    assert "--engram-host-table" in argv
+
+
+def test_h200_script_respects_overrides_and_extra_args(tmp_path):
+    out = _v41_flash_h200_run(
+        tmp_path,
+        MAX_NUM_SEQS="64",
+        MAX_CUDAGRAPH_CAPTURE_SIZE="64",
+        MAX_MODEL_LEN="32768",
+        MOE_BACKEND="triton",
+        CUDA_DEVICES="4,5,6,7",
+        EXTRA_SERVE_ARGS="--allow-reload-forward",
+    )
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert _flag(argv, "--max-num-seqs") == "64"
+    assert _flag(argv, "--max-cudagraph-capture-size") == "64"
+    assert _flag(argv, "--max-model-len") == "32768"
+    assert _flag(argv, "--moe-backend") == "triton"
+    assert argv[-1] == "--allow-reload-forward"
+
+
+@pytest.mark.parametrize(
+    "compute_cap, env",
+    [
+        ("12.0", {}),
+        ("9.0", {"TENSOR_PARALLEL_SIZE": "2", "CUDA_DEVICES": "0,1"}),
+        ("9.0", {"CUDA_DEVICES": "0,1"}),
+    ],
+    ids=["not-sm90", "tp2", "device-count-mismatch"],
+)
+def test_h200_script_refuses_unsupported_launches(tmp_path, compute_cap, env):
+    out = _v41_flash_h200_run(tmp_path, compute_cap, **env)
+    assert out.returncode != 0
+    assert out.stdout == ""
+    assert "ERROR" in out.stderr

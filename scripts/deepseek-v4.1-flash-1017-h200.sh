@@ -21,6 +21,9 @@
 #   - Engram tables (~203 GB FP8): host memory (--engram-host-table). Sharded on
 #     GPU they add ~51 GB/GPU at TP=4 on top of ~77 GB/GPU of weights that cannot
 #     be offloaded, which leaves no KV budget on 141 GB cards.
+#   - Scheduling: 1024 sequences and 8192-token prefill chunks, the limits a
+#     vLLM server for this checkpoint on H200 uses by default, so the two can
+#     be compared at the same concurrency.
 #   - TP must be 4 or 8 and match the CUDA_DEVICES count. TP=2 needs ~154 GB/GPU
 #     for the non-offloadable weights and cannot fit an H200.
 #
@@ -45,11 +48,15 @@
 #   ENABLE_PREFIX_CACHING (1) 0 passes --disable-prefix-caching.
 #   ENABLE_KVSTORE       (0) 0 passes --disable-kvstore.
 #   DTYPE                (bfloat16)
-#   MAX_MODEL_LEN        (32768)
-#   MAX_TOTAL_TOKENS     (262144)
-#   MAX_NUM_SEQS         (32)
+#   MAX_MODEL_LEN        (262144) 1048576 does not fit: the V4.1 decode tables
+#                        are reserved per request slot, MAX_NUM_SEQS x MAX_MODEL_LEN.
+#   MAX_TOTAL_TOKENS     (8154069) an upper bound; the engine sizes the KV cache
+#                        from its memory budget below it (about 3.7 M tokens
+#                        per rank with the other defaults).
+#   MAX_NUM_SEQS         (1024)
 #   CHUNKED_PREFILL_SIZE (8192)
-#   MAX_CUDAGRAPH_CAPTURE_SIZE (32)
+#   MAX_CUDAGRAPH_CAPTURE_SIZE (256) decode batches above it run without a
+#                        graph. 512 leaves no KV pages with 1024 request slots.
 #   GPU_MEMORY_UTILIZATION (empty: engine default)
 #   REASONING_PARSER     (deepseek_v41) empty to omit.
 #   TOOL_CALL_PARSER     (deepseek_v41) empty to omit.
@@ -86,11 +93,11 @@ ENABLE_DSPARK="${ENABLE_DSPARK:-1}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ENABLE_KVSTORE="${ENABLE_KVSTORE:-0}"
 DTYPE="${DTYPE:-bfloat16}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
-MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-262144}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-32}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
+MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-8154069}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-1024}"
 CHUNKED_PREFILL_SIZE="${CHUNKED_PREFILL_SIZE:-8192}"
-MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-32}"
+MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-256}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-}"
 REASONING_PARSER="${REASONING_PARSER-deepseek_v41}"
 TOOL_CALL_PARSER="${TOOL_CALL_PARSER-deepseek_v41}"
