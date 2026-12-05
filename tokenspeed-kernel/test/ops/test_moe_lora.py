@@ -132,7 +132,9 @@ def test_graph_replay_follows_routing_and_slots():
         tw.copy_(ntw)
         ti.copy_(nti)
         g = torch.Generator(device="cuda").manual_seed(seed)
-        row_slots.copy_(torch.randint(-1, SLOTS, (num_tokens,), device="cuda", generator=g))
+        row_slots.copy_(
+            torch.randint(-1, SLOTS, (num_tokens,), device="cuda", generator=g)
+        )
         graph.replay()
         torch.cuda.synchronize()
         expected = _reference(x, w13, w2, tw, ti, weights, row_slots)

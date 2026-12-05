@@ -250,9 +250,10 @@ def fuse_lora(
                 f"{type(component).__name__}"
             )
         rank = lora_a.shape[0]
-        if tuple(lora_a.shape) != (rank, linear.in_features) or tuple(
-            lora_b.shape
-        ) != (linear.out_features, rank):
+        if tuple(lora_a.shape) != (rank, linear.in_features) or tuple(lora_b.shape) != (
+            linear.out_features,
+            rank,
+        ):
             raise ValueError(
                 f"LoRA {path!r}: A {tuple(lora_a.shape)} / B {tuple(lora_b.shape)} "
                 f"do not fit Linear({linear.in_features}, {linear.out_features})"

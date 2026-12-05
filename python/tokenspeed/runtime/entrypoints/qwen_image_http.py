@@ -226,6 +226,8 @@ def serve(argv: list[str], *, host: str | None = None, port: int | None = None) 
     )
     app = create_app(pipeline, served_model_name=config.served_model_name)
     try:
-        uvicorn.run(app, host=host or args.host, port=port or args.port, log_level="info")
+        uvicorn.run(
+            app, host=host or args.host, port=port or args.port, log_level="info"
+        )
     finally:
         pipeline.shutdown()

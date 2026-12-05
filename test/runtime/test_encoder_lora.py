@@ -194,7 +194,10 @@ def test_vision_tower_lora_applies_the_active_adapter_only(tmp_path):
                 return layer.self_attn.q_proj(x), layer.mlp.fc1(x)
 
         q, fc1 = outputs(1)
-        for out, base, leaf in ((q, base_q, "self_attn.q_proj"), (fc1, base_fc1, "mlp.fc1")):
+        for out, base, leaf in (
+            (q, base_q, "self_attn.q_proj"),
+            (fc1, base_fc1, "mlp.fc1"),
+        ):
             a, b = truth[f"vision_tower.vision_model.encoder.layers.1.{leaf}"]
             expected = base + (x @ a.cuda().T) @ b.cuda().T
             torch.testing.assert_close(out, expected, atol=1e-5, rtol=1e-5)

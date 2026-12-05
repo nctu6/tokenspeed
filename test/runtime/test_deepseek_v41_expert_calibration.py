@@ -44,11 +44,19 @@ def _checkpoint_expert(generator):
     """Random packed E2M1 codes and E8M0 scales near 2^0, as a checkpoint holds."""
 
     def tensor(n, k):
-        codes = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, generator=generator)
-        scales = torch.randint(124, 128, (n, k // 32), dtype=torch.uint8, generator=generator)
+        codes = torch.randint(
+            0, 256, (n, k // 2), dtype=torch.uint8, generator=generator
+        )
+        scales = torch.randint(
+            124, 128, (n, k // 32), dtype=torch.uint8, generator=generator
+        )
         return codes, scales
 
-    return {"w1": tensor(INTER, HIDDEN), "w3": tensor(INTER, HIDDEN), "w2": tensor(HIDDEN, INTER)}
+    return {
+        "w1": tensor(INTER, HIDDEN),
+        "w3": tensor(INTER, HIDDEN),
+        "w2": tensor(HIDDEN, INTER),
+    }
 
 
 def _reference(x, experts, ids, weights):
@@ -56,7 +64,10 @@ def _reference(x, experts, ids, weights):
     out = torch.zeros(x.shape[0], HIDDEN, dtype=torch.float32, device=x.device)
     for row in range(x.shape[0]):
         for slot in range(len(ids[row])):
-            w = {k: dequantize_mxfp4_to_bf16(*(t.to(x.device) for t in v)) for k, v in experts[ids[row][slot]].items()}
+            w = {
+                k: dequantize_mxfp4_to_bf16(*(t.to(x.device) for t in v))
+                for k, v in experts[ids[row][slot]].items()
+            }
             gate = (x[row] @ w["w1"].t()).float().clamp(max=LIMIT)
             up = (x[row] @ w["w3"].t()).float().clamp(-LIMIT, LIMIT)
             act = (F.silu(gate) * up * weights[row, slot]).to(x.dtype)
@@ -89,7 +100,9 @@ def test_tensor_parallel_partials_sum_to_the_checkpoint_moe(tmp_path):
     experts = [_checkpoint_expert(generator) for _ in range(EXPERTS)]
     x = torch.randn(7, HIDDEN, generator=generator).to("cuda", torch.bfloat16)
     # Expert 4 is never routed; expert 0 twice by one token is not possible.
-    ids = torch.tensor([[0, 1], [1, 2], [3, 0], [2, 3], [0, 2], [1, 3], [3, 1]], device="cuda")
+    ids = torch.tensor(
+        [[0, 1], [1, 2], [3, 0], [2, 3], [0, 2], [1, 3], [3, 1]], device="cuda"
+    )
     weights = torch.rand(7, 2, generator=generator).to("cuda")
     expected = _reference(x, experts, ids.tolist(), weights)
 
@@ -98,7 +111,9 @@ def test_tensor_parallel_partials_sum_to_the_checkpoint_moe(tmp_path):
         _host_experts(experts, rank, 2, statistics).forward(x, ids, weights)
         for rank in range(2)
     ]
-    torch.testing.assert_close(partials[0] + partials[1], expected, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(
+        partials[0] + partials[1], expected, rtol=2e-2, atol=2e-2
+    )
     # Unsharded, the same experts give the whole output.
     whole = _host_experts(experts, 0, 1, statistics).forward(x, ids, weights)
     torch.testing.assert_close(whole, expected, rtol=2e-2, atol=2e-2)
@@ -237,19 +252,34 @@ def test_select_counts_each_source_equally():
     [
         ({"num_checkpoint_experts": 8, "routed_expert_ids": [[0, 1]]}, "written for 8"),
         ({"num_checkpoint_experts": 4, "routed_expert_ids": [[0, 1]]}, "1 layers"),
-        ({"num_checkpoint_experts": 4, "routed_expert_ids": [[0, 1], [2]]}, "layer 1 lists 1"),
-        ({"num_checkpoint_experts": 4, "routed_expert_ids": [[0, 1], [2, 2]]}, "1 distinct"),
-        ({"num_checkpoint_experts": 4, "routed_expert_ids": [[0, 1], [2, 4]]}, "outside 0..3"),
+        (
+            {"num_checkpoint_experts": 4, "routed_expert_ids": [[0, 1], [2]]},
+            "layer 1 lists 1",
+        ),
+        (
+            {"num_checkpoint_experts": 4, "routed_expert_ids": [[0, 1], [2, 2]]},
+            "1 distinct",
+        ),
+        (
+            {"num_checkpoint_experts": 4, "routed_expert_ids": [[0, 1], [2, 4]]},
+            "outside 0..3",
+        ),
     ],
 )
 def test_expert_ids_file_is_validated(tmp_path, body, error):
     path = tmp_path / "ids.json"
     path.write_text(json.dumps(body))
     with pytest.raises(ValueError, match=error):
-        load_routed_expert_ids(str(path), num_layers=2, num_experts=2, num_checkpoint_experts=4)
+        load_routed_expert_ids(
+            str(path), num_layers=2, num_experts=2, num_checkpoint_experts=4
+        )
 
 
 def test_expert_ids_file_keeps_ids_ascending(tmp_path):
     path = tmp_path / "ids.json"
-    path.write_text(json.dumps({"num_checkpoint_experts": 4, "routed_expert_ids": [[3, 0]]}))
-    assert load_routed_expert_ids(str(path), num_layers=1, num_experts=2, num_checkpoint_experts=4) == [[0, 3]]
+    path.write_text(
+        json.dumps({"num_checkpoint_experts": 4, "routed_expert_ids": [[3, 0]]})
+    )
+    assert load_routed_expert_ids(
+        str(path), num_layers=1, num_experts=2, num_checkpoint_experts=4
+    ) == [[0, 3]]

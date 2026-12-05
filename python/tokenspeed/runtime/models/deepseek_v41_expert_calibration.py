@@ -118,7 +118,9 @@ class RoutingStatistics:
         self.path = path
         self.num_layers = num_layers
         self.num_experts = num_experts
-        self.tokens = torch.zeros(num_layers, num_experts, dtype=torch.int64, device=device)
+        self.tokens = torch.zeros(
+            num_layers, num_experts, dtype=torch.int64, device=device
+        )
         self.weights = torch.zeros(
             num_layers, num_experts, dtype=torch.float64, device=device
         )
@@ -223,9 +225,9 @@ class HostRoutedExperts:
             target = self.w13 if field == "weight" else self.w13_scale
             rows = slice(0, local) if projection == "w1" else slice(local, 2 * local)
             target[expert, rows].copy_(tensor[start : start + local])
-        self.loaded[expert, ("w1", "w3", "w2").index(projection), int(field == "scale")] = (
-            True
-        )
+        self.loaded[
+            expert, ("w1", "w3", "w2").index(projection), int(field == "scale")
+        ] = True
 
     def store_router(self, field: str, tensor: torch.Tensor, device) -> None:
         """Keep the checkpoint router: ``weight`` [E, hidden], ``bias``, ``bias_vl``."""
@@ -320,7 +322,10 @@ def select_routed_experts(sources: Sequence[dict], num_experts: int) -> dict:
     total = sources[0]["num_checkpoint_experts"]
     num_layers = len(sources[0]["weights"])
     for source in sources:
-        if source["num_checkpoint_experts"] != total or len(source["weights"]) != num_layers:
+        if (
+            source["num_checkpoint_experts"] != total
+            or len(source["weights"]) != num_layers
+        ):
             raise ValueError("calibration sources describe different models")
     if not 0 < num_experts <= total:
         raise ValueError(f"num_experts must be in 1..{total}")
@@ -331,13 +336,18 @@ def select_routed_experts(sources: Sequence[dict], num_experts: int) -> dict:
             weights = source["weights"][layer]
             norm = sum(weights)
             if norm <= 0:
-                raise ValueError(f"a calibration source routed nothing in layer {layer}")
+                raise ValueError(
+                    f"a calibration source routed nothing in layer {layer}"
+                )
             for e in range(total):
                 score[e] += weights[e] / norm
-        ids.append(sorted(sorted(range(total), key=lambda e: (-score[e], e))[:num_experts]))
+        ids.append(
+            sorted(sorted(range(total), key=lambda e: (-score[e], e))[:num_experts])
+        )
     weight_kept = [
         [
-            sum(source["weights"][layer][e] for e in ids[layer]) / sum(source["weights"][layer])
+            sum(source["weights"][layer][e] for e in ids[layer])
+            / sum(source["weights"][layer])
             for layer in range(num_layers)
         ]
         for source in sources
@@ -357,7 +367,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     select.add_argument("num_experts", type=int, help="experts to keep per layer")
     select.add_argument("out", help="routed_expert_ids_file to write")
     select.add_argument(
-        "stats", nargs="+", help="routing_calibration_file of each source, weighted equally"
+        "stats",
+        nargs="+",
+        help="routing_calibration_file of each source, weighted equally",
     )
     args = parser.parse_args(argv)
     sources = []

@@ -235,7 +235,11 @@ class RoutedLoraGroups:
 
 
 def routed_lora_gate_up(
-    lora: RoutedLora, x: torch.Tensor, topk_ids: torch.Tensor, w13_rows: int, num_experts: int
+    lora: RoutedLora,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13_rows: int,
+    num_experts: int,
 ) -> tuple[torch.Tensor, RoutedLoraGroups]:
     """Group the routes and compute each route's gate/up delta.
 

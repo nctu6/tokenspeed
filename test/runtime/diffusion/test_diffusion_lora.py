@@ -232,7 +232,11 @@ def test_peft_alpha_comes_from_diffusers_metadata(tmp_path):
     gen = torch.Generator().manual_seed(5)
     lora_a, lora_b = _lora_pair(4, 8, 8, gen)
     path = tmp_path / "lora.safetensors"
-    metadata = {"transformer.lora_alpha": 2, "transformer.r": 4, "transformer.use_dora": False}
+    metadata = {
+        "transformer.lora_alpha": 2,
+        "transformer.r": 4,
+        "transformer.use_dora": False,
+    }
     save_file(
         {
             "transformer.blocks.0.proj.lora_A.weight": lora_a,
@@ -247,8 +251,10 @@ def test_peft_alpha_comes_from_diffusers_metadata(tmp_path):
 
     metadata["transformer.rank_pattern"] = {"proj": 2}
     save_file(
-        {"transformer.blocks.0.proj.lora_A.weight": lora_a,
-         "transformer.blocks.0.proj.lora_B.weight": lora_b},
+        {
+            "transformer.blocks.0.proj.lora_A.weight": lora_a,
+            "transformer.blocks.0.proj.lora_B.weight": lora_b,
+        },
         str(path),
         metadata={"lora_adapter_metadata": json.dumps(metadata)},
     )
