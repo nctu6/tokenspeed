@@ -1447,11 +1447,12 @@ and routing weights after each forward. Send a corpus with `max_tokens` 1, then
 `python -m tokenspeed.runtime.models.deepseek_v41_expert_calibration select
 <stats.json> 128 <ids.json>` keeps each layer's experts with the most routing
 weight. `scripts/deepseek-v4.1-flash-1017.sh` exposes both as
-`EXPERT_IDS_FILE` and `ROUTING_CALIBRATION_FILE`, and at 128 of 384 experts
-defaults to `scripts/deepseek-v4.1-flash-1017_experts128.json`: those experts
-carry 74% of the full model's routing weight on its calibration corpus, the
-first 128 carry 33%, and on held-out text the subset's greedy next token
-matches the full model's at 81% of positions (first 128: 65%).
+`EXPERT_IDS_FILE` and `ROUTING_CALIBRATION_FILE`. Routing weight on the
+calibration corpus is no proof of quality elsewhere: 128 experts chosen from
+chat and code kept 74% of that weight (the first 128 keep 33%) and matched the
+full model's next token more often on similar text, but fell from 0.22 to 0.04
+on multi-step arithmetic. Calibrate on the traffic you serve and check the
+subset on it before relying on one.
 
 Add `--speculative-algorithm DSPARK` for same-checkpoint DSpark decoding.
 The draft seeds its context windows from the decoder's kept rows, and each
