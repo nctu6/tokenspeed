@@ -1163,6 +1163,8 @@ setup(
     install_requires=_selected_install_requires(),
     packages=find_packages(),
     package_data={
+        # Tuned launch configurations, read by file name at run time.
+        "tokenspeed_kernel.ops.lora.triton": ["configs/*/*.json"],
         "tokenspeed_kernel.ops.communication": [
             "_cuda/*.cu",
             "_cuda/*.cuh",
