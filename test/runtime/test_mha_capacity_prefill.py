@@ -54,13 +54,13 @@ class _Cache:
     """KV storage only, already holding every row the prologue would write;
     the backend and the kernels stay real."""
 
-    def __init__(self, generator: torch.Generator):
+    def __init__(self, generator: torch.Generator, head_dim: int = HEAD_DIM):
         pages = MAX_BS * CONTEXT // PAGE_SIZE
         self.key, self.value = (
             torch.randn(
                 pages * PAGE_SIZE,
                 KV_HEADS,
-                HEAD_DIM,
+                head_dim,
                 generator=generator,
                 device="cuda",
             ).bfloat16()
@@ -74,7 +74,7 @@ class _Cache:
         return self.value
 
 
-def _backend(is_draft: bool = False, verify_width: int = 1):
+def _backend(is_draft: bool = False, verify_width: int = 1, head_dim: int = HEAD_DIM):
     from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
     from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
     from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
@@ -83,7 +83,7 @@ def _backend(is_draft: bool = False, verify_width: int = 1):
         backend_name="mha",
         num_attention_heads=Q_HEADS,
         num_kv_heads=KV_HEADS,
-        head_dim=HEAD_DIM,
+        head_dim=head_dim,
         attn_tp_size=1,
     )
     config = AttnConfig(
@@ -122,7 +122,7 @@ def _layer():
 class _Batch:
     """An extend batch: per request a cached prefix and new rows."""
 
-    def __init__(self, prefixes, extends, page_table, generator):
+    def __init__(self, prefixes, extends, page_table, generator, head_dim=HEAD_DIM):
         self.prefixes = torch.tensor(prefixes, dtype=torch.int32)
         self.extends = torch.tensor(extends, dtype=torch.int32)
         self.bs = len(prefixes)
@@ -130,7 +130,7 @@ class _Batch:
         self.page_table = page_table
         self.q, self.k, self.v = (
             torch.randn(
-                self.rows, heads * HEAD_DIM, generator=generator, device="cuda"
+                self.rows, heads * head_dim, generator=generator, device="cuda"
             ).bfloat16()
             for heads in (Q_HEADS, KV_HEADS, KV_HEADS)
         )
@@ -154,7 +154,7 @@ class _Batch:
         )
 
 
-def _setup(seed: int):
+def _setup(seed: int, head_dim: int = HEAD_DIM):
     generator = torch.Generator(device="cuda").manual_seed(seed)
     pages = CONTEXT // PAGE_SIZE
     page_table = (
@@ -162,7 +162,7 @@ def _setup(seed: int):
         .to(torch.int32)
         .view(MAX_BS, pages)
     )
-    return generator, _Cache(generator), page_table
+    return generator, _Cache(generator, head_dim), page_table
 
 
 def _padded(t: torch.Tensor, rows: int) -> torch.Tensor:
@@ -272,6 +272,69 @@ def test_only_captured_target_extend_shapes_run_inline():
     wide.init(backend)
     with pytest.raises(ValueError, match="exceeds"):
         backend.prepare_prefill_metadata(64, SLOTS, ForwardMode.EXTEND, capture=True)
+
+
+def test_a_layer_whose_kernel_is_not_capturable_breaks_over_live_metadata():
+    """One leaf can serve layers its captured shape was not admitted for
+    (Gemma-4: sliding layers at head dim 256, global ones at 512). A layer
+    whose extend kernel cannot take the token capacity does not run inline
+    and, at its break, attends over the live metadata: the padded query rows
+    give the eager result."""
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.paged_attention import PagedAttention
+
+    base_dim = 256
+    variants = {
+        "full": (base_dim, {}),
+        "sliding window": (base_dim, dict(sliding_window_size=48)),
+        "logit cap": (base_dim, dict(logit_cap=30.0)),
+        "wider head": (512, {}),
+    }
+    backend = _backend(head_dim=base_dim)
+    generator, _, page_table = _setup(11, base_dim)
+    batch = _Batch([70, 9], [33, 20], page_table, generator, base_dim)
+    batch.init(backend)
+    if not backend.admits_prefill_graph(TOKENS, SLOTS, ForwardMode.EXTEND):
+        pytest.skip(f"no capturable extend kernel at head dim {base_dim}")
+    assert backend.prepare_prefill_metadata(
+        TOKENS, SLOTS, ForwardMode.EXTEND, capture=True
+    )
+    breaking = 0
+    for name, (head_dim, kwargs) in variants.items():
+        layer = PagedAttention(
+            Q_HEADS,
+            head_dim,
+            head_dim**-0.5,
+            KV_HEADS,
+            0,
+            rotary_emb=None,
+            qk_norm=None,
+            **{"sliding_window_size": -1, **kwargs},
+        )
+        if backend.runs_attention_inline(layer, sinks=False):
+            continue
+        breaking += 1
+        cache = _Cache(generator, head_dim)
+        rows = _Batch([70, 9], [33, 20], page_table, generator, head_dim)
+        reference = _backend(head_dim=base_dim)
+        batch.init(reference)
+        live = reference.forward_extend(
+            rows.q, rows.k, rows.v, layer, None, cache, batch.bs
+        )
+        out = backend.forward_extend(
+            _padded(rows.q, TOKENS),
+            _padded(rows.k, TOKENS),
+            _padded(rows.v, TOKENS),
+            layer,
+            None,
+            cache,
+            batch.bs,
+        )
+        torch.testing.assert_close(
+            out[: batch.rows], live, atol=0, rtol=0, msg=f"{name} layer"
+        )
+    if not breaking:
+        pytest.skip("every layer variant's extend kernel is capturable here")
 
 
 def _routed(backend):

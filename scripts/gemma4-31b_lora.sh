@@ -18,8 +18,5 @@ source "$SCRIPT_DIR/lora_common.sh"
 
 MODEL_PATH="${MODEL_PATH:-/models/google/gemma-4-31B-it}"
 LORA_MODULES="${LORA_MODULES:-fable=/models/LORA/TeichAI/Gemma-4-31B-Fable-5-Agent-Distill-LoRA}"
-# Gemma-4 prefill graphs fail with prefix caching off (q rows != qo_indptr,
-# with or without LoRA; tokenspeed_lora.md), so prefill runs eager.
-EXTRA_SERVE_ARGS="${EXTRA_SERVE_ARGS:---disable-prefill-graph}"
 
 lora_serve gemma4-31b_lora

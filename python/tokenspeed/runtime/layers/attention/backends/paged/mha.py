@@ -1162,9 +1162,14 @@ class MHAAttnBackend(PagedAttentionBackend):
         metadata = self.forward_extend_metadata
         sinks = kwargs.get("sinks")
         if metadata.capacity:
-            return self._forward_extend_capacity(
-                q, layer, token_to_kv_pool, metadata, sinks
-            )
+            if self.runs_attention_inline(layer, sinks=sinks is not None):
+                return self._forward_extend_capacity(
+                    q, layer, token_to_kv_pool, metadata, sinks
+                )
+            # A layer whose extend kernel is not capturable (another head
+            # dim, a sliding window, a logit cap or sinks than the shape was
+            # admitted for) breaks: it runs eagerly over the live metadata.
+            metadata = self._live_extend_metadata
         decode = self.mixed_decode_metadata
         if decode is not None:
             # MIXED: extend tokens first, then each decode request's
