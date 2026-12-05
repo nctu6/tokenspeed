@@ -267,12 +267,31 @@ def _draft_checkpoint(model):
     return weights
 
 
-def test_draft_loads_all_its_experts_under_a_target_expert_subset(monkeypatch):
+@pytest.mark.parametrize("ids_file", [False, True])
+def test_draft_loads_all_its_experts_under_a_target_expert_subset(
+    monkeypatch, tmp_path, ids_file
+):
     # --hf-overrides '{"n_routed_experts": N, "num_checkpoint_experts": M}'
-    # serves the target with its first N experts; the draft's router keeps
-    # every one of its own dspark_n_routed_experts rows.
+    # serves the target with its first N experts, or those a
+    # routed_expert_ids_file names; the draft's router keeps every one of its
+    # own dspark_n_routed_experts rows.
     config = _draft_config()
     config.num_checkpoint_experts = config.n_routed_experts * 3
+    if ids_file:
+        path = tmp_path / "ids.json"
+        total = config.num_checkpoint_experts
+        path.write_text(
+            json.dumps(
+                {
+                    "num_checkpoint_experts": total,
+                    "routed_expert_ids": [
+                        list(range(total - config.n_routed_experts, total))
+                    ]
+                    * config.num_hidden_layers,
+                }
+            )
+        )
+        config.routed_expert_ids_file = str(path)
     _loader_model(monkeypatch, config, 0, "cpu")
     model = DeepseekV41ForCausalLMDSpark(
         SimpleNamespace(text_config=config), _mapping(0, 4, 4), _quant()

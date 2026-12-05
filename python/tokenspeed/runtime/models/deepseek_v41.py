@@ -3317,7 +3317,9 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         self._router_rows: list[torch.Tensor] | None = None
         self.routing_statistics: RoutingStatistics | None = None
         if self.model is not None:
-            self._init_expert_subset(config.text_config)
+            # The model's own config: a DSpark drafter's clears the target's
+            # subset, whose experts and router rows it does not have.
+            self._init_expert_subset(self.model.config)
 
     def _init_expert_subset(self, config) -> None:
         if config.routed_expert_ids_file is not None:
