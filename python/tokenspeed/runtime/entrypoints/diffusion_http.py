@@ -195,6 +195,15 @@ def create_app(
         """Build a generate request; return staged refs that the caller must clean up."""
         extra = _parse_extra_params(extra_params)
         task = str(extra.get("task") or "t2va").lower()
+        served = pipeline.config.served_tasks()
+        if task not in served:
+            # A task whose DiT partition is not loaded would fail inside the
+            # pipeline; refuse it as a bad request instead.
+            raise ValueError(
+                f"task {task!r} is not served by this server "
+                f"(--task-type {pipeline.config.workflow}); it serves "
+                f"{', '.join(sorted(served))}"
+            )
         duration = float(extra.get("duration", 5.0))
 
         multi = _collect_upload_bytes(input_references)
@@ -394,6 +403,11 @@ def create_app(
                 input_references=input_references,
                 audio_reference=audio_reference,
             )
+        except ValueError as exc:
+            # The request itself is invalid (task, references, parameters).
+            cleanup_staged(staged)
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        try:
             result = app.state.generate(req)
         except Exception as exc:
             logger.exception("sync video failed")

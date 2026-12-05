@@ -124,6 +124,19 @@ class H3Config:
             f"workflow={self.workflow!r} must be fl2va, t2va, ref2va, or all"
         )
 
+    def served_tasks(self) -> frozenset[str]:
+        """Request tasks the loaded DiT partitions serve.
+
+        ``fl2va`` and ``t2va`` load ``transformer/``, which serves both;
+        ``ref2va`` loads only ``transformer_ref/``; ``all`` loads both.
+        """
+        workflow = self.load_components_workflow()
+        if workflow == "t2va":
+            return frozenset({"t2va", "fl2va"})
+        if workflow == "ref2va":
+            return frozenset({"ref2va"})
+        return frozenset({"t2va", "fl2va", "ref2va"})
+
     def modular_workflow(self) -> str | None:
         """Deprecated alias kept for callers; prefer ``load_components_workflow``."""
         return self.load_components_workflow()
