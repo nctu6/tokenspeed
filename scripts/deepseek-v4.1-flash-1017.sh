@@ -113,7 +113,8 @@
 #                        defaults to marlin (not MegaMoE); send prompts
 #                        (max_tokens 1), then pick the subset:
 #                          python -m tokenspeed.runtime.models.deepseek_v41_expert_calibration \
-#                            select STATS.json 128 EXPERT_IDS.json
+#                            select 128 EXPERT_IDS.json STATS.json [STATS.json ...]
+#                        (one STATS.json per kind of traffic, weighted equally)
 #   ALLOW_TP2_OOM        default: empty. 1 = bypass the TP=2 weight-fit guard and
 #                        attempt TP=2 with all experts anyway (expected CUDA OOM
 #                        on <128 GiB cards).

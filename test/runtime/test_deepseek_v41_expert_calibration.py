@@ -184,26 +184,52 @@ def test_missing_names_every_unstored_tensor(tmp_path):
     assert len(missing) == 2 * 3 * 2 - 1 + 1
 
 
-def test_select_keeps_the_most_routing_weight_per_layer(tmp_path):
-    stats = {
-        "num_checkpoint_experts": 4,
-        "rows": 10,
-        "tokens": [[5, 1, 9, 5], [0, 4, 4, 2]],
-        "weights": [[1.0, 0.5, 3.0, 1.0], [0.0, 2.0, 1.0, 1.0]],
+def _stats(weights, rows=10):
+    return {
+        "num_checkpoint_experts": len(weights[0]),
+        "rows": rows,
+        "tokens": [[1] * len(w) for w in weights],
+        "weights": weights,
     }
-    result = select_routed_experts(stats, 2)
+
+
+def test_select_keeps_the_most_routing_weight_per_layer(tmp_path):
+    stats = _stats([[1.0, 0.5, 3.0, 1.0], [0.0, 2.0, 1.0, 1.0]])
+    result = select_routed_experts([stats], 2)
     # Ties go to the lower id.
     assert result["routed_expert_ids"] == [[0, 2], [1, 2]]
-    assert result["weight_kept"] == [4.0 / 5.5, 3.0 / 4.0]
-    assert result["tokens_kept"] == [14 / 20, 8 / 10]
+    assert result["weight_kept"] == [[4.0 / 5.5, 3.0 / 4.0]]
     with pytest.raises(ValueError, match="num_experts"):
-        select_routed_experts(stats, 5)
+        select_routed_experts([stats], 5)
 
     stats_path, out = tmp_path / "stats.json", tmp_path / "ids.json"
     stats_path.write_text(json.dumps(stats))
-    main(["select", str(stats_path), "2", str(out)])
-    ids = load_routed_expert_ids(str(out), num_layers=2, num_experts=2, num_checkpoint_experts=4)
+    main(["select", "2", str(out), str(stats_path)])
+    ids = load_routed_expert_ids(
+        str(out), num_layers=2, num_experts=2, num_checkpoint_experts=4
+    )
     assert ids == [[0, 2], [1, 2]]
+
+
+def test_select_counts_each_source_equally():
+    """A source with far fewer tokens (arithmetic next to chat) still keeps
+    the experts it relies on: each source's weights are normalized first."""
+    chat = _stats([[900.0, 800.0, 10.0, 0.0]], rows=10000)
+    math = _stats([[0.0, 1.0, 0.0, 9.0]], rows=100)
+    # Summed raw, chat outvotes math entirely.
+    raw = {
+        **chat,
+        "weights": [[a + b for a, b in zip(chat["weights"][0], math["weights"][0])]],
+    }
+    assert select_routed_experts([raw], 2)["routed_expert_ids"] == [[0, 1]]
+    result = select_routed_experts([chat, math], 2)
+    # Normalized: chat 0.53 0.47 0.01 0, math 0 0.1 0 0.9.
+    assert result["routed_expert_ids"] == [[1, 3]]
+    assert result["weight_kept"][1] == [1.0]
+    with pytest.raises(ValueError, match="different models"):
+        select_routed_experts([chat, _stats([[1.0] * 5])], 2)
+    with pytest.raises(ValueError, match="routed nothing"):
+        select_routed_experts([chat, _stats([[0.0] * 4])], 2)
 
 
 @pytest.mark.parametrize(

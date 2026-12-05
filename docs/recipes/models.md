@@ -1445,8 +1445,9 @@ runs the routed ones from there. Routing and outputs are then the full
 model's, slowly, and rank 0 rewrites the per-layer, per-expert token counts
 and routing weights after each forward. Send a corpus with `max_tokens` 1, then
 `python -m tokenspeed.runtime.models.deepseek_v41_expert_calibration select
-<stats.json> 128 <ids.json>` keeps each layer's experts with the most routing
-weight. `scripts/deepseek-v4.1-flash-1017.sh` exposes both as
+128 <ids.json> <stats.json> [<stats.json> ...]` keeps each layer's experts with
+the most routing weight, every statistics file (one per kind of traffic)
+weighted equally. `scripts/deepseek-v4.1-flash-1017.sh` exposes both as
 `EXPERT_IDS_FILE` and `ROUTING_CALIBRATION_FILE`. Routing weight on the
 calibration corpus is no proof of quality elsewhere: 128 experts chosen from
 chat and code kept 74% of that weight (the first 128 keep 33%) and matched the

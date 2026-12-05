@@ -38,7 +38,11 @@ the file after every forward. ``select`` turns it into a
 ``routed_expert_ids_file``:
 
     python -m tokenspeed.runtime.models.deepseek_v41_expert_calibration \\
-        select STATS.json NUM_EXPERTS OUT.json
+        select NUM_EXPERTS OUT.json STATS.json [STATS.json ...]
+
+with one statistics file per kind of traffic; each counts equally. Check a
+subset on the served tasks: one picked from chat and code alone kept 74% of
+their routing weight and lost most of the model's arithmetic.
 
 Calibration runs eager: it reads the routed counts on the host.
 """
@@ -300,30 +304,49 @@ class HostRoutedExperts:
         return out
 
 
-def select_routed_experts(stats: dict, num_experts: int) -> dict:
-    """The ``num_experts`` experts of each layer with the most routing weight.
+def select_routed_experts(sources: Sequence[dict], num_experts: int) -> dict:
+    """Each layer's ``num_experts`` experts with the most routing weight.
 
-    Returns a ``routed_expert_ids_file`` body; ``weight_kept`` and
-    ``tokens_kept`` give per layer the fraction of the calibration's routing
-    weight and routed tokens on the kept experts.
+    Every source (a calibration run's statistics, one per kind of traffic)
+    counts equally: its per-layer weights are normalized to sum to one before
+    they are added, so a source with fewer tokens is not outvoted.
+
+    Returns a ``routed_expert_ids_file`` body. ``weight_kept`` gives per
+    source and layer the fraction of that source's routing weight on the kept
+    experts.
     """
-    total = stats["num_checkpoint_experts"]
+    if not sources:
+        raise ValueError("select needs at least one calibration source")
+    total = sources[0]["num_checkpoint_experts"]
+    num_layers = len(sources[0]["weights"])
+    for source in sources:
+        if source["num_checkpoint_experts"] != total or len(source["weights"]) != num_layers:
+            raise ValueError("calibration sources describe different models")
     if not 0 < num_experts <= total:
         raise ValueError(f"num_experts must be in 1..{total}")
-    ids, weight_kept, tokens_kept = [], [], []
-    for weights, tokens in zip(stats["weights"], stats["tokens"]):
-        kept = sorted(
-            sorted(range(total), key=lambda e: (-weights[e], e))[:num_experts]
-        )
-        ids.append(kept)
-        weight_kept.append(sum(weights[e] for e in kept) / max(sum(weights), 1e-30))
-        tokens_kept.append(sum(tokens[e] for e in kept) / max(sum(tokens), 1))
+    ids = []
+    for layer in range(num_layers):
+        score = [0.0] * total
+        for source in sources:
+            weights = source["weights"][layer]
+            norm = sum(weights)
+            if norm <= 0:
+                raise ValueError(f"a calibration source routed nothing in layer {layer}")
+            for e in range(total):
+                score[e] += weights[e] / norm
+        ids.append(sorted(sorted(range(total), key=lambda e: (-score[e], e))[:num_experts]))
+    weight_kept = [
+        [
+            sum(source["weights"][layer][e] for e in ids[layer]) / sum(source["weights"][layer])
+            for layer in range(num_layers)
+        ]
+        for source in sources
+    ]
     return {
         "num_checkpoint_experts": total,
-        "calibration_rows": stats["rows"],
+        "calibration_rows": [source["rows"] for source in sources],
         "routed_expert_ids": ids,
         "weight_kept": weight_kept,
-        "tokens_kept": tokens_kept,
     }
 
 
@@ -331,19 +354,24 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     select = sub.add_parser("select", help="write a routed_expert_ids_file")
-    select.add_argument("stats", help="routing_calibration_file of a calibration run")
     select.add_argument("num_experts", type=int, help="experts to keep per layer")
     select.add_argument("out", help="routed_expert_ids_file to write")
+    select.add_argument(
+        "stats", nargs="+", help="routing_calibration_file of each source, weighted equally"
+    )
     args = parser.parse_args(argv)
-    with open(args.stats) as handle:
-        result = select_routed_experts(json.load(handle), args.num_experts)
+    sources = []
+    for path in args.stats:
+        with open(path) as handle:
+            sources.append(json.load(handle))
+    result = select_routed_experts(sources, args.num_experts)
     with open(args.out, "w") as handle:
         json.dump(result, handle)
-    kept = result["weight_kept"]
-    print(
-        f"{len(kept)} layers from {result['calibration_rows']} token rows: routing "
-        f"weight kept min {min(kept):.3f}, mean {sum(kept) / len(kept):.3f}"
-    )
+    for path, kept in zip(args.stats, result["weight_kept"]):
+        print(
+            f"{path}: routing weight kept per layer min {min(kept):.3f}, "
+            f"mean {sum(kept) / len(kept):.3f}"
+        )
 
 
 if __name__ == "__main__":
