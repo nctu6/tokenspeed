@@ -441,7 +441,8 @@ def _mxfp4_layer(monkeypatch, backend: str, tp_rank: int):
 
 
 @pytest.mark.parametrize(
-    "backend, planned", [("flashinfer_cutlass", 640), ("marlin", 576)]
+    "backend, planned",
+    [("flashinfer_cutlass", 640), ("marlin", 576), ("deep_gemm_fp4", 576)],
 )
 def test_cutlass_mxfp4_pads_ispp_to_its_alignment(monkeypatch, backend, planned):
     """Only an explicit flashinfer_cutlass backend pads 576 to the next
@@ -449,6 +450,15 @@ def test_cutlass_mxfp4_pads_ispp_to_its_alignment(monkeypatch, backend, planned)
     assert expert_mod.CUTLASS_MXFP4_ISPP_ALIGNMENT == 128
     _, plan = _mxfp4_layer(monkeypatch, backend, tp_rank=0)
     assert plan["ispp"] == planned
+
+
+def test_deep_gemm_fp4_plans_fp8_activations_without_the_flag(monkeypatch):
+    """The DeepGEMM FP8 x FP4 backend always quantizes activations to FP8, so the
+    explicit backend plans for them (and Marlin keeps its input dtype)."""
+    _, plan = _mxfp4_layer(monkeypatch, "deep_gemm_fp4", tp_rank=0)
+    assert plan["internal_activation_dtype"] == "fp8"
+    _, marlin_plan = _mxfp4_layer(monkeypatch, "marlin", tp_rank=0)
+    assert marlin_plan["internal_activation_dtype"] == "input"
 
 
 def test_cutlass_mxfp4_padded_shards_hold_every_channel_once(monkeypatch):

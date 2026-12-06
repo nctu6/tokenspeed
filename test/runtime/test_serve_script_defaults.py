@@ -483,7 +483,7 @@ def test_h200_script_defaults_match_the_compared_vllm_limits(tmp_path):
         "--max-cudagraph-capture-size": "256",
         "--max-model-len": "262144",
         "--max-total-tokens": "8154069",
-        "--moe-backend": "marlin",
+        "--moe-backend": "deep_gemm_fp4",
         "--speculative-algorithm": "DSPARK",
         "--engram-host-table-layout": "sharded",
     }

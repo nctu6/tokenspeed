@@ -14,12 +14,16 @@
 #     nothing to select here.
 #   - Dense projections: BF16 weights widened from the checkpoint (sm90 has no
 #     32-wide FP8 block GEMM); nothing to select here.
-#   - MoE: --moe-backend marlin, plain TP (no expert parallel). The FlashInfer
-#     CUTLASS MXFP4 kernels need a per-rank intermediate size that is a
-#     multiple of 128 (576 at TP=4), so `auto` keeps Marlin here;
-#     MOE_BACKEND=flashinfer_cutlass pads it to 640 (+11% expert weight bytes),
-#     which leaves no KV pages next to the 1024-request reserve of the default
-#     MAX_NUM_SEQS (it fits at MAX_NUM_SEQS=512).
+#   - MoE: --moe-backend deep_gemm_fp4, plain TP (no expert parallel). The
+#     routed experts stay MXFP4 in memory (68 GB/GPU at TP=4) and run on
+#     DeepGEMM's SM90 FP8 x FP4 grouped GEMM with FP8 activations; the
+#     per-rank intermediate size of 576 needs no padding. Measured on H200
+#     (tokenspeed_h200.md): about 1.6x faster MoE than Marlin W4A16 at 4-8k
+#     tokens per round, and it fits at the default MAX_NUM_SEQS. Alternatives:
+#     MOE_BACKEND=marlin (W4A16, BF16 activations, no activation rounding);
+#     MOE_BACKEND=flashinfer_cutlass pads 576 to 640 (+11% expert weight
+#     bytes), which leaves no KV pages next to the 1024-request reserve (it
+#     fits at MAX_NUM_SEQS=512).
 #   - Engram tables (~203 GB FP8): host memory (--engram-host-table). Sharded on
 #     GPU they add ~51 GB/GPU at TP=4 on top of ~77 GB/GPU of weights that cannot
 #     be offloaded, which leaves no KV budget on 141 GB cards.
@@ -44,7 +48,7 @@
 #   HOST_PORT            (8977) the script exits if it is in use.
 #   CUDA_DEVICES         (0,1,2,3)
 #   TENSOR_PARALLEL_SIZE (4) must match the CUDA_DEVICES count; 4 or 8.
-#   MOE_BACKEND          (marlin) any --moe-backend value. mega_moe is not
+#   MOE_BACKEND          (deep_gemm_fp4) any --moe-backend value. mega_moe is not
 #                        available on sm90.
 #   ENABLE_DSPARK        (1) --speculative-algorithm DSPARK; 0 to disable.
 #   ENABLE_PREFIX_CACHING (1) 0 passes --disable-prefix-caching.
@@ -90,7 +94,7 @@ SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-test}"
 HOST_PORT="${HOST_PORT:-8977}"
 CUDA_DEVICES="${CUDA_DEVICES:-0,1,2,3}"
 TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-4}"
-MOE_BACKEND="${MOE_BACKEND:-marlin}"
+MOE_BACKEND="${MOE_BACKEND:-deep_gemm_fp4}"
 ENABLE_DSPARK="${ENABLE_DSPARK:-1}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ENABLE_KVSTORE="${ENABLE_KVSTORE:-0}"

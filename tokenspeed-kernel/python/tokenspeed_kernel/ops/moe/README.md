@@ -948,6 +948,16 @@ one collective with no 128-token chunk loop. All layers and captured capacities
 continue to share stable workspace addresses. Kimi K3 writes packed activations
 and routes directly into views of this full-capacity symmetric allocation.
 
+## DeepGEMM SM90 FP8 x FP4 experts (`deep_gemm_fp4.py`)
+
+`--moe-backend deep_gemm_fp4` runs MXFP4 routed experts on Hopper through DeepGEMM's `sm90_m_grouped_fp8_fp4_gemm_contiguous`. The weights stay FP4 (E2M1 with 1x32 UE8M0 scales) in global memory, so DeepSeek-V4.1-Flash at TP=4 keeps its 576-wide intermediate (no padding, no extra bytes); Hopper has no FP4 tensor core, so the kernel widens the weights to E4M3 in registers and runs FP8 WGMMA. Activations are quantized to E4M3 with one FP32 scale per row (the same few-percent-of-error trade as `--moe-mxfp4-fp8-activation`; the explicit backend plans for FP8 activations by itself).
+
+- Arch: exactly sm90 (`CAPABILITY`). Priority `PORTABLE`, below the FlashInfer W4A8 leaf that shares its `fp8` trait, so only the explicit backend selects it. Alignment: `ispp % 64`, `hidden % 128`; no expert parallelism, standard SwiGLU with an optional clamp only (anything else is rejected, not dropped).
+- Weight load (`deep_gemm_fp4_moe_weights`): `deep_gemm.sm90_pack_fp4_weights` rewrites each tensor into the kernel's tile layout. The weight bytes are rewritten in place; the scales become `[E, N / 128, ceil(K / 128), 128, 4]` and replace their parameters.
+- Per call: `moe_align_block_size` (Marlin's), then `_deep_gemm/fp4_w4a8.py`: row map and group layout, gather + quantize, GEMM1, SwiGLU + quantize, GEMM2, weighted FP32 combine. Every buffer has the worst-case row count of the batch size and the Triton kernels skip rows past the device-side total, so the call is CUDA-graph safe; the Triton kernels take no per-batch compile-time value.
+- `block_m_for` picks the GEMM row block (16 / 32 / 64 / 128) from the average routes per expert; all four are JIT-compiled by the leaf's warmup.
+- Tests: `test/nvidia/test_deep_gemm_fp4_moe.py` (float32 reference from the dequantized weights, empty experts, in-place repack, graph replay, no Triton recompiles), `test/test_deep_gemm_fp4_moe_registry.py` (only sm90 admits the leaf). The kernel's own tests are in DeepGEMM `tests/test_sm90_fp8_fp4.py`.
+
 ## DeepSeek V4 MegaMoE shared expert (`deep_gemm.py`)
 
 DeepGEMM's MXFP4 MegaMoE can run one MXFP8 shared expert of the routed

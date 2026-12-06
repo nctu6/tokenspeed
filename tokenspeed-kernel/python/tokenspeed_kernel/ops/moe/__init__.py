@@ -2550,6 +2550,7 @@ import tokenspeed_kernel.ops.moe.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.deep_ep  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.deep_gemm  # noqa: E402,F401
+import tokenspeed_kernel.ops.moe.deep_gemm_fp4  # noqa: E402,F401
 from tokenspeed_kernel.ops.moe.deep_gemm import MEGA_MOE_AUTO_FEATURE  # noqa: E402
 import tokenspeed_kernel.ops.moe.flashinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.moe.gluon  # noqa: E402,F401

@@ -309,6 +309,11 @@ class MoELayer(torch.nn.Module):
                 internal_activation_dtype = "fp8"
             elif getattr(self.quant_config, "use_dynamic_mxfp4_activations", False):
                 internal_activation_dtype = "mxfp4"
+            # DeepGEMM's SM90 FP8 x FP4 grouped GEMM always quantizes the
+            # activations to FP8, so the explicit backend plans for them
+            # without --moe-mxfp4-fp8-activation.
+            if get_moe_backend().value == "deep_gemm_fp4":
+                internal_activation_dtype = "fp8"
         # --moe-mxfp4-fp8-activation: FP8 activations for every MXFP4 routed
         # expert layer in the model. "fp8" matches only the FlashInfer cutlass
         # W4A8 registration, so the flag fails closed where that kernel is

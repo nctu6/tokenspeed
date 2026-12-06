@@ -4468,7 +4468,8 @@ class ServerArgs:
             type=str,
             default=ServerArgs.moe_backend,
             help="MoE runner backend: auto, triton, gluon, flashinfer_trtllm, "
-            "flashinfer_cutlass, flashinfer_cutedsl, deep_gemm, mega_moe, "
+            "flashinfer_cutlass, flashinfer_cutedsl, deep_gemm, deep_gemm_fp4 "
+            "(Hopper MXFP4 experts on DeepGEMM's FP8 x FP4 grouped GEMM), mega_moe, "
             "gluon_petit, or a registered plugin solution. Under --numerics "
             "rl-bitwise the selected kernel must declare batch invariance.",
         )
