@@ -61,7 +61,7 @@ def _make_drafter(mapping):
     drafter.spec_num_tokens = 6
     drafter.block_size = 5
     drafter.adaptive_min_batch_size = 4
-    drafter.verify_budget_policy = VerifyBudgetPolicy(True, 4, 6, 0.02)
+    drafter.verify_budget_policy = VerifyBudgetPolicy(True, 4, 6, 0.02, None)
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
 
     drafter.confidence_scores = torch.full((4, 5), float("inf"), device="cuda")

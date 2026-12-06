@@ -13,13 +13,31 @@ Add these options to a supported DeepSeek V4.1 DSpark deployment:
 ```
 
 The threshold is the largest actual local batch among attention ranks, not client
-concurrency. For balanced DP8, C32 gives local BS4. For TP8 with DP1, C32 gives
+concurrency. A batch padded up to a captured graph size is eligible: it uses the
+padded graph's measured costs, and its padding rows keep one anchor each but get
+no draft rows. For balanced DP8, C32 gives local BS4. For TP8 with DP1, C32 gives
 local BS32. Reaching the threshold permits adaptation but does not guarantee
 that a shorter graph will be selected.
 
+To bound the inter-token latency of requests whose drafts keep failing, add
+`--dsv41-dspark-max-step-fraction <f>` with `0 < f < 1`. A request that accepts
+no draft advances one token per step, so the step cost is its inter-token
+latency. With the bound the policy only selects steps whose calibrated cost,
+including the policy overhead, is at most `f` times the full-width step at the
+same batch size and context, and keeps the best expected tokens per millisecond
+among them. A fraction rather than a fixed time keeps some speculation at every
+batch size; a fixed time that forces anchors-only verification at large batches
+makes the whole batch advance in lockstep, so requests finish together and the
+next wave arrives as one burst.
+When even the cheapest calibrated step exceeds the bound, that step runs. A
+batch without calibration for its context keeps full verification, so the bound
+does not apply there. Prefill CUDA graphs stay enabled; a mixed round with
+packed rows runs eager prefill.
+
 ## Runtime requirements
 
-Adaptive verification requires greedy sampling, CUDA graphs and a globally
+Adaptive verification requires the `greedy` or `flashinfer` sampling backend,
+CUDA graphs and a globally
 decode-or-idle step. DP ranks share a physical graph capacity; their actual
 request counts may differ, including empty ranks. The service validates additional model and
 parallelism restrictions. Synthetic acceptance is unsupported.
@@ -57,6 +75,14 @@ Logs report `startup profile complete`, `startup profile unavailable` and
 loaded calibration regions. Synthetic timings do not reproduce every
 workload's routing, acceptance or memory locality; verify gains with paired
 application measurements.
+
+With `flashinfer`, the packed logits are laid out as the native window rows
+(columns past a request's computed rows read any computed row) and the usual
+target-only chain kernel runs; each request's chain is then cut at its computed
+rows. The token at window position `j` is a sample of row `j`'s target
+distribution whether the draft there was accepted or not, so the cut emits what
+a native verify of the shorter draft emits, exactly for greedy requests and in
+distribution for sampled ones.
 
 ## Verification layout
 

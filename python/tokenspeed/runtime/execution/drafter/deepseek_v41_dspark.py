@@ -195,6 +195,9 @@ class DeepseekV41DSpark(BaseDrafter):
                 min_batch_size=self.adaptive_min_batch_size,
                 verify_width=self.spec_num_tokens,
                 min_gain=0.02,
+                max_step_fraction=global_server_args_dict[
+                    "dsv41_dspark_max_step_fraction"
+                ],
             )
             self.verify_graph_token_step = 16
         self.verify_feedback = (
@@ -632,22 +635,28 @@ class DeepseekV41DSpark(BaseDrafter):
             not self.verify_budget_policy.admits(
                 batch_size=actual_bs, graph_batch_size=padded_bs
             )
-            or actual_bs not in self._verify_budget_buffers
+            or padded_bs not in self._verify_budget_buffers
         ):
             return full
         self._poll_verify_feedback()
-        buffers = self._verify_budget_buffers[actual_bs]
+        # The allocation graph of the padded batch: padding rows (past the
+        # live count in packet[2]) keep an anchor and get no draft rows.
+        buffers = self._verify_budget_buffers[padded_bs]
         tp = int(self.draft_model.mapping.attn.tp_size)
         rank = int(self.draft_model.mapping.attn.tp_rank)
         selected = full
         scores = None
         if rank == 0:
-            scores = self.verify_feedback.scores()
-            bounds = self.verify_feedback.context_bounds()
-            if scores is not None and bounds is not None:
+            # Requests admitted in the last two rounds have no feedback yet and
+            # are verified at full width; the rest share the budget. Their
+            # contexts are not known here, so the cost profile is chosen from
+            # the others' (it changes the choice, never the outputs).
+            scores = self.verify_feedback.partial_scores()
+            bounds = self.verify_feedback.partial_context_bounds()
+            if scores is not None and len(scores) == actual_bs and bounds is not None:
                 for profile in self._verify_calibrations:
                     if profile.covers(
-                        batch_size=actual_bs,
+                        batch_size=padded_bs,
                         min_context=bounds[0],
                         max_context=bounds[1],
                     ):
@@ -663,8 +672,11 @@ class DeepseekV41DSpark(BaseDrafter):
         # All TP ranks participate even when their local async feedback is late.
         packet = torch.zeros(buffers.packet.shape, dtype=torch.float32, pin_memory=True)
         packet[0] = selected
+        packet[2] = actual_bs
         if rank == 0 and selected != full:
-            packet[3:].copy_(torch.tensor(scores, dtype=torch.float32).flatten())
+            packet[3 : 3 + actual_bs * self.block_size].copy_(
+                torch.tensor(scores, dtype=torch.float32).flatten()
+            )
         if tp > 1:
             torch.distributed.broadcast(
                 packet,
@@ -676,9 +688,9 @@ class DeepseekV41DSpark(BaseDrafter):
             selected = int(packet[0].item())
         if selected != full:
             buffers.packet.copy_(packet, non_blocking=True)
-            source = buffers.packet[3:].view(actual_bs, self.block_size)
+            source = buffers.packet[3:].view(padded_bs, self.block_size)
             self.prepare_verify_budget_layout(
-                source, batch_size=actual_bs, query_capacity=selected
+                source, batch_size=padded_bs, query_capacity=selected
             )
         return selected
 
@@ -731,11 +743,8 @@ class DeepseekV41DSpark(BaseDrafter):
                     indptr_out=self._verify_indptr[: graph_bs + 1],
                     counts_out=buffers.counts,
                     valid_out=buffers.valid,
-                    active_count=(
-                        buffers.packet[2:3]
-                        if self.draft_model.mapping.attn.dp_size > 1
-                        else None
-                    ),
+                    # The live count of a padded batch, on every topology.
+                    active_count=buffers.packet[2:3],
                     latest_scores=(
                         self.confidence_scores
                         if self.draft_model.mapping.attn.dp_size > 1
@@ -830,7 +839,8 @@ class DeepseekV41DSpark(BaseDrafter):
                     "runtime": {
                         k: v
                         for k, v in global_server_args_dict.items()
-                        if k != "mapping"
+                        # Selection only; the measured costs do not depend on it.
+                        if k not in ("mapping", "dsv41_dspark_max_step_fraction")
                     },
                     "dtype": args.dtype,
                     "quantization": args.quantization,
@@ -973,7 +983,7 @@ class DeepseekV41DSpark(BaseDrafter):
             or max(ctx.global_bs or (ctx.bs,)) < self.adaptive_min_batch_size
             or (
                 self.draft_model.mapping.attn.dp_size == 1
-                and (graph_bs != ctx.bs or ctx.bs < self.adaptive_min_batch_size)
+                and ctx.bs < self.adaptive_min_batch_size
             )
         ):
             return

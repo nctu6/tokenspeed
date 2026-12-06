@@ -30,6 +30,18 @@
 #   - Scheduling: 1024 sequences and 8192-token prefill chunks, the limits a
 #     vLLM server for this checkpoint on H200 uses by default, so the two can
 #     be compared at the same concurrency.
+#   - Short prompts first (--enable-short-prefill-first): new prompts are
+#     admitted by uncached tokens, so a short turn does not queue behind every
+#     8192-token chunk of a cold 100k+-token prompt (agentX C=16 TTFT p99 1684
+#     -> 1475 ms in tokenspeed_h200.md).
+#   - Adaptive DSpark verification (ADAPTIVE_DSPARK=1): from 32 decodes per
+#     rank, each step verifies a confidence-allocated subset of the draft rows
+#     on a graph whose measured cost is at most 0.68 of the full-width step
+#     (docs/guides/dsv41-adaptive-dspark.md). Requests whose drafts keep
+#     failing advance about one token per step, so this cuts their
+#     inter-token latency (RAG C=128 ITL p99 72 -> 55 ms). Startup captures
+#     the extra decode graphs (about 16 min) and measures their costs (about
+#     25 min, cached under $XDG_CACHE_HOME/tokenspeed/adaptive-dspark).
 #   - TP must be 4 or 8 and match the CUDA_DEVICES count. TP=2 needs ~154 GB/GPU
 #     for the non-offloadable weights and cannot fit an H200.
 #
@@ -51,6 +63,9 @@
 #   MOE_BACKEND          (deep_gemm_fp4) any --moe-backend value. mega_moe is not
 #                        available on sm90.
 #   ENABLE_DSPARK        (1) --speculative-algorithm DSPARK; 0 to disable.
+#   ADAPTIVE_DSPARK      (1) adaptive DSpark verification (needs ENABLE_DSPARK=1);
+#                        0 verifies every draft row.
+#   SHORT_PREFILL_FIRST  (1) 0 keeps prompt admission in arrival order.
 #   ENABLE_PREFIX_CACHING (1) 0 passes --disable-prefix-caching.
 #   ENABLE_KVSTORE       (0) 0 passes --disable-kvstore.
 #   DTYPE                (bfloat16)
@@ -78,7 +93,7 @@
 # Usage:
 #   ./scripts/deepseek-v4.1-flash-1017-h200.sh
 #   EXTRA_SERVE_ARGS=--allow-reload-forward ./scripts/deepseek-v4.1-flash-1017-h200.sh
-#   ENABLE_DSPARK=0 ./scripts/deepseek-v4.1-flash-1017-h200.sh
+#   ENABLE_DSPARK=0 ADAPTIVE_DSPARK=0 ./scripts/deepseek-v4.1-flash-1017-h200.sh
 #   MOE_BACKEND=auto ./scripts/deepseek-v4.1-flash-1017-h200.sh
 set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
@@ -96,6 +111,8 @@ CUDA_DEVICES="${CUDA_DEVICES:-0,1,2,3}"
 TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-4}"
 MOE_BACKEND="${MOE_BACKEND:-deep_gemm_fp4}"
 ENABLE_DSPARK="${ENABLE_DSPARK:-1}"
+ADAPTIVE_DSPARK="${ADAPTIVE_DSPARK:-1}"
+SHORT_PREFILL_FIRST="${SHORT_PREFILL_FIRST:-1}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ENABLE_KVSTORE="${ENABLE_KVSTORE:-0}"
 DTYPE="${DTYPE:-bfloat16}"
@@ -130,7 +147,7 @@ if [[ "${_NDEV}" -ne "${TENSOR_PARALLEL_SIZE}" ]]; then
     echo "ERROR: CUDA_DEVICES='$CUDA_DEVICES' has ${_NDEV} device(s) but TENSOR_PARALLEL_SIZE=${TENSOR_PARALLEL_SIZE}." >&2
     exit 1
 fi
-for _flag in ENABLE_DSPARK ENABLE_PREFIX_CACHING ENABLE_KVSTORE; do
+for _flag in ENABLE_DSPARK ADAPTIVE_DSPARK SHORT_PREFILL_FIRST ENABLE_PREFIX_CACHING ENABLE_KVSTORE; do
     if [[ "${!_flag}" != "0" && "${!_flag}" != "1" ]]; then
         echo "ERROR: ${_flag} must be 0 or 1." >&2
         exit 1
@@ -159,7 +176,7 @@ else
     exit 1
 fi
 
-echo "[deepseek-v4.1-flash-1017-h200] arch=sm90 CUDA_DEVICES=${CUDA_DEVICES} TP=${TENSOR_PARALLEL_SIZE} moe_backend=${MOE_BACKEND} dspark=${ENABLE_DSPARK} kvstore=${ENABLE_KVSTORE} prefix_caching=${ENABLE_PREFIX_CACHING} MAX_MODEL_LEN=${MAX_MODEL_LEN} MAX_TOTAL_TOKENS=${MAX_TOTAL_TOKENS} MAX_NUM_SEQS=${MAX_NUM_SEQS} cudagraph_cap=${MAX_CUDAGRAPH_CAPTURE_SIZE} gpu_mem_util=${GPU_MEMORY_UTILIZATION:-engine_default} engram_host_table=${ENGRAM_HOST_TABLE:-off} lm_only=${LANGUAGE_MODEL_ONLY:-off} NCCL_NET_PLUGIN=${NCCL_NET_PLUGIN} port=${HOST_PORT} model=${MODEL_PATH}" >&2
+echo "[deepseek-v4.1-flash-1017-h200] arch=sm90 CUDA_DEVICES=${CUDA_DEVICES} TP=${TENSOR_PARALLEL_SIZE} moe_backend=${MOE_BACKEND} dspark=${ENABLE_DSPARK} adaptive_dspark=${ADAPTIVE_DSPARK} short_prefill_first=${SHORT_PREFILL_FIRST} kvstore=${ENABLE_KVSTORE} prefix_caching=${ENABLE_PREFIX_CACHING} MAX_MODEL_LEN=${MAX_MODEL_LEN} MAX_TOTAL_TOKENS=${MAX_TOTAL_TOKENS} MAX_NUM_SEQS=${MAX_NUM_SEQS} cudagraph_cap=${MAX_CUDAGRAPH_CAPTURE_SIZE} gpu_mem_util=${GPU_MEMORY_UTILIZATION:-engine_default} engram_host_table=${ENGRAM_HOST_TABLE:-off} lm_only=${LANGUAGE_MODEL_ONLY:-off} NCCL_NET_PLUGIN=${NCCL_NET_PLUGIN} port=${HOST_PORT} model=${MODEL_PATH}" >&2
 
 # --served-model-name is nargs="+": SPACE-separated names, each its own argv item.
 # shellcheck disable=SC2206
@@ -196,6 +213,17 @@ fi
 if [[ "$ENABLE_DSPARK" == "1" ]]; then
     # Same-checkpoint draft; the block width comes from the checkpoint.
     cmd+=(--speculative-algorithm DSPARK)
+fi
+if [[ "$ADAPTIVE_DSPARK" == "1" ]]; then
+    if [[ "$ENABLE_DSPARK" != "1" ]]; then
+        echo "ERROR: ADAPTIVE_DSPARK=1 needs ENABLE_DSPARK=1 (set ADAPTIVE_DSPARK=0)." >&2
+        exit 1
+    fi
+    cmd+=(--enable-dsv41-adaptive-dspark --dsv41-dspark-min-batch-size 32
+        --dsv41-dspark-max-step-fraction 0.68)
+fi
+if [[ "$SHORT_PREFILL_FIRST" == "1" ]]; then
+    cmd+=(--enable-short-prefill-first)
 fi
 if [[ -n "$GPU_MEMORY_UTILIZATION" ]]; then
     cmd+=(--gpu-memory-utilization "$GPU_MEMORY_UTILIZATION")

@@ -18,6 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import math
+
 import pytest
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
@@ -187,3 +189,17 @@ def test_unequal_batch_shrink_uses_surviving_request_contexts():
     history.prepare(["a"], [1], num_extends=0)
     assert history.scores() == ((1.0, 2.0),)
     assert history.context_bounds() == (100, 106)
+
+
+def test_partial_scores_mark_new_requests_unknown():
+    history = VerifyFeedback(draft_width=2)
+    history.prepare(["a"], [1], num_extends=0)
+    history.publish(history.snapshot(), [[1.0, 2.0]], context_lengths=[100])
+    history.prepare(["a"], [1], num_extends=0)
+    assert history.partial_scores() is None
+    history.prepare(["a", "b"], [1, 2], num_extends=0)
+    # b joined this round: exact feedback refuses the batch, partial keeps a.
+    assert history.scores() is None
+    assert history.partial_scores() == ((1.0, 2.0), (math.inf, math.inf))
+    assert history.partial_context_bounds() == (100, 106)
+    assert history.context_bounds() is None

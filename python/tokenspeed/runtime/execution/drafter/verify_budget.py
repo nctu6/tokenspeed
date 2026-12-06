@@ -35,6 +35,11 @@ class VerifyBudgetPolicy:
     min_batch_size: int
     verify_width: int
     min_gain: float
+    # Upper bound on a step's measured cost as a fraction of the native
+    # full-width step, or None for the throughput-only choice. A request whose
+    # drafts fail advances about one token per step, so the step cost is its
+    # inter-token latency: the bound cuts that tail by at least 1 - fraction.
+    max_step_fraction: float | None
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -45,17 +50,20 @@ class VerifyBudgetPolicy:
             raise ValueError("verify_width must include an anchor and a draft token")
         if not math.isfinite(self.min_gain) or not 0 <= self.min_gain < 1:
             raise ValueError("min_gain must be finite and in [0, 1)")
+        if self.max_step_fraction is not None and not (0 < self.max_step_fraction < 1):
+            raise ValueError("max_step_fraction must be in (0, 1)")
 
     def admits(self, *, batch_size: int, graph_batch_size: int | None) -> bool:
         """Check admission before reading scores or agreeing across TP ranks.
 
-        Padded batches currently retain native verification. Their cost and
-        reward cannot be inferred from a fully occupied graph measurement.
+        A padded graph is admitted: costs are those of its physical batch, and
+        padding rows keep one anchor but earn no reward (select_distributed).
         """
         return (
             self.enabled
             and batch_size >= self.min_batch_size
-            and graph_batch_size == batch_size
+            and graph_batch_size is not None
+            and batch_size <= graph_batch_size
         )
 
     def select(
@@ -119,12 +127,14 @@ class VerifyBudgetPolicy:
             return full
         if not math.isfinite(policy_ms) or policy_ms < 0:
             raise ValueError("policy cost must be finite and nonnegative")
-        if any(
-            not math.isfinite(v)
+        # A row without feedback (non-finite scores) is verified at full width,
+        # as the allocation kernel does: it takes width - 1 draft rows of every
+        # capacity first. Without any finite row there is nothing to allocate.
+        unknown = [
+            sum(1 for row in scores if any(not math.isfinite(v) for v in row))
             for scores in rank_scores
-            for row in scores
-            for v in row
-        ):
+        ]
+        if sum(unknown) == sum(sizes):
             return full
         for q, cost in adaptive_step_ms.items():
             if type(q) is not int or not padded <= q <= full:
@@ -138,27 +148,59 @@ class VerifyBudgetPolicy:
         # requests. Padding retains a physical anchor, but earns no reward.
         # An idle rank contributes neither anchors nor draft gains.
         rewards = [float(sum(sizes))] * (full + 1)
+        rank_gains = []
         for scores in rank_scores:
             gains = []
             for row in scores:
+                if any(not math.isfinite(v) for v in row):
+                    continue
                 survival = 1.0
                 for score in row:
                     exp = math.exp(-abs(score))
                     survival *= 1 / (1 + exp) if score >= 0 else exp / (1 + exp)
                     gains.append(survival)
+            rank_gains.append(gains)
+        # Unknown rows earn the mean full-window reward of the known rows; it is
+        # the same at every feasible capacity, so it only scales the rates.
+        known = sum(sizes) - sum(unknown)
+        unknown_gain = sum(sum(g) for g in rank_gains) / known
+        reserved = max(unknown) * (self.verify_width - 1)
+        for gains, n_unknown in zip(rank_gains, unknown, strict=True):
             gains.sort(reverse=True)
             prefix = [0.0]
             for gain in gains:
                 prefix.append(prefix[-1] + gain)
+            own = n_unknown * (self.verify_width - 1)
             for q in range(padded, full + 1):
-                rewards[q] += prefix[min(q - padded, len(gains))]
-        native_rate = rewards[-1] / native_step_ms
-        best_q = full
-        best_rate = native_rate * (1 + self.min_gain)
+                rewards[q] += (
+                    n_unknown * unknown_gain
+                    + prefix[max(0, min(q - padded - own, len(gains)))]
+                )
+        # With a step bound, the native step is allowed only within it, and the
+        # adaptive graphs only within it. When none fits, the cheapest measured
+        # step is the closest to the bound.
+        bound = (
+            math.inf
+            if self.max_step_fraction is None
+            else self.max_step_fraction * native_step_ms
+        )
+        best_q = None
+        best_rate = -math.inf
+        if native_step_ms <= bound:
+            best_q = full
+            best_rate = rewards[-1] / native_step_ms * (1 + self.min_gain)
+        cheapest_q, cheapest_ms = None, math.inf
         for q, step_ms in sorted(adaptive_step_ms.items(), reverse=True):
-            if q == full:
+            if q == full or q - padded < reserved:
                 continue
-            rate = rewards[q] / (step_ms + policy_ms)
+            cost = step_ms + policy_ms
+            if cost < cheapest_ms:
+                cheapest_q, cheapest_ms = q, cost
+            if cost > bound:
+                continue
+            rate = rewards[q] / cost
             if rate > best_rate:
                 best_q, best_rate = q, rate
+        if best_q is None:
+            return full if cheapest_q is None else cheapest_q
         return best_q

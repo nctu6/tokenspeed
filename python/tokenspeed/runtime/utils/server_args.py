@@ -837,6 +837,7 @@ class ServerArgs:
     speculative_num_draft_tokens: int | None = None
     enable_dsv41_adaptive_dspark: bool = False
     dsv41_dspark_min_batch_size: int = 32
+    dsv41_dspark_max_step_fraction: float | None = None
     synthetic_acceptance_length: float | None = None
     # Standard (draft-prob) rejection sampling for the chain drafters: the
     # drafter samples each step from its own distribution q and records it,
@@ -1117,6 +1118,14 @@ class ServerArgs:
             or self.dsv41_dspark_min_batch_size < 1
         ):
             raise ValueError("DSpark minimum batch size must be a positive integer")
+        if self.dsv41_dspark_max_step_fraction is not None:
+            if not self.enable_dsv41_adaptive_dspark:
+                raise ValueError(
+                    "--dsv41-dspark-max-step-fraction requires "
+                    "--enable-dsv41-adaptive-dspark"
+                )
+            if not 0 < self.dsv41_dspark_max_step_fraction < 1:
+                raise ValueError("DSpark step bound fraction must be in (0, 1)")
         if not self.enable_dsv41_adaptive_dspark:
             return
         if self.enforce_eager:
@@ -1125,13 +1134,14 @@ class ServerArgs:
             raise ValueError("adaptive DSpark requires real acceptance")
         from tokenspeed.runtime.utils.env import envs
 
-        if self.speculative_algorithm != "DSPARK" or self.sampling_backend != "greedy":
+        # Both verify packed rows with the target-only chain rule.
+        if self.speculative_algorithm != "DSPARK" or self.sampling_backend not in (
+            "greedy",
+            "flashinfer",
+        ):
             raise ValueError(
-                "V4.1 adaptive verification requires DSPARK and greedy sampling"
-            )
-        if not self.disable_prefill_graph:
-            raise ValueError(
-                "V4.1 adaptive verification requires --disable-prefill-graph"
+                "V4.1 adaptive verification requires DSPARK and the greedy or "
+                "flashinfer sampling backend"
             )
         if (
             self.kv_parallel_size != 1
@@ -4923,7 +4933,8 @@ class ServerArgs:
             action="store_true",
             default=ServerArgs.enable_dsv41_adaptive_dspark,
             help="Adapt DeepSeek V4.1 DSpark verification capacity using confidence "
-            "and calibrated step costs. Requires greedy sampling and CUDA graphs.",
+            "and calibrated step costs. Requires the greedy or flashinfer sampling "
+            "backend and CUDA graphs.",
         )
         parser.add_argument(
             "--dsv41-dspark-min-batch-size",
@@ -4933,6 +4944,17 @@ class ServerArgs:
             "DSpark, not global request concurrency. Smaller or padded batches "
             "retain full verification; attention DP also requires equal local "
             "decode batch sizes across ranks.",
+        )
+        parser.add_argument(
+            "--dsv41-dspark-max-step-fraction",
+            type=float,
+            default=ServerArgs.dsv41_dspark_max_step_fraction,
+            help="Upper bound on the measured step cost adaptive DSpark may "
+            "select, as a fraction in (0, 1) of the full-width step at the same "
+            "batch size and context. A request whose drafts fail advances about "
+            "one token per step, so this cuts its inter-token latency at some "
+            "cost in throughput; when no calibrated step fits, the cheapest one "
+            "runs. Unset keeps the throughput-only choice.",
         )
         parser.add_argument(
             "--draft-model-path-use-base",

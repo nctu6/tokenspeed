@@ -1930,7 +1930,7 @@ class ModelExecutor:
                 if not self.sampling_backend.supports_packed_verify:
                     raise ValueError(
                         "packed decode requires a sampling backend with packed "
-                        "verification (greedy or triton)"
+                        "verification (greedy, flashinfer or triton)"
                     )
                 packed_kwargs["query_start_loc"] = query_start_loc
             output_tokens, accept_lengths = self.sampling_backend.verify(
@@ -2014,7 +2014,7 @@ class ModelExecutor:
                 if not self.sampling_backend.supports_packed_verify:
                     raise ValueError(
                         "packed decode requires a sampling backend with packed "
-                        "verification (greedy or triton)"
+                        "verification (greedy, flashinfer or triton)"
                     )
                 decode_kwargs["query_start_loc"] = query_start_loc
                 decode_outputs = slice(decode_outputs.start, None)

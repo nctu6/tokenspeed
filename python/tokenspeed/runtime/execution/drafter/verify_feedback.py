@@ -130,6 +130,34 @@ class VerifyFeedback:
             result.append(scores)
         return tuple(result) if result else None
 
+    def partial_scores(self) -> tuple[tuple[float, ...], ...] | None:
+        """N-2 scores per active request; rows without them are all inf.
+
+        A request admitted in the last two rounds has no N-2 feedback yet; an
+        inf row asks the allocator for its full window. None when no active
+        request has feedback.
+        """
+        result = []
+        known = False
+        for slot in self.active:
+            current = self.slots[slot]
+            scores = current.completed.get(current.generation - 2)
+            known |= scores is not None
+            result.append((math.inf,) * self.draft_width if scores is None else scores)
+        return tuple(result) if known else None
+
+    def partial_context_bounds(self) -> tuple[int, int] | None:
+        """context_bounds over the requests that have N-2 lengths."""
+        lengths = []
+        for slot in self.active:
+            current = self.slots[slot]
+            length = current.contexts.get(current.generation - 2)
+            if length is not None:
+                lengths.append(length)
+        if not lengths:
+            return None
+        return min(lengths), max(lengths) + 2 * (self.draft_width + 1)
+
     def context_bounds(self) -> tuple[int, int] | None:
         """Bound current contexts from N-2 lengths without a device readback.
 

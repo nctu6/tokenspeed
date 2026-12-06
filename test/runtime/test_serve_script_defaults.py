@@ -486,10 +486,14 @@ def test_h200_script_defaults_match_the_compared_vllm_limits(tmp_path):
         "--moe-backend": "deep_gemm_fp4",
         "--speculative-algorithm": "DSPARK",
         "--engram-host-table-layout": "sharded",
+        "--dsv41-dspark-min-batch-size": "32",
+        "--dsv41-dspark-max-step-fraction": "0.68",
     }
     assert {name: _flag(argv, name) for name in expected} == expected
     assert "--enable-prefix-caching" in argv
     assert "--engram-host-table" in argv
+    assert "--enable-dsv41-adaptive-dspark" in argv
+    assert "--enable-short-prefill-first" in argv
 
 
 def test_h200_script_respects_overrides_and_extra_args(tmp_path):
@@ -511,14 +515,40 @@ def test_h200_script_respects_overrides_and_extra_args(tmp_path):
     assert argv[-1] == "--allow-reload-forward"
 
 
+def test_h200_script_adaptive_and_short_first_opt_out(tmp_path):
+    out = _v41_flash_h200_run(tmp_path, ADAPTIVE_DSPARK="0", SHORT_PREFILL_FIRST="0")
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert "--speculative-algorithm" in argv
+    for flag in (
+        "--enable-dsv41-adaptive-dspark",
+        "--dsv41-dspark-min-batch-size",
+        "--dsv41-dspark-max-step-fraction",
+    ):
+        assert flag not in argv
+    assert "--enable-short-prefill-first" not in argv
+    # Without DSpark the adaptive default must be turned off explicitly.
+    out = _v41_flash_h200_run(tmp_path, ENABLE_DSPARK="0", ADAPTIVE_DSPARK="0")
+    assert out.returncode == 0, out.stderr
+    assert "--speculative-algorithm" not in out.stdout.splitlines()
+
+
 @pytest.mark.parametrize(
     "compute_cap, env",
     [
         ("12.0", {}),
+        ("9.0", {"ENABLE_DSPARK": "0"}),
+        ("9.0", {"ADAPTIVE_DSPARK": "2"}),
         ("9.0", {"TENSOR_PARALLEL_SIZE": "2", "CUDA_DEVICES": "0,1"}),
         ("9.0", {"CUDA_DEVICES": "0,1"}),
     ],
-    ids=["not-sm90", "tp2", "device-count-mismatch"],
+    ids=[
+        "not-sm90",
+        "adaptive-without-dspark",
+        "adaptive-not-0-or-1",
+        "tp2",
+        "device-count-mismatch",
+    ],
 )
 def test_h200_script_refuses_unsupported_launches(tmp_path, compute_cap, env):
     out = _v41_flash_h200_run(tmp_path, compute_cap, **env)

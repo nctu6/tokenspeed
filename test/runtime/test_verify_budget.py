@@ -28,8 +28,8 @@ import pytest
 from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy
 
 
-def policy(*, enabled=True, min_bs=2, width=6):
-    return VerifyBudgetPolicy(enabled, min_bs, width, 0.02)
+def policy(*, enabled=True, min_bs=2, width=6, max_step_fraction=None):
+    return VerifyBudgetPolicy(enabled, min_bs, width, 0.02, max_step_fraction)
 
 
 @pytest.mark.parametrize(
@@ -37,7 +37,9 @@ def policy(*, enabled=True, min_bs=2, width=6):
     [
         (False, 32, 32, False),
         (True, 1, 2, False),
-        (True, 2, 4, False),
+        # A padded graph is admitted; a batch above its graph is not.
+        (True, 2, 4, True),
+        (True, 3, 2, False),
         (True, 2, None, False),
         (True, 0, 0, False),
         (True, 2, 2, True),
@@ -93,7 +95,11 @@ def test_invalid_cost_measurements(costs):
 
 def test_distributed_budget_uses_all_rank_rewards():
     policy = VerifyBudgetPolicy(
-        enabled=True, min_batch_size=1, verify_width=3, min_gain=0.0
+        enabled=True,
+        min_batch_size=1,
+        verify_width=3,
+        min_gain=0.0,
+        max_step_fraction=None,
     )
     costs = dict(
         graph_batch_size=1,
@@ -112,7 +118,11 @@ def test_distributed_budget_uses_all_rank_rewards():
 
 def test_distributed_budget_preserves_single_rank_selection():
     policy = VerifyBudgetPolicy(
-        enabled=True, min_batch_size=1, verify_width=3, min_gain=0.02
+        enabled=True,
+        min_batch_size=1,
+        verify_width=3,
+        min_gain=0.02,
+        max_step_fraction=None,
     )
     scores = [[1.0, -0.5], [2.0, 0.0]]
     costs = dict(
@@ -129,7 +139,11 @@ def test_distributed_budget_preserves_single_rank_selection():
 @pytest.mark.parametrize("sizes", [(8, 7), (7, 7), (8, 6, 4, 2, 0, 0, 0, 0)])
 def test_distributed_budget_accepts_padding_and_idle_ranks(sizes):
     policy = VerifyBudgetPolicy(
-        enabled=True, min_batch_size=4, verify_width=6, min_gain=0.02
+        enabled=True,
+        min_batch_size=4,
+        verify_width=6,
+        min_gain=0.02,
+        max_step_fraction=None,
     )
     scores = [[[-20.0] * 5 for _ in range(size)] for size in sizes]
     assert (
@@ -158,7 +172,11 @@ def test_distributed_budget_rejects_undersized_graph():
 @pytest.mark.parametrize("sizes", [(2, 1), (1, 0), (2, 2), (0, 0)])
 def test_distributed_budget_matches_exhaustive_prefix_rewards(sizes):
     policy = VerifyBudgetPolicy(
-        enabled=True, min_batch_size=1, verify_width=3, min_gain=0.02
+        enabled=True,
+        min_batch_size=1,
+        verify_width=3,
+        min_gain=0.02,
+        max_step_fraction=None,
     )
     ranks = [
         [[float(rank - row), float(row - rank - 1)] for row in range(size)]
@@ -200,3 +218,54 @@ def test_distributed_budget_matches_exhaustive_prefix_rewards(sizes):
         )
         == expected
     )
+
+
+def test_step_bound_caps_the_selected_step_cost():
+    scores = [[20.0] * 5] * 2  # confident drafts: unbounded choice is the widest
+    costs = {4: 4.0, 8: 7.0}
+    assert choose(policy(), scores, native=10.0, costs=costs) == 12
+    # The native step no longer fits; of the graphs the wider one wins on rate.
+    assert choose(policy(max_step_fraction=0.8), scores, native=10.0, costs=costs) == 8
+    assert choose(policy(max_step_fraction=0.5), scores, native=10.0, costs=costs) == 4
+    # Host overhead counts toward the bound.
+    assert (
+        choose(
+            policy(max_step_fraction=0.7),
+            scores,
+            native=10.0,
+            overhead=0.5,
+            costs=costs,
+        )
+        == 4
+    )
+
+
+def test_step_bound_below_every_cost_selects_the_cheapest_step():
+    scores = [[20.0] * 5] * 2
+    assert (
+        choose(
+            policy(max_step_fraction=0.1), scores, native=10.0, costs={4: 4.0, 8: 7.0}
+        )
+        == 4
+    )
+    # Nothing measured: the bound cannot select a graph, native verification runs.
+    assert choose(policy(max_step_fraction=0.1), scores, native=10.0) == 12
+
+
+@pytest.mark.parametrize("bound", [0.0, -1.0, 1.0, math.inf, math.nan])
+def test_step_bound_must_be_a_fraction(bound):
+    with pytest.raises(ValueError, match="max_step_fraction"):
+        policy(max_step_fraction=bound)
+
+
+def test_rows_without_feedback_keep_full_width():
+    inf = [math.inf] * 5
+    low = [-20.0] * 5
+    costs = {4: 1.0, 8: 1.5, 9: 1.6}
+    # Two live rows in a BS=2 graph: anchors-only (4 rows) would starve the
+    # unknown row, so the smallest feasible capacity is 2 + 5 = 7 -> 8.
+    assert choose(policy(), [inf, low], native=10.0, costs=costs) == 8
+    # Every row unknown: native verification.
+    assert choose(policy(), [inf, inf], native=10.0, costs=costs) == 12
+    # The unknown row's reservation can rule out every graph.
+    assert choose(policy(), [inf, low], native=10.0, costs={4: 1.0, 6: 1.2}) == 12

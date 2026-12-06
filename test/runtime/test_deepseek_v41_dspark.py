@@ -1646,8 +1646,7 @@ def _assert_adaptive_inputs_and_state(adapter):
     [
         (None, None),
         ("speculative_algorithm", "EAGLE3"),
-        ("sampling_backend", "flashinfer"),
-        ("disable_prefill_graph", False),
+        ("sampling_backend", "flashinfer_full"),
         ("kv_parallel_size", 2),
         ("decode_context_parallel_size", 2),
         ("query_context_parallel_size", 2),
@@ -1670,7 +1669,9 @@ def test_adaptive_v41_launch_contract(field, value):
     args.speculative_algorithm = "DSPARK"
     args.sampling_backend = "greedy"
     args.enforce_eager = False
-    args.disable_prefill_graph = True
+    # Prefill graphs stay on: packed verify rows only occur in decode rounds,
+    # and a mixed round with them falls back to eager prefill.
+    args.disable_prefill_graph = False
     args.grammar_backend = "none"
     args.mapping = _mapping(0, 1, 1)
     if field is not None:
@@ -1682,6 +1683,34 @@ def test_adaptive_v41_launch_contract(field, value):
     # With no opt-in, existing launch configurations incur no new restrictions.
     args.enable_dsv41_adaptive_dspark = False
     args.validate_dsv41_adaptive_dspark()
+
+
+@pytest.mark.parametrize(
+    "enabled,bound,valid",
+    [
+        (True, 0.7, True),
+        (True, None, True),
+        (False, None, True),
+        (False, 0.7, False),
+        (True, 0.0, False),
+        (True, 1.0, False),
+    ],
+)
+def test_adaptive_v41_step_bound_contract(enabled, bound, valid):
+    args = ServerArgs.__new__(ServerArgs)
+    args.enable_dsv41_adaptive_dspark = enabled
+    args.dsv41_dspark_max_step_fraction = bound
+    args.speculative_algorithm = "DSPARK"
+    args.sampling_backend = "greedy"
+    args.enforce_eager = False
+    args.disable_prefill_graph = False
+    args.grammar_backend = "none"
+    args.mapping = _mapping(0, 1, 1)
+    if valid:
+        args.validate_dsv41_adaptive_dspark()
+    else:
+        with pytest.raises(ValueError):
+            args.validate_dsv41_adaptive_dspark()
 
 
 @pytest.mark.parametrize(
@@ -1709,7 +1738,7 @@ def test_small_or_padded_batches_keep_full_verification(actual, padded):
 
     drafter = object.__new__(DeepseekV41DSpark)
     drafter.spec_num_tokens = 6
-    drafter.verify_budget_policy = VerifyBudgetPolicy(True, 32, 6, 0.02)
+    drafter.verify_budget_policy = VerifyBudgetPolicy(True, 32, 6, 0.02, None)
     drafter.draft_model = SimpleNamespace(mapping=_mapping(0, 1, 1))
     ctx = ForwardContext(
         attn_backend=None,
@@ -1840,7 +1869,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     drafter.spec_num_tokens = 6
     drafter.block_size = 5
     drafter.adaptive_min_batch_size = 4
-    drafter.verify_budget_policy = VerifyBudgetPolicy(True, 4, 6, 0.02)
+    drafter.verify_budget_policy = VerifyBudgetPolicy(True, 4, 6, 0.02, None)
     drafter.confidence_scores = torch.empty(1, device="cuda")
     drafter.verify_graph_token_step = 4
     drafter._verify_rows = torch.empty(24, dtype=torch.int64, device="cuda")
@@ -1897,6 +1926,23 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     assert drafter._prepare_calibrated_budget(actual_bs=4, padded_bs=4) == 12
     assert drafter._verify_indptr.tolist() == [0, 3, 6, 9, 12]
     assert drafter._verify_budget_buffers[4].valid.item()
+    # A padded batch (3 live rows in the BS=4 graph) uses the BS=4 costs; the
+    # padding row keeps its anchor and gets no draft rows.
+    drafter.verify_feedback.prepare(ids[:3], slots[:3], num_extends=0)
+    drafter.verify_feedback.publish(
+        drafter.verify_feedback.snapshot(),
+        [[0.0 if rank == 0 else -1000.0] * 5] * 3,
+        context_lengths=[120 if rank == 0 else 10000] * 3,
+    )
+    for _ in range(2):
+        drafter.verify_feedback.prepare(ids[:3], slots[:3], num_extends=0)
+    policy = drafter.verify_budget_policy
+    drafter.verify_budget_policy = VerifyBudgetPolicy(True, 3, 6, 0.02, None)
+    assert drafter._prepare_calibrated_budget(actual_bs=3, padded_bs=4) == 12
+    drafter.verify_budget_policy = policy
+    counts = drafter._verify_indptr.diff().tolist()
+    assert sum(counts) == 12 and counts[3] == 1 and min(counts[:3]) >= 3
+    drafter.verify_feedback.prepare(ids, slots, num_extends=0)
     assert drafter._prepare_calibrated_budget(actual_bs=4, padded_bs=8) == 48
     profile = VerifyCalibration(4, 100, 125, 6, 10.0, ((12, 1.0),), 3)
     drafter.install_verify_calibration((profile,), policy_ms=0.0)
@@ -1930,12 +1976,14 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     assert drafter.verify_feedback.scores() == ((1.0,) * 5,) * 4
     # N-2 feedback bounds include two possible full-width decode advances.
     assert drafter.verify_feedback.context_bounds() == (120, 132)
-    # Padded rounds do not publish feedback for an exact-BS allocation.
+    # Padded rounds publish feedback too: their allocation uses the padded graph.
     assert (
         drafter.prepare_decode_graph_token_layout(ctx, actual_bs=4, padded_bs=8) == 48
     )
     drafter.finish_round(ctx, graph_bs=8)
-    assert not drafter._pending_verify_feedback
+    assert len(drafter._pending_verify_feedback) == 1
+    torch.cuda.synchronize()
+    drafter._poll_verify_feedback()
     # Startup-installed costs survive cache reload; no request-side profiling.
     automatic = VerifyCalibration(
         4,
