@@ -76,3 +76,13 @@ MXFP4 indexer with DeepGEMM and DeepSelect. Hopper and portable scorers retain
 per-request windows and reserve one packed index history; their internal query
 tiling remains responsible for bounding score memory. Cache planning uses the
 same capability check as window merging.
+
+Hopper makes one exception (`prefill_paged_index_columns`): requests whose
+history spans at most 2048 key columns are merged into one window and scored
+through the paged kernel, one table row per query, instead of one dense call
+(about ten launches) per request and layer. Each such row re-reads at most
+2048 keys, so the paged call stays within the paged score budget; longer
+histories keep their dense per-request window. DeepGEMM compiles the paged
+schedule kernel per power-of-two batch bound, and the Hopper warmup compiles
+every bound up to 32768 rows, so a merged window of any row count does not
+compile while serving.

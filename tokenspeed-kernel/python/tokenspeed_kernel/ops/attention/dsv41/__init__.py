@@ -670,6 +670,30 @@ def prefill_indexer_batching_supported(index_row_bytes: int) -> bool:
     return is_native_indexer_available() and is_deep_select_available()
 
 
+def prefill_paged_index_columns(index_row_bytes: int) -> int:
+    """Return the largest request history, in key columns, that batches on Hopper.
+
+    Hopper scores a request's prefill window densely, which costs a handful of
+    launches per request and layer. Requests whose history stays within the
+    returned width share one paged scoring call; longer ones keep the dense
+    path.
+
+    Args:
+        index_row_bytes: Index-cache row size; 132 denotes FP8 ``index_v4`` rows.
+
+    Returns:
+        The column bound on Hopper with DeepGEMM, else 0 (no such batching).
+    """
+    if index_row_bytes != 132 or not torch.cuda.is_available():
+        return 0
+
+    from tokenspeed_kernel.ops.attention.dsv41.deep_gemm import (
+        hopper_paged_prefill_columns,
+    )
+
+    return hopper_paged_prefill_columns()
+
+
 def index_topk(
     index_q: torch.Tensor | IndexQueryInput,
     weights: torch.Tensor,

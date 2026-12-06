@@ -4943,6 +4943,101 @@ def test_unbatched_indexer_preserves_request_windows(monkeypatch, reindex):
     assert backend._merge_index_windows(windows, 1, reindex) == windows
 
 
+def test_prefill_layouts_share_addressing_per_compress_ratio_not_batches():
+    backend = _backend("cpu", 2)
+    meta = _extend(backend, _tables("cpu"), [17, 3], [0, 0], [0, 0], [17, 3])
+    plan = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=None
+    )
+    same_a, same_b, other = (
+        backend._prefill_layout(plan, owner, ForwardMode.EXTEND) for owner in (2, 8, 20)
+    )
+    assert backend.spec.compress_ratios[2] == backend.spec.compress_ratios[8]
+    assert backend.spec.compress_ratios[2] != backend.spec.compress_ratios[20]
+    assert same_a is not same_b
+    assert same_a.history_slots is same_b.history_slots
+    # The workspace-reuse check compares batch identity: one owner's histories
+    # must never be taken for another's.
+    assert all(a is not b for a, b in zip(same_a.batches, same_b.batches))
+    assert same_a.batches[0].history_rows != other.batches[0].history_rows
+    assert same_a is backend._prefill_layout(plan, 2, ForwardMode.EXTEND)
+
+
+def test_canonical_prefill_plan_and_layout_match_the_free_window_plan():
+    """Spans-built (canonical) addressing equals the one derived from a device
+    snapshot of the same rows."""
+    backend = _backend("cpu", 2)
+    meta = _extend(backend, _tables("cpu"), [17, 40], [0, 100], [0, 0], [17, 140])
+    fast = backend._swa_query_plan(
+        meta.positions, meta.request_indices, ForwardMode.EXTEND, query_shard=None
+    )
+    free = backend._swa_query_plan(
+        meta.positions.clone(),
+        meta.request_indices.clone(),
+        ForwardMode.EXTEND,
+        query_shard=None,
+    )
+
+    def rows(value):
+        return (
+            torch.arange(value.start, value.stop) if isinstance(value, slice) else value
+        )
+
+    assert len(fast.requests) == len(free.requests) == 2
+    for left, right in zip(fast.requests, free.requests):
+        assert left.request == right.request
+        assert left.last_position == right.last_position
+        assert torch.equal(rows(left.rows), rows(right.rows))
+        assert torch.equal(left.prefix_slots, right.prefix_slots)
+        assert torch.equal(left.swa_indices, right.swa_indices)
+    for owner in (-1, 2, 20):
+        left = backend._prefill_layout(fast, owner, ForwardMode.EXTEND)
+        right = backend._prefill_layout(free, owner, ForwardMode.EXTEND)
+        assert torch.equal(left.prefix_slots, right.prefix_slots)
+        assert len(left.batches) == len(right.batches)
+        for a, b in zip(left.batches, right.batches):
+            assert (a.kv_rows, a.history_rows) == (b.kv_rows, b.history_rows)
+            assert torch.equal(rows(a.query_rows), rows(b.query_rows))
+            for name in (
+                "prefix_source",
+                "prefix_target",
+                "current_source",
+                "current_target",
+                "swa_indices",
+                "history_base",
+            ):
+                assert torch.equal(getattr(a, name), getattr(b, name)), name
+        for a, b in zip(left.history_slots, right.history_slots):
+            assert (a is None) == (b is None)
+            if a is not None:
+                assert torch.equal(a, b)
+
+
+def test_hopper_batches_short_histories_and_keeps_long_ones_dense(monkeypatch):
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: False)
+    monkeypatch.setattr(dsv41, "prefill_paged_index_columns", lambda _: 2048)
+    backend = _backend("cpu", 1)
+    first = V41PrefillSpan(0, 0, 0, 600, 0)
+    second = V41PrefillSpan(1, 600, 0, 600, 0)
+    long = V41PrefillSpan(2, 1_200, 150_000, 4_000, 0)
+    last = V41PrefillSpan(3, 5_200, 0, 600, 0)
+    windows = [
+        (0, 600, first),
+        (600, 1_200, second),
+        (1_200, 5_200, long),
+        (5_200, 5_800, last),
+    ]
+    assert backend._merge_index_windows(windows, 1, False) == [
+        (0, 1_200, ((first, 600), (second, 600))),
+        (1_200, 5_200, long),
+        (5_200, 5_800, last),
+    ]
+    # A Reindex source with a short history has no candidate pool: it batches too.
+    assert backend._merge_index_windows(windows, 1, True) == (
+        backend._merge_index_windows(windows, 1, False)
+    )
+
+
 def test_unbatched_indexer_reserves_one_history(monkeypatch):
     recipe = _index_scratch_recipe(max_query_tokens=256)
     recipe.attn_config = replace(

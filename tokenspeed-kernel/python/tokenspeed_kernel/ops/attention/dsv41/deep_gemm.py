@@ -728,6 +728,26 @@ def is_fp8_indexer_available() -> bool:
     return _FP8_INDEXER and has_optional_package("deep_gemm")
 
 
+# Hopper scores one request's prefill window densely: the history is gathered
+# once and every query tile reuses it. That costs about ten launches per request
+# and layer, which dominates a burst of short prompts. Requests whose history
+# fits this many key columns instead share one paged call (one table row per
+# query): each row re-reads at most this many 132-byte keys, under 1 ms for a
+# full 8192-row step, against the launches saved. Longer histories keep the
+# dense path, whose K reuse wins there.
+_HOPPER_PAGED_PREFILL_COLUMNS = 2048
+
+
+def hopper_paged_prefill_columns() -> int:
+    """Most key columns of a request whose prefill index windows may be batched.
+
+    Returns 0 where prefill windows are never batched into one paged call.
+    """
+    if platform.is_hopper and has_optional_package("deep_gemm"):
+        return _HOPPER_PAGED_PREFILL_COLUMNS
+    return 0
+
+
 # SM120 has no sparse scorer, so a Reindex pass scores the whole history and
 # discards all but the candidate pool, while the portable Triton scorer reads
 # only the pool (a cost independent of the history). Measured on an RTX PRO 6000
@@ -749,6 +769,10 @@ def fp8_indexer_wins(rows: int, capacity: int, reindex: bool) -> bool:
         capacity <= _SM120_DENSE_REINDEX_CAPACITY
         or rows * capacity <= _SM120_DENSE_REINDEX_SCORES
     )
+
+
+# Largest paged query batch whose schedule kernel warmup compiles ahead.
+_MAX_PAGED_ROWS = 1 << 15
 
 
 @lru_cache(maxsize=8)
@@ -783,6 +807,15 @@ def _warmup_hopper_indexer(heads: int, device: torch.device, enable_pdl: bool) -
         deep_gemm.get_paged_mqa_logits_metadata(context, 64, deep_gemm.get_num_sms()),
         64,
     )
+    # The paged schedule kernel is compiled per power-of-two batch bound (the
+    # bound is a template argument). Prefill batches several requests into
+    # one paged call and eager decode runs any batch size, so compile every
+    # bound a step can reach now instead of while serving.
+    rows = 32
+    while rows <= _MAX_PAGED_ROWS:
+        lengths = torch.full((rows, 1), 64, dtype=torch.int32, device=device)
+        deep_gemm.get_paged_mqa_logits_metadata(lengths, 64, deep_gemm.get_num_sms())
+        rows *= 2
     # The selector compiles on first use, which cannot happen inside a capture:
     # compile every cluster variant of both selection capacities up front.
     row_select.warmup((_ROW_CAPACITY, _BLOCK_CAPACITY), device)
