@@ -490,8 +490,12 @@ def test_h200_script_defaults_match_the_compared_vllm_limits(tmp_path):
         "--engram-host-table-layout": "sharded",
         "--dsv41-dspark-min-batch-size": "32",
         "--dsv41-dspark-max-step-fraction": "0.68",
+        "--prefill-attempt-interval": "2",
+        "--prefill-any-attempt-interval": "4",
+        "--prefill-open-backlog-tokens": "4096",
     }
     assert {name: _flag(argv, name) for name in expected} == expected
+    assert "--prefill-single-round" in argv
     assert "--enable-prefix-caching" in argv
     assert "--engram-host-table" in argv
     assert "--enable-dsv41-adaptive-dspark" in argv
@@ -528,6 +532,19 @@ def test_h200_script_respects_overrides_and_extra_args(tmp_path):
     assert argv[-1] == "--allow-reload-forward"
 
 
+def test_h200_script_prefill_gate_opt_out(tmp_path):
+    out = _v41_flash_h200_run(tmp_path, PREFILL_GATE="0")
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    for flag in (
+        "--prefill-attempt-interval",
+        "--prefill-any-attempt-interval",
+        "--prefill-single-round",
+        "--prefill-open-backlog-tokens",
+    ):
+        assert flag not in argv
+
+
 def test_h200_script_adaptive_and_short_first_opt_out(tmp_path):
     out = _v41_flash_h200_run(tmp_path, ADAPTIVE_DSPARK="0", SHORT_PREFILL_FIRST="0")
     assert out.returncode == 0, out.stderr
@@ -552,6 +569,7 @@ def test_h200_script_adaptive_and_short_first_opt_out(tmp_path):
         ("12.0", {}),
         ("9.0", {"ENABLE_DSPARK": "0"}),
         ("9.0", {"ADAPTIVE_DSPARK": "2"}),
+        ("9.0", {"PREFILL_GATE": "2"}),
         ("9.0", {"TENSOR_PARALLEL_SIZE": "2", "CUDA_DEVICES": "0,1"}),
         ("9.0", {"CUDA_DEVICES": "0,1"}),
     ],
@@ -559,6 +577,7 @@ def test_h200_script_adaptive_and_short_first_opt_out(tmp_path):
         "not-sm90",
         "adaptive-without-dspark",
         "adaptive-not-0-or-1",
+        "prefill-gate-not-0-or-1",
         "tp2",
         "device-count-mismatch",
     ],

@@ -42,6 +42,14 @@
 #     inter-token latency (RAG C=128 ITL p99 72 -> 55 ms). Startup captures
 #     the extra decode graphs (about 16 min) and measures their costs (about
 #     25 min, cached under $XDG_CACHE_HOME/tokenspeed/adaptive-dspark).
+#   - Prefill gate (PREFILL_GATE=1): small prompt arrivals are batched into
+#     prefill windows every 2 to 4 rounds (--prefill-attempt-interval 2
+#     --prefill-any-attempt-interval 4 --prefill-single-round) instead of one
+#     prefill round per arrival, which stalls every decoding request; a backlog
+#     of 4096 or more waiting prompt tokens bypasses the windows
+#     (--prefill-open-backlog-tokens 4096), so a burst still drains at full
+#     chunk size (docs/design/prefill-delay.md; RAG C=256 ITL p50 42.2 -> 40.5
+#     ms and TTFT p50 +150 ms in tokenspeed_h200.md).
 #   - TP must be 4 or 8 and match the CUDA_DEVICES count. TP=2 needs ~154 GB/GPU
 #     for the non-offloadable weights and cannot fit an H200.
 #
@@ -66,6 +74,7 @@
 #   ADAPTIVE_DSPARK      (1) adaptive DSpark verification (needs ENABLE_DSPARK=1);
 #                        0 verifies every draft row.
 #   SHORT_PREFILL_FIRST  (1) 0 keeps prompt admission in arrival order.
+#   PREFILL_GATE         (1) 0 plans prefill on every round.
 #   ENABLE_PREFIX_CACHING (1) 0 passes --disable-prefix-caching.
 #   ENABLE_KVSTORE       (0) 0 passes --disable-kvstore.
 #   DTYPE                (bfloat16)
@@ -120,6 +129,7 @@ MOE_BACKEND="${MOE_BACKEND:-deep_gemm_fp4}"
 ENABLE_DSPARK="${ENABLE_DSPARK:-1}"
 ADAPTIVE_DSPARK="${ADAPTIVE_DSPARK:-1}"
 SHORT_PREFILL_FIRST="${SHORT_PREFILL_FIRST:-1}"
+PREFILL_GATE="${PREFILL_GATE:-1}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ENABLE_KVSTORE="${ENABLE_KVSTORE:-0}"
 DTYPE="${DTYPE:-bfloat16}"
@@ -154,7 +164,7 @@ if [[ "${_NDEV}" -ne "${TENSOR_PARALLEL_SIZE}" ]]; then
     echo "ERROR: CUDA_DEVICES='$CUDA_DEVICES' has ${_NDEV} device(s) but TENSOR_PARALLEL_SIZE=${TENSOR_PARALLEL_SIZE}." >&2
     exit 1
 fi
-for _flag in ENABLE_DSPARK ADAPTIVE_DSPARK SHORT_PREFILL_FIRST ENABLE_PREFIX_CACHING ENABLE_KVSTORE; do
+for _flag in ENABLE_DSPARK ADAPTIVE_DSPARK SHORT_PREFILL_FIRST PREFILL_GATE ENABLE_PREFIX_CACHING ENABLE_KVSTORE; do
     if [[ "${!_flag}" != "0" && "${!_flag}" != "1" ]]; then
         echo "ERROR: ${_flag} must be 0 or 1." >&2
         exit 1
@@ -184,7 +194,7 @@ else
     exit 1
 fi
 
-echo "[deepseek-v4.1-flash-1017-h200] arch=sm90 CUDA_DEVICES=${CUDA_DEVICES} TP=${TENSOR_PARALLEL_SIZE} moe_backend=${MOE_BACKEND} dspark=${ENABLE_DSPARK} adaptive_dspark=${ADAPTIVE_DSPARK} short_prefill_first=${SHORT_PREFILL_FIRST} kvstore=${ENABLE_KVSTORE} prefix_caching=${ENABLE_PREFIX_CACHING} MAX_MODEL_LEN=${MAX_MODEL_LEN} MAX_TOTAL_TOKENS=${MAX_TOTAL_TOKENS} MAX_NUM_SEQS=${MAX_NUM_SEQS} cudagraph_cap=${MAX_CUDAGRAPH_CAPTURE_SIZE} gpu_mem_util=${GPU_MEMORY_UTILIZATION:-engine_default} engram_host_table=${ENGRAM_HOST_TABLE:-off} lm_only=${LANGUAGE_MODEL_ONLY:-off} NCCL_NET_PLUGIN=${NCCL_NET_PLUGIN} port=${HOST_PORT} model=${MODEL_PATH}" >&2
+echo "[deepseek-v4.1-flash-1017-h200] arch=sm90 CUDA_DEVICES=${CUDA_DEVICES} TP=${TENSOR_PARALLEL_SIZE} moe_backend=${MOE_BACKEND} dspark=${ENABLE_DSPARK} adaptive_dspark=${ADAPTIVE_DSPARK} short_prefill_first=${SHORT_PREFILL_FIRST} prefill_gate=${PREFILL_GATE} kvstore=${ENABLE_KVSTORE} prefix_caching=${ENABLE_PREFIX_CACHING} MAX_MODEL_LEN=${MAX_MODEL_LEN} MAX_TOTAL_TOKENS=${MAX_TOTAL_TOKENS} MAX_NUM_SEQS=${MAX_NUM_SEQS} cudagraph_cap=${MAX_CUDAGRAPH_CAPTURE_SIZE} gpu_mem_util=${GPU_MEMORY_UTILIZATION:-engine_default} engram_host_table=${ENGRAM_HOST_TABLE:-off} lm_only=${LANGUAGE_MODEL_ONLY:-off} NCCL_NET_PLUGIN=${NCCL_NET_PLUGIN} port=${HOST_PORT} model=${MODEL_PATH}" >&2
 
 # --served-model-name is nargs="+": SPACE-separated names, each its own argv item.
 # shellcheck disable=SC2206
@@ -232,6 +242,10 @@ if [[ "$ADAPTIVE_DSPARK" == "1" ]]; then
 fi
 if [[ "$SHORT_PREFILL_FIRST" == "1" ]]; then
     cmd+=(--enable-short-prefill-first)
+fi
+if [[ "$PREFILL_GATE" == "1" ]]; then
+    cmd+=(--prefill-attempt-interval 2 --prefill-any-attempt-interval 4
+        --prefill-single-round --prefill-open-backlog-tokens 4096)
 fi
 if [[ -n "$GPU_MEMORY_UTILIZATION" ]]; then
     cmd+=(--gpu-memory-utilization "$GPU_MEMORY_UTILIZATION")

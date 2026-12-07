@@ -141,6 +141,10 @@ public:
         // or a decoding request. A rank with none has nothing to protect
         // from a prefill round, so the vote does not count it as a blocker.
         bool has_decode_work;
+        // Prompt tokens this rank has yet to prefill: queued prompts in full
+        // (their cache hits are not known before admission) and the
+        // unscheduled rest of resident chunks. Not limited by the watermark.
+        std::int64_t backlog_tokens;
     };
     PrefillGateProbe ProbePrefillGate() const;
 

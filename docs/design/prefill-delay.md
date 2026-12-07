@@ -45,6 +45,14 @@ drain in consecutive prefill rounds and the next ALL point is
 decodes, so an idle engine still admits at once; ANY points are unchanged.
 The flag is off by default.
 
+`--prefill-open-backlog-tokens N` adds a bypass: while any rank has at least
+`N` prompt tokens waiting (`PrefillGateProbe::backlog_tokens`: queued prompts
+in full plus the unscheduled rest of resident chunks, gathered with the other
+probe fields), the gate is open on every round for the ranks that want
+prefill, whatever `rounds` says. A burst or a long prompt then drains at full
+chunk size, as it does without a gate, and only a backlog below `N`, a trickle
+of small arrivals, waits for the windows. It needs both intervals.
+
 The two intervals are the whole policy:
 
 * **ALL** is the throughput knob. Opening the gate costs the group a round on

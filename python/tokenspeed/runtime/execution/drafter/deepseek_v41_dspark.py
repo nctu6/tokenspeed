@@ -95,6 +95,18 @@ logger = get_colorful_logger(__name__)
 # to 512 requests the base step would capture about 1400 of them. The base step
 # gives exactly this many at 128 requests with a verify width of 6.
 MAX_VERIFY_GRAPHS_PER_BATCH = 40
+# Server arguments left out of the cost-cache key: they choose the verify
+# width or when prefill is scheduled, and change no measured step cost.
+VERIFY_COST_IRRELEVANT_ARGS = frozenset(
+    {
+        "mapping",
+        "dsv41_dspark_max_step_fraction",
+        "prefill_attempt_interval",
+        "prefill_any_attempt_interval",
+        "prefill_single_round",
+        "prefill_open_backlog_tokens",
+    }
+)
 
 # Draw each block step with the verifier's own Gumbel noise (coupled drafting)
 # instead of greedily; needs a Gumbel-pool sampling backend (triton, triton_full).
@@ -852,8 +864,9 @@ class DeepseekV41DSpark(BaseDrafter):
                     "runtime": {
                         k: v
                         for k, v in global_server_args_dict.items()
-                        # Selection only; the measured costs do not depend on it.
-                        if k not in ("mapping", "dsv41_dspark_max_step_fraction")
+                        # Selection and scheduling only; the measured costs do
+                        # not depend on them.
+                        if k not in VERIFY_COST_IRRELEVANT_ARGS
                     },
                     "dtype": args.dtype,
                     "quantization": args.quantization,

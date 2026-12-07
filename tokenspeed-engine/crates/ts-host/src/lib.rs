@@ -562,12 +562,14 @@ impl HostConfig {
                 }
             },
             eager_grammar: config.getattr("eager_grammar")?.extract()?,
-            prefill_delay: match config
-                .getattr("prefill_delay")?
-                .extract::<Option<(u64, u64, bool)>>()?
-            {
+            prefill_delay: match config.getattr("prefill_delay")?.extract::<Option<(
+                u64,
+                u64,
+                bool,
+                Option<u64>,
+            )>>()? {
                 None => None,
-                Some((attempt_interval, any_interval, single_round)) => {
+                Some((attempt_interval, any_interval, single_round, open_backlog_tokens)) => {
                     if attempt_interval < 1 || any_interval < attempt_interval {
                         return Err(pyo3::exceptions::PyValueError::new_err(format!(
                             "prefill delay needs 1 <= attempt_interval <= any_interval, got \
@@ -578,6 +580,7 @@ impl HostConfig {
                         attempt_interval,
                         any_interval,
                         single_round,
+                        open_backlog_tokens,
                     })
                 }
             },

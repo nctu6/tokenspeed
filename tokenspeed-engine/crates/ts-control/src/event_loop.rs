@@ -503,9 +503,24 @@ pub struct PrefillDelay {
     /// the next ALL point is `attempt_interval` rounds later. An idle engine
     /// still admits at once.
     pub single_round: bool,
+    /// `--prefill-open-backlog-tokens`: the gate also stays open on every
+    /// round while some rank has at least this many prompt tokens waiting
+    /// (queued prompts and the rest of resident chunks). A burst or a long
+    /// prompt then drains at full chunk size, and only a trickle of small
+    /// arrivals waits for the windows above.
+    pub open_backlog_tokens: Option<u64>,
 }
 
 impl PrefillDelay {
+    /// Whether the waiting prompt tokens of any rank reach the open threshold.
+    fn backlog_opens(&self, backlog_tokens: &[i64]) -> bool {
+        self.open_backlog_tokens.is_some_and(|open| {
+            backlog_tokens
+                .iter()
+                .any(|&tokens| u64::try_from(tokens).is_ok_and(|tokens| tokens >= open))
+        })
+    }
+
     /// Whether round `rounds` since the last prefill round is an ANY point
     /// and whether it is an ALL point; `decoding` says whether any rank
     /// would decode this round.
@@ -596,6 +611,7 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// prefill work to schedule, and whether it would decode this round.
     dp_wants_prefill: Vec<bool>,
     dp_has_decode_work: Vec<bool>,
+    dp_backlog_tokens: Vec<i64>,
 }
 
 /// What a round starts from, the same on every replica member.
@@ -660,6 +676,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             rounds_since_prefill: 0,
             dp_wants_prefill: Vec::new(),
             dp_has_decode_work: Vec::new(),
+            dp_backlog_tokens: Vec::new(),
         }
     }
 
@@ -2411,15 +2428,21 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // instead. Gathered with the batch counts so every rank votes on the
         // same observations without a second collective. An engine without
         // the gate publishes zeros and never pays the probe's scan.
-        let (wants_prefill, has_decode_work) = if self.config.prefill_delay.is_some() {
-            let probe = self.scheduler.probe_prefill_gate();
-            (probe.wants_prefill, probe.has_decode_work)
-        } else {
-            (false, false)
-        };
+        let (wants_prefill, has_decode_work, backlog_tokens) =
+            if self.config.prefill_delay.is_some() {
+                let probe = self.scheduler.probe_prefill_gate();
+                (
+                    probe.wants_prefill,
+                    probe.has_decode_work,
+                    probe.backlog_tokens,
+                )
+            } else {
+                (false, false, 0)
+            };
         let Some(world) = &self.ranks.dp else {
             self.dp_wants_prefill = vec![wants_prefill];
             self.dp_has_decode_work = vec![has_decode_work];
+            self.dp_backlog_tokens = vec![backlog_tokens];
             self.note_prefill_round(num_extends, batch_size);
             return Ok(None);
         };
@@ -2431,6 +2454,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             i64::from(*stop),
             i64::from(wants_prefill),
             i64::from(has_decode_work),
+            backlog_tokens,
         ];
         let rows = self.ranks.mesh.all_gather_i64(world, &row)?;
         *stop = rows.iter().any(|row| row[3] != 0);
@@ -2438,6 +2462,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.dp_idle = !any_work;
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
         self.dp_has_decode_work = rows.iter().map(|row| row[5] != 0).collect();
+        self.dp_backlog_tokens = rows.iter().map(|row| row[6]).collect();
         // The counter is rank-identical: it reads only the gathered rows.
         self.rounds_since_prefill =
             if rows.iter().any(|row| row[2] > 0) || !rows.iter().any(|row| row[1] > 0) {
@@ -2480,6 +2505,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             // Nothing gathered yet: the loop's first round plans what it
             // would have planned without the gate.
             return true;
+        }
+        if delay.backlog_opens(&self.dp_backlog_tokens) {
+            // A backlog this size fills whole rounds: batching it into
+            // windows would only delay it.
+            return self.dp_wants_prefill.iter().any(|want| *want);
         }
         let rounds = self.rounds_since_prefill;
         let (any_point, all_point) =
@@ -2962,6 +2992,7 @@ mod tests {
             attempt_interval: 3,
             any_interval: 6,
             single_round,
+            open_backlog_tokens: None,
         };
         let all_points = |single_round, decoding| -> Vec<u64> {
             (0..7)
@@ -2979,5 +3010,23 @@ mod tests {
             .filter(|&r| delay(true).attempt_points(r, true).0)
             .collect();
         assert_eq!(any_points, [6, 12]);
+    }
+
+    #[test]
+    fn a_backlog_at_the_threshold_opens_the_gate_and_a_trickle_does_not() {
+        let delay = |open_backlog_tokens| PrefillDelay {
+            attempt_interval: 3,
+            any_interval: 6,
+            single_round: true,
+            open_backlog_tokens,
+        };
+        // Without a threshold no backlog opens it.
+        assert!(!delay(None).backlog_opens(&[1 << 40]));
+        // Any rank at the threshold opens it; below it, none does.
+        assert!(delay(Some(8192)).backlog_opens(&[0, 8192]));
+        assert!(!delay(Some(8192)).backlog_opens(&[8191, 0]));
+        assert!(!delay(Some(8192)).backlog_opens(&[]));
+        // A negative count (never published) cannot open it.
+        assert!(!delay(Some(0)).backlog_opens(&[-1]));
     }
 }

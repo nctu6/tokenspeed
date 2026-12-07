@@ -131,6 +131,19 @@ TEST_F(PrefillGateSuite, ClosedGateHoldsAResidentChunkToo) {
     EXPECT_TRUE(InBatch(Batch(resumed), "long"));
 }
 
+TEST_F(PrefillGateSuite, ProbeCountsTheTokensStillWaitingForPrefill) {
+    EXPECT_EQ(scheduler_->ProbePrefillGate().backlog_tokens, 0);
+    // A queued prompt counts in full.
+    Submit(MakeRequestSpec("long", /*num_pages=*/6, /*start=*/1));
+    const std::int64_t queued = scheduler_->ProbePrefillGate().backlog_tokens;
+    ASSERT_GT(queued, 8);
+    // Its first chunk takes the token budget (8); the rest stays a backlog.
+    Plan(true);
+    EXPECT_EQ(scheduler_->ProbePrefillGate().backlog_tokens, queued - 8);
+    // Another queued prompt adds its own tokens on top.
+    Submit(MakeRequestSpec("next", /*num_pages=*/2, /*start=*/100));
+    EXPECT_GT(scheduler_->ProbePrefillGate().backlog_tokens, queued - 8);
+}
 class PrefillWatermarkSuite : public PrefillGateSuite, public ::testing::WithParamInterface<bool> {
 protected:
     SchedulerConfig MakeConfig() override {

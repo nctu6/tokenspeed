@@ -380,6 +380,9 @@ mod ffi {
         wants_prefill: bool,
         /// Decode work the round would otherwise run.
         has_decode_work: bool,
+        /// Prompt tokens waiting to be prefilled: queued prompts and the
+        /// unscheduled rest of resident chunks.
+        backlog_tokens: i64,
     }
 
     /// Bounded historical shared-store publication proof.

@@ -2311,6 +2311,7 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
                         attempt_interval: 2,
                         any_interval: 4,
                         single_round,
+                        open_backlog_tokens: None,
                     }),
                     ..Setup::default()
                 },

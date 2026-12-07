@@ -178,6 +178,12 @@ fn delayed_prefill_drains_its_reservation_and_holds_new_admissions() {
     for prefix in (0..52).step_by(8) {
         let probe = scheduler.probe_prefill_gate();
         assert!(probe.wants_prefill, "prefix {prefix}");
+        // The rest of the long prompt and the queued 2-token prompt.
+        assert_eq!(
+            probe.backlog_tokens,
+            i64::from(52 - prefix) + 2,
+            "prefix {prefix}"
+        );
         let plan = scheduler.next_execution_plan(probe.wants_prefill, true);
         let batches = plan.forward_batches();
         assert_eq!(batches.len(), 1);

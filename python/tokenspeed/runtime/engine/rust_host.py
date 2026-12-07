@@ -545,8 +545,9 @@ class HostConfig:
         eager_grammar: The forward fills grammar bitmasks from the
             matchers' committed state (``DeviceSpecs.uses_eager_grammar``).
         prefill_delay: The fused engine's prefill-delay gate,
-            (attempt, any) intervals in rounds and whether a window is one
-            prefill round; None plans prefill every round
+            (attempt, any) intervals in rounds, whether a window is one
+            prefill round and the waiting-token count that keeps the gate
+            open (or None); None plans prefill every round
             (``ServerArgs.prefill_delay``).
     """
 
@@ -614,7 +615,7 @@ class HostConfig:
     # The fused engine's prefill-delay gate, (attempt, any) intervals in
     # rounds and single_round; None plans prefill every round. See
     # ``ServerArgs.prefill_delay``.
-    prefill_delay: tuple[int, int, bool] | None
+    prefill_delay: tuple[int, int, bool, int | None] | None
     # The ``--lora-modules`` names in id order (adapter ``i`` has id
     # ``i + 1``); the ingress resolves a request's ``lora_name`` against them.
     lora_adapters: tuple[str, ...]
