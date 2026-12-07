@@ -443,7 +443,9 @@ def _v41_flash_h200_run(
     (venv / "bin").mkdir(parents=True, exist_ok=True)
     (venv / "bin" / "activate").write_text(f'export PATH="{venv}/bin:$PATH"\n')
     for path, body in {
-        venv / "bin" / "tokenspeed": 'printf "%s\\n" "$@"',
+        venv
+        / "bin"
+        / "tokenspeed": 'printf "%s\\n" "$@"\necho "${PYTORCH_ALLOC_CONF-unset}" > "$TMPDIR/alloc_conf"',
         bin_dir / "nvidia-smi": f"echo {compute_cap}",
     }.items():
         path.write_text(f"#!/usr/bin/env bash\n{body}\n")
@@ -480,7 +482,7 @@ def test_h200_script_defaults_match_the_compared_vllm_limits(tmp_path):
         "--port": "1",
         "--max-num-seqs": "1024",
         "--chunked-prefill-size": "8192",
-        "--max-cudagraph-capture-size": "256",
+        "--max-cudagraph-capture-size": "512",
         "--max-model-len": "262144",
         "--max-total-tokens": "8154069",
         "--moe-backend": "deep_gemm_fp4",
@@ -494,6 +496,17 @@ def test_h200_script_defaults_match_the_compared_vllm_limits(tmp_path):
     assert "--engram-host-table" in argv
     assert "--enable-dsv41-adaptive-dspark" in argv
     assert "--enable-short-prefill-first" in argv
+
+
+def test_h200_script_lets_graph_captures_reuse_cross_stream_blocks(tmp_path):
+    out = _v41_flash_h200_run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert (
+        tmp_path / "alloc_conf"
+    ).read_text().strip() == "graph_capture_record_stream_reuse:True"
+    out = _v41_flash_h200_run(tmp_path, PYTORCH_ALLOC_CONF="max_split_size_mb:64")
+    assert out.returncode == 0, out.stderr
+    assert (tmp_path / "alloc_conf").read_text().strip() == "max_split_size_mb:64"
 
 
 def test_h200_script_respects_overrides_and_extra_args(tmp_path):

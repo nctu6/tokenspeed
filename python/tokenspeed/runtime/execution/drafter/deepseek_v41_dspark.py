@@ -90,6 +90,12 @@ if TYPE_CHECKING:
 
 logger = get_colorful_logger(__name__)
 
+# Most query-width graphs captured for one adaptive batch size. Each costs
+# about 11 MB of device memory on V4.1 (TP=4, H200), and with decode graphs up
+# to 512 requests the base step would capture about 1400 of them. The base step
+# gives exactly this many at 128 requests with a verify width of 6.
+MAX_VERIFY_GRAPHS_PER_BATCH = 40
+
 # Draw each block step with the verifier's own Gumbel noise (coupled drafting)
 # instead of greedily; needs a Gumbel-pool sampling backend (triton, triton_full).
 COUPLED_DRAFT = os.environ.get("TOKENSPEED_DSPARK_COUPLED_DRAFT", "0") == "1"
@@ -327,6 +333,13 @@ class DeepseekV41DSpark(BaseDrafter):
             return super().decode_graph_query_capacities(bs)
         step = min(bs, self.verify_graph_token_step)
         full = bs * self.spec_num_tokens
+        # A graph is captured per width, and each costs device memory and
+        # startup time in proportion to its kernel count. Past the batch where
+        # the base step yields MAX_VERIFY_GRAPHS_PER_BATCH widths, widen the
+        # step in whole multiples of the base so the count stays bounded.
+        widths = -(-(full - bs) // step)
+        if widths > MAX_VERIFY_GRAPHS_PER_BATCH:
+            step *= -(-widths // MAX_VERIFY_GRAPHS_PER_BATCH)
         return tuple(dict.fromkeys((*range(bs, full, step), full)))
 
     def prepare_decode_graph_token_capture_layout(

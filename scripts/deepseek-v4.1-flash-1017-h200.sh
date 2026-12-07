@@ -76,8 +76,9 @@
 #                        per rank with the other defaults).
 #   MAX_NUM_SEQS         (1024)
 #   CHUNKED_PREFILL_SIZE (8192)
-#   MAX_CUDAGRAPH_CAPTURE_SIZE (256) decode batches above it run without a
-#                        graph. 512 leaves no KV pages with 1024 request slots.
+#   MAX_CUDAGRAPH_CAPTURE_SIZE (512) decode batches above it run without a
+#                        graph. Larger caps cost KV pages: every graph is priced
+#                        into the cache budget before the cache is sized.
 #   GPU_MEMORY_UTILIZATION (empty: engine default)
 #   REASONING_PARSER     (deepseek_v41) empty to omit.
 #   TOOL_CALL_PARSER     (deepseek_v41) empty to omit.
@@ -85,6 +86,12 @@
 #   ENGRAM_HOST_TABLE_LAYOUT (sharded) auto|shared|sharded.
 #   LANGUAGE_MODEL_ONLY  (empty = multimodal) 1 adds --language-model-only.
 #   NCCL_NET_PLUGIN      (none) see above.
+#   PYTORCH_ALLOC_CONF   (graph_capture_record_stream_reuse:True) CUDA caching
+#                        allocator options. The setting lets a graph capture
+#                        reuse blocks freed after a cross-stream use; without it
+#                        every layer's transient tensors open a new segment in
+#                        the graph pool, and decode graphs to 512 leave no KV
+#                        pages with 1024 request slots.
 #   VENV_DIR             (./.venv)
 #   EXTRA_SERVE_ARGS     extra serve args (space-separated), appended verbatim,
 #                        e.g. EXTRA_SERVE_ARGS="--allow-reload-forward" to apply
@@ -120,7 +127,7 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
 MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-8154069}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-1024}"
 CHUNKED_PREFILL_SIZE="${CHUNKED_PREFILL_SIZE:-8192}"
-MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-256}"
+MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-512}"
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-}"
 REASONING_PARSER="${REASONING_PARSER-deepseek_v41}"
 TOOL_CALL_PARSER="${TOOL_CALL_PARSER-deepseek_v41}"
@@ -167,6 +174,7 @@ export FLASHINFER_DISABLE_VERSION_CHECK=1
 export HUGGING_FACE_HUB_TOKEN="${HUGGING_FACE_HUB_TOKEN:-}"
 # Keep the AWS OFI NCCL plugin out of the process; see the header.
 export NCCL_NET_PLUGIN="${NCCL_NET_PLUGIN:-none}"
+export PYTORCH_ALLOC_CONF="${PYTORCH_ALLOC_CONF:-graph_capture_record_stream_reuse:True}"
 
 if [[ -f "$VENV_DIR/bin/activate" ]]; then
     # shellcheck disable=SC1091

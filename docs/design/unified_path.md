@@ -177,6 +177,18 @@ set by KV pages (at most ~190 running requests), not by graph coverage. A cap
 that scales with the KV budget would only re-create the eager step cost above
 the cap at the batch sizes where KV does not bind, so the default stays
 `max_num_seqs`. Pass `--max-cudagraph-capture-size` to trade graphs for KV.
+
+Two things set most of that reserve on V4.1. First, the shared graph pool
+fragments when a capture cannot reuse a block it freed after another stream
+used it (the V4.1 forward runs index and mHC branches on auxiliary streams):
+every layer's transient tensors then open new segments, and one V4.1 decode
+graph at 512 requests on an 8x H200 host (TP=4) took about 16 GB against a
+4.3 GB live peak. PyTorch's `graph_capture_record_stream_reuse:True`
+allocator option lets the capture reuse those blocks (about 8 GB);
+the H200 launch script sets it. Second, adaptive DSpark captures one graph
+per verify width (about 11 MB each there); the drafter bounds the widths per
+batch size (`MAX_VERIFY_GRAPHS_PER_BATCH`) by widening the width step above
+128 requests, so the ladder to 512 costs less than the old ladder to 256.
 State paging finalizes immutable metadata tapes for every supported decode
 batch size when the buffers are built. Finalization uploads CPU descriptions,
 so it belongs to startup, including sizes outside the capture ladder. Refresh

@@ -48,6 +48,7 @@ from tokenspeed.runtime.configs.model_config import ModelConfig
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter import get_drafter_impl
 from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
+    MAX_VERIFY_GRAPHS_PER_BATCH,
     DeepseekV41DSpark,
 )
 from tokenspeed.runtime.execution.forward_batch_info import (
@@ -1730,6 +1731,24 @@ def test_verify_graph_token_capacity(bs, capacity):
     assert drafter._verify_indptr[bs].item() == capacity
     assert all(1 <= n <= 6 for n in drafter._verify_layout_counts)
     assert capacity in drafter.decode_graph_query_capacities(bs)
+
+
+@pytest.mark.parametrize("bs", [32, 128, 136, 256, 272, 384, 512, 1024])
+def test_verify_graph_count_is_bounded_and_covers_both_ends(bs):
+    drafter = object.__new__(DeepseekV41DSpark)
+    drafter.spec_num_tokens = 6
+    drafter.adaptive_min_batch_size = 1
+    drafter.confidence_scores = torch.empty(1)
+    drafter.verify_graph_token_step = 16
+    capacities = drafter.decode_graph_query_capacities(bs)
+    assert len(capacities) <= MAX_VERIFY_GRAPHS_PER_BATCH + 1
+    assert capacities[0] == bs and capacities[-1] == bs * 6
+    assert list(capacities) == sorted(set(capacities))
+    steps = {b - a for a, b in zip(capacities, capacities[1:-1])}
+    # Whole multiples of the base step; up to 128 requests it is the base step.
+    assert all(step % 16 == 0 for step in steps)
+    if bs <= 128:
+        assert steps <= {16}
 
 
 @pytest.mark.parametrize("actual,padded", [(0, 32), (29, 32), (16, 16)])
