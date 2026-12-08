@@ -493,7 +493,7 @@ def test_h200_script_defaults_match_the_compared_vllm_limits(tmp_path):
         "--prefill-attempt-interval": "2",
         "--prefill-any-attempt-interval": "4",
         "--prefill-open-backlog-tokens": "4096",
-        "--prefill-gate-min-decode-requests": "24",
+        "--prefill-gate-min-decode-requests": "48",
     }
     assert {name: _flag(argv, name) for name in expected} == expected
     assert "--prefill-single-round" in argv
