@@ -48,8 +48,11 @@
 #     prefill round per arrival, which stalls every decoding request; a backlog
 #     of 4096 or more waiting prompt tokens bypasses the windows
 #     (--prefill-open-backlog-tokens 4096), so a burst still drains at full
-#     chunk size (docs/design/prefill-delay.md; RAG C=256 ITL p50 42.2 -> 40.5
-#     ms and TTFT p50 +150 ms in tokenspeed_h200.md).
+#     chunk size; the gate holds prefill only while a rank decodes at least 48
+#     requests (--prefill-gate-min-decode-requests 48), so a small batch keeps
+#     its TTFT (RAG C=16 TTFT p50 121 -> 85 ms). docs/design/prefill-delay.md;
+#     RAG C=256 ITL p50 42.2 -> 40.5 ms and TTFT p50 +150 ms in
+#     tokenspeed_h200.md.
 #   - TP must be 4 or 8 and match the CUDA_DEVICES count. TP=2 needs ~154 GB/GPU
 #     for the non-offloadable weights and cannot fit an H200.
 #
@@ -245,7 +248,8 @@ if [[ "$SHORT_PREFILL_FIRST" == "1" ]]; then
 fi
 if [[ "$PREFILL_GATE" == "1" ]]; then
     cmd+=(--prefill-attempt-interval 2 --prefill-any-attempt-interval 4
-        --prefill-single-round --prefill-open-backlog-tokens 4096)
+        --prefill-single-round --prefill-open-backlog-tokens 4096
+        --prefill-gate-min-decode-requests 48)
 fi
 if [[ -n "$GPU_MEMORY_UTILIZATION" ]]; then
     cmd+=(--gpu-memory-utilization "$GPU_MEMORY_UTILIZATION")
