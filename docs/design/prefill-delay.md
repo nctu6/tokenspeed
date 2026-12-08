@@ -56,9 +56,11 @@ of small arrivals, waits for the windows. It needs both intervals.
 `--prefill-gate-min-decode-requests N` adds a second bypass: while every
 rank decodes fewer than `N` requests (`PrefillGateProbe::decode_requests`: first
 decodes and decoding requests, gathered with the other probe fields), the gate
-is open on every round for the ranks that want prefill. A prefill round then
-stalls few requests, and holding a prompt for a window only adds the wait to its
-TTFT. The gate closes again once any rank decodes `N` requests. It needs both
+is open on every round. A prefill round then stalls few requests, and holding a
+prompt for a window only adds the wait to its TTFT. This permission does not
+read the gathered `wants_prefill` votes, which are a round old (§3): a prompt
+that arrived after the last gather is planned on this round, on the rank's
+fresh probe, as it would be without the gate. The gate closes again once any rank decodes `N` requests. It needs both
 intervals.
 
 The two intervals are the whole policy:

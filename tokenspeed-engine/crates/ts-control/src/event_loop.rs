@@ -2536,8 +2536,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
         if delay.decode_batch_is_small(&self.dp_decode_requests) {
             // Few requests decode, so a prefill round stalls few of them and
-            // a window would only add its wait to the prompt's TTFT.
-            return self.dp_wants_prefill.iter().any(|want| *want);
+            // a window would only add its wait to the prompt's TTFT. The
+            // permission does not wait for the gathered votes, which are a
+            // round old: a prompt that arrived since then is planned now, on
+            // this rank's fresh probe, as it would be without the gate.
+            return true;
         }
         let rounds = self.rounds_since_prefill;
         let (any_point, all_point) =
