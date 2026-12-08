@@ -53,6 +53,14 @@ prefill, whatever `rounds` says. A burst or a long prompt then drains at full
 chunk size, as it does without a gate, and only a backlog below `N`, a trickle
 of small arrivals, waits for the windows. It needs both intervals.
 
+`--prefill-gate-min-decode-requests N` adds a second bypass: while every
+rank decodes fewer than `N` requests (`PrefillGateProbe::decode_requests`: first
+decodes and decoding requests, gathered with the other probe fields), the gate
+is open on every round for the ranks that want prefill. A prefill round then
+stalls few requests, and holding a prompt for a window only adds the wait to its
+TTFT. The gate closes again once any rank decodes `N` requests. It needs both
+intervals.
+
 The two intervals are the whole policy:
 
 * **ALL** is the throughput knob. Opening the gate costs the group a round on

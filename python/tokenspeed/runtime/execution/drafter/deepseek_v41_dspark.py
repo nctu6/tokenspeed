@@ -105,6 +105,7 @@ VERIFY_COST_IRRELEVANT_ARGS = frozenset(
         "prefill_any_attempt_interval",
         "prefill_single_round",
         "prefill_open_backlog_tokens",
+        "prefill_gate_min_decode_requests",
     }
 )
 

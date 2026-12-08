@@ -144,6 +144,23 @@ TEST_F(PrefillGateSuite, ProbeCountsTheTokensStillWaitingForPrefill) {
     Submit(MakeRequestSpec("next", /*num_pages=*/2, /*start=*/100));
     EXPECT_GT(scheduler_->ProbePrefillGate().backlog_tokens, queued - 8);
 }
+TEST_F(PrefillGateSuite, ProbeCountsTheRequestsItWouldDecode) {
+    EXPECT_EQ(scheduler_->ProbePrefillGate().decode_requests, 0);
+    // A queued prompt is prefill work, not decode work.
+    Submit(MakeRequestSpec("r0", /*num_pages=*/2, /*start=*/1));
+    EXPECT_EQ(scheduler_->ProbePrefillGate().decode_requests, 0);
+    // Once its prompt lands the request owes a first decode.
+    Plan(true);
+    SendForwardDone("r0", {42});
+    EXPECT_EQ(scheduler_->ProbePrefillGate().decode_requests, 1);
+    // A second request decoding beside it counts too; a third still waiting
+    // for its prompt does not.
+    Submit(MakeRequestSpec("r1", /*num_pages=*/2, /*start=*/100));
+    Plan(true);
+    SendForwardDone("r1", {43});
+    Submit(MakeRequestSpec("r2", /*num_pages=*/2, /*start=*/200));
+    EXPECT_EQ(scheduler_->ProbePrefillGate().decode_requests, 2);
+}
 class PrefillWatermarkSuite : public PrefillGateSuite, public ::testing::WithParamInterface<bool> {
 protected:
     SchedulerConfig MakeConfig() override {

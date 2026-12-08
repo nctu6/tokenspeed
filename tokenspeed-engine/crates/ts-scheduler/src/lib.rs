@@ -383,6 +383,9 @@ mod ffi {
         /// Prompt tokens waiting to be prefilled: queued prompts and the
         /// unscheduled rest of resident chunks.
         backlog_tokens: i64,
+        /// Requests the round would decode: first decodes and decoding
+        /// requests.
+        decode_requests: i64,
     }
 
     /// Bounded historical shared-store publication proof.

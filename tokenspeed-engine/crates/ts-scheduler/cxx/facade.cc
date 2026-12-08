@@ -265,6 +265,7 @@ PrefillGateProbe probe_prefill_gate(const tokenspeed::Scheduler& scheduler) {
         .wants_prefill = probe.wants_prefill,
         .has_decode_work = probe.has_decode_work,
         .backlog_tokens = probe.backlog_tokens,
+        .decode_requests = probe.decode_requests,
     };
 }
 

@@ -567,9 +567,16 @@ impl HostConfig {
                 u64,
                 bool,
                 Option<u64>,
+                Option<u64>,
             )>>()? {
                 None => None,
-                Some((attempt_interval, any_interval, single_round, open_backlog_tokens)) => {
+                Some((
+                    attempt_interval,
+                    any_interval,
+                    single_round,
+                    open_backlog_tokens,
+                    min_decode_requests,
+                )) => {
                     if attempt_interval < 1 || any_interval < attempt_interval {
                         return Err(pyo3::exceptions::PyValueError::new_err(format!(
                             "prefill delay needs 1 <= attempt_interval <= any_interval, got \
@@ -581,6 +588,7 @@ impl HostConfig {
                         any_interval,
                         single_round,
                         open_backlog_tokens,
+                        min_decode_requests,
                     })
                 }
             },

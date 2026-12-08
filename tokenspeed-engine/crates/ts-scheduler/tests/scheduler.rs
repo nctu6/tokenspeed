@@ -209,6 +209,8 @@ fn delayed_prefill_drains_its_reservation_and_holds_new_admissions() {
     }
     assert!(!scheduler.probe_prefill_gate().wants_prefill);
     assert!(scheduler.probe_prefill_gate().has_decode_work);
+    // The long request decodes; the queued newcomer is prefill work.
+    assert_eq!(scheduler.probe_prefill_gate().decode_requests, 1);
     // A peer opening a window still cannot admit the queued newcomer.
     let plan = scheduler.next_execution_plan(true, true);
     assert_eq!(plan.forward_batches()[0].request_ids, ["long"]);

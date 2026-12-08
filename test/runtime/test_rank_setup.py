@@ -263,7 +263,7 @@ def test_server_args_refuse_a_prefill_decode_interval_it_cannot_honor(flags, err
         (["--prefill-decode-interval", "64"], None, 64),
         (
             ["--prefill-attempt-interval", "4", "--prefill-any-attempt-interval", "64"],
-            (4, 64, False, None),
+            (4, 64, False, None, None),
             0,
         ),
         (
@@ -274,7 +274,7 @@ def test_server_args_refuse_a_prefill_decode_interval_it_cannot_honor(flags, err
                 "64",
                 "--prefill-single-round",
             ],
-            (4, 64, True, None),
+            (4, 64, True, None, None),
             0,
         ),
         (
@@ -287,7 +287,22 @@ def test_server_args_refuse_a_prefill_decode_interval_it_cannot_honor(flags, err
                 "--prefill-open-backlog-tokens",
                 "8192",
             ],
-            (3, 6, True, 8192),
+            (3, 6, True, 8192, None),
+            0,
+        ),
+        (
+            [
+                "--prefill-attempt-interval",
+                "2",
+                "--prefill-any-attempt-interval",
+                "4",
+                "--prefill-single-round",
+                "--prefill-open-backlog-tokens",
+                "4096",
+                "--prefill-gate-min-decode-requests",
+                "32",
+            ],
+            (2, 4, True, 4096, 32),
             0,
         ),
     ],
@@ -359,6 +374,43 @@ def test_prefill_open_backlog_tokens_must_be_positive():
                 "--prefill-any-attempt-interval",
                 "6",
                 "--prefill-open-backlog-tokens",
+                "0",
+            ]
+        )
+
+
+def test_prefill_gate_min_decode_requests_requires_the_gate():
+    with pytest.raises(
+        ValueError,
+        match="--prefill-gate-min-decode-requests requires --prefill-attempt-interval",
+    ):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--max-num-seqs",
+                "8",
+                "--prefill-gate-min-decode-requests",
+                "32",
+            ]
+        )
+
+
+def test_prefill_gate_min_decode_requests_must_be_positive():
+    with pytest.raises(
+        ValueError, match="--prefill-gate-min-decode-requests must be >= 1"
+    ):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--max-num-seqs",
+                "8",
+                "--prefill-attempt-interval",
+                "3",
+                "--prefill-any-attempt-interval",
+                "6",
+                "--prefill-gate-min-decode-requests",
                 "0",
             ]
         )

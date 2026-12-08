@@ -509,9 +509,25 @@ pub struct PrefillDelay {
     /// prompt then drains at full chunk size, and only a trickle of small
     /// arrivals waits for the windows above.
     pub open_backlog_tokens: Option<u64>,
+    /// `--prefill-gate-min-decode-requests`: the gate holds prefill only
+    /// while some rank would decode at least this many requests. Below it a
+    /// prefill round stalls few requests and a delayed prompt pays the wait
+    /// in TTFT for little decode gain, so prefill is planned on every round.
+    pub min_decode_requests: Option<u64>,
 }
 
 impl PrefillDelay {
+    /// Whether every rank decodes fewer requests than the gate's floor, so
+    /// there is little decode work to protect from a prefill round.
+    fn decode_batch_is_small(&self, decode_requests: &[i64]) -> bool {
+        self.min_decode_requests.is_some_and(|min| {
+            decode_requests
+                .iter()
+                .all(|&requests| u64::try_from(requests).is_ok_and(|requests| requests < min))
+        })
+    }
+
+
     /// Whether the waiting prompt tokens of any rank reach the open threshold.
     fn backlog_opens(&self, backlog_tokens: &[i64]) -> bool {
         self.open_backlog_tokens.is_some_and(|open| {
@@ -612,6 +628,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     dp_wants_prefill: Vec<bool>,
     dp_has_decode_work: Vec<bool>,
     dp_backlog_tokens: Vec<i64>,
+    /// Each rank's decoding requests, from the same gathered probes.
+    dp_decode_requests: Vec<i64>,
 }
 
 /// What a round starts from, the same on every replica member.
@@ -677,6 +695,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             dp_wants_prefill: Vec::new(),
             dp_has_decode_work: Vec::new(),
             dp_backlog_tokens: Vec::new(),
+            dp_decode_requests: Vec::new(),
         }
     }
 
@@ -2428,21 +2447,23 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         // instead. Gathered with the batch counts so every rank votes on the
         // same observations without a second collective. An engine without
         // the gate publishes zeros and never pays the probe's scan.
-        let (wants_prefill, has_decode_work, backlog_tokens) =
+        let (wants_prefill, has_decode_work, backlog_tokens, decode_requests) =
             if self.config.prefill_delay.is_some() {
                 let probe = self.scheduler.probe_prefill_gate();
                 (
                     probe.wants_prefill,
                     probe.has_decode_work,
                     probe.backlog_tokens,
+                    probe.decode_requests,
                 )
             } else {
-                (false, false, 0)
+                (false, false, 0, 0)
             };
         let Some(world) = &self.ranks.dp else {
             self.dp_wants_prefill = vec![wants_prefill];
             self.dp_has_decode_work = vec![has_decode_work];
             self.dp_backlog_tokens = vec![backlog_tokens];
+            self.dp_decode_requests = vec![decode_requests];
             self.note_prefill_round(num_extends, batch_size);
             return Ok(None);
         };
@@ -2455,6 +2476,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             i64::from(wants_prefill),
             i64::from(has_decode_work),
             backlog_tokens,
+            decode_requests,
         ];
         let rows = self.ranks.mesh.all_gather_i64(world, &row)?;
         *stop = rows.iter().any(|row| row[3] != 0);
@@ -2463,6 +2485,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
         self.dp_has_decode_work = rows.iter().map(|row| row[5] != 0).collect();
         self.dp_backlog_tokens = rows.iter().map(|row| row[6]).collect();
+        self.dp_decode_requests = rows.iter().map(|row| row[7]).collect();
         // The counter is rank-identical: it reads only the gathered rows.
         self.rounds_since_prefill =
             if rows.iter().any(|row| row[2] > 0) || !rows.iter().any(|row| row[1] > 0) {
@@ -2509,6 +2532,11 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if delay.backlog_opens(&self.dp_backlog_tokens) {
             // A backlog this size fills whole rounds: batching it into
             // windows would only delay it.
+            return self.dp_wants_prefill.iter().any(|want| *want);
+        }
+        if delay.decode_batch_is_small(&self.dp_decode_requests) {
+            // Few requests decode, so a prefill round stalls few of them and
+            // a window would only add its wait to the prompt's TTFT.
             return self.dp_wants_prefill.iter().any(|want| *want);
         }
         let rounds = self.rounds_since_prefill;
@@ -2993,6 +3021,7 @@ mod tests {
             any_interval: 6,
             single_round,
             open_backlog_tokens: None,
+            min_decode_requests: None,
         };
         let all_points = |single_round, decoding| -> Vec<u64> {
             (0..7)
@@ -3019,6 +3048,7 @@ mod tests {
             any_interval: 6,
             single_round: true,
             open_backlog_tokens,
+            min_decode_requests: None,
         };
         // Without a threshold no backlog opens it.
         assert!(!delay(None).backlog_opens(&[1 << 40]));
@@ -3028,5 +3058,25 @@ mod tests {
         assert!(!delay(Some(8192)).backlog_opens(&[]));
         // A negative count (never published) cannot open it.
         assert!(!delay(Some(0)).backlog_opens(&[-1]));
+    }
+
+    #[test]
+    fn a_small_decode_batch_on_every_rank_keeps_the_gate_open() {
+        let delay = |min_decode_requests| PrefillDelay {
+            attempt_interval: 2,
+            any_interval: 4,
+            single_round: true,
+            open_backlog_tokens: None,
+            min_decode_requests,
+        };
+        // Without a floor the decode batch size never opens the gate.
+        assert!(!delay(None).decode_batch_is_small(&[0]));
+        // Every rank below the floor: small. One rank at it: the gate holds.
+        assert!(delay(Some(32)).decode_batch_is_small(&[31, 0]));
+        assert!(!delay(Some(32)).decode_batch_is_small(&[31, 32]));
+        // A rank with no decode requests is below any floor of 1 or more.
+        assert!(delay(Some(1)).decode_batch_is_small(&[0]));
+        // A negative count (never published) is not small.
+        assert!(!delay(Some(32)).decode_batch_is_small(&[-1]));
     }
 }

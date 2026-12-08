@@ -2312,6 +2312,7 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
                         any_interval: 4,
                         single_round,
                         open_backlog_tokens: None,
+                        min_decode_requests: None,
                     }),
                     ..Setup::default()
                 },
@@ -2327,6 +2328,48 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
                 Some("length")
             );
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_decode_batch_does_not_wait_for_a_prefill_window() {
+    // The windows are effectively never reached (one round per 10^9), so a
+    // prompt arriving beside a decoding request is admitted only if the gate
+    // is open for another reason: here, fewer decoding requests than the floor.
+    for (min_decode_requests, admitted) in [(Some(4), true), (None, false)] {
+        let engine = start_ranks_with(
+            Layout::Single,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                prefill_delay: Some(PrefillDelay {
+                    attempt_interval: 1_000_000_000,
+                    any_interval: 1_000_000_000,
+                    single_round: true,
+                    open_backlog_tokens: None,
+                    min_decode_requests,
+                }),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let mut running = engine
+            .client
+            .generate(request("running", 3, budget(100_000)))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(10), running.next())
+            .await
+            .unwrap();
+        assert!(first.unwrap().is_ok());
+        // `running` is not polled again, so its decode stays resident.
+        let mut late = engine
+            .client
+            .generate(request("late", 3, budget(2)))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_millis(1500), late.next()).await;
+        assert_eq!(first.is_ok(), admitted, "floor {min_decode_requests:?}");
     }
 }
 

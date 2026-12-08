@@ -568,6 +568,10 @@ class ServerArgs:
     # prompt tokens waiting, so a burst drains at full chunk size. Requires
     # prefill_attempt_interval.
     prefill_open_backlog_tokens: int | None = None
+    # The gate holds prefill only while some rank decodes at least this many
+    # requests; below it prefill is planned on every round. Requires
+    # prefill_attempt_interval.
+    prefill_gate_min_decode_requests: int | None = None
     # Opt-in: the prefill forward that spans a long prompt's last prefix-page
     # boundary before its replay tail (normally the final token) also writes
     # the recurrent state there, where hybrid models publish a checkpoint;
@@ -3469,7 +3473,7 @@ class ServerArgs:
         intervals = self.prefill_delay
         if intervals is None:
             return
-        attempt, any_attempt, _, open_backlog = intervals
+        attempt, any_attempt, _, open_backlog, min_decode = intervals
         if attempt < 1:
             raise ValueError(f"--prefill-attempt-interval must be >= 1, got {attempt}")
         if any_attempt < attempt:
@@ -3480,6 +3484,10 @@ class ServerArgs:
         if open_backlog is not None and open_backlog < 1:
             raise ValueError(
                 f"--prefill-open-backlog-tokens must be >= 1, got {open_backlog}"
+            )
+        if min_decode is not None and min_decode < 1:
+            raise ValueError(
+                f"--prefill-gate-min-decode-requests must be >= 1, got {min_decode}"
             )
         if self.disaggregation_mode != "null":
             raise ValueError(
@@ -3499,9 +3507,12 @@ class ServerArgs:
                 )
 
     @property
-    def prefill_delay(self) -> tuple[int, int, bool, int | None] | None:
-        """The gate's (attempt, any, single_round, open_backlog_tokens)
-        settings, or None; reject an incompletely configured gate."""
+    def prefill_delay(
+        self,
+    ) -> tuple[int, int, bool, int | None, int | None] | None:
+        """The gate's (attempt, any, single_round, open_backlog_tokens,
+        min_decode_requests) settings, or None; reject an incompletely
+        configured gate."""
         attempt = self.prefill_attempt_interval
         any_attempt = self.prefill_any_attempt_interval
         if attempt is None and any_attempt is None:
@@ -3515,6 +3526,11 @@ class ServerArgs:
                     "--prefill-open-backlog-tokens requires --prefill-attempt-interval "
                     "and --prefill-any-attempt-interval"
                 )
+            if self.prefill_gate_min_decode_requests is not None:
+                raise ValueError(
+                    "--prefill-gate-min-decode-requests requires "
+                    "--prefill-attempt-interval and --prefill-any-attempt-interval"
+                )
             return None
         if attempt is None or any_attempt is None:
             raise ValueError(
@@ -3526,6 +3542,7 @@ class ServerArgs:
             any_attempt,
             self.prefill_single_round,
             self.prefill_open_backlog_tokens,
+            self.prefill_gate_min_decode_requests,
         )
 
     @staticmethod
@@ -4175,6 +4192,17 @@ class ServerArgs:
             "prompts and the rest of resident chunks), so a burst or a long "
             "prompt drains at full chunk size and only small arrivals wait "
             "for the windows. Requires --prefill-attempt-interval.",
+        )
+        parser.add_argument(
+            "--prefill-gate-min-decode-requests",
+            metavar="REQUESTS",
+            type=int,
+            default=ServerArgs.prefill_gate_min_decode_requests,
+            help="Prefill delay: hold prefill only while some rank decodes at "
+            "least this many requests; below it prefill is planned on every "
+            "round, since a prefill round then stalls few requests and a "
+            "window would only add its wait to the prompt's TTFT. Requires "
+            "--prefill-attempt-interval.",
         )
         # Other runtime options
         parser.add_argument(
