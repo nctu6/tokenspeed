@@ -503,6 +503,30 @@ def test_h200_script_defaults_match_the_compared_vllm_limits(tmp_path):
     assert "--enable-short-prefill-first" in argv
 
 
+def test_h200_script_defaults_to_the_original_checkpoint_and_served_name(tmp_path):
+    out = _v41_flash_h200_run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert _flag(argv, "--served-model-name") == "DeepSeek-V4.1-Flash-1017"
+    # The default checkpoint path must exist as a directory; with MODEL_PATH
+    # unset on a host without it the launcher names the default in its error.
+    env = {k: v for k, v in os.environ.items() if k != "MODEL_PATH"}
+    probe = subprocess.run(
+        ["bash", str(SCRIPT_V41_FLASH_H200)],
+        env={**env, "VENV_DIR": str(tmp_path / "venv"), "HOST_PORT": "1"},
+        capture_output=True,
+        text=True,
+    )
+    if not pathlib.Path(
+        "/workspace/models/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    ).is_dir():
+        assert probe.returncode != 0
+        assert (
+            "MODEL_PATH='/workspace/models/deepseek-ai/DeepSeek-V4.1-Flash-1017'"
+            in probe.stderr
+        )
+
+
 def test_h200_script_lets_graph_captures_reuse_cross_stream_blocks(tmp_path):
     out = _v41_flash_h200_run(tmp_path)
     assert out.returncode == 0, out.stderr

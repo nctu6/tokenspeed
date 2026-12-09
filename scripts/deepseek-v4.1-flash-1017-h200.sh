@@ -65,9 +65,9 @@
 # EP_SUPPRESS_NCCL_CHECK=1: it disables that whole check.
 #
 # Env vars (defaults in parentheses):
-#   MODEL_PATH           (/workspace/models/unieai/DeepSeek-V4.1-Flash-1017-rft1)
+#   MODEL_PATH           (/workspace/models/deepseek-ai/DeepSeek-V4.1-Flash-1017)
 #                        must be an existing directory.
-#   SERVED_MODEL_NAME    (test) SPACE-separated for several names.
+#   SERVED_MODEL_NAME    (DeepSeek-V4.1-Flash-1017) SPACE-separated for several names.
 #   HOST_PORT            (8977) the script exits if it is in use.
 #   CUDA_DEVICES         (0,1,2,3)
 #   TENSOR_PARALLEL_SIZE (4) must match the CUDA_DEVICES count; 4 or 8.
@@ -123,8 +123,8 @@ cd "$REPO_ROOT"
 export TMPDIR="${TMPDIR:-$REPO_ROOT/tmp}"
 mkdir -p "$TMPDIR"
 
-MODEL_PATH="${MODEL_PATH:-/workspace/models/unieai/DeepSeek-V4.1-Flash-1017-rft1}"
-SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-test}"
+MODEL_PATH="${MODEL_PATH:-/workspace/models/deepseek-ai/DeepSeek-V4.1-Flash-1017}"
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-DeepSeek-V4.1-Flash-1017}"
 HOST_PORT="${HOST_PORT:-8977}"
 CUDA_DEVICES="${CUDA_DEVICES:-0,1,2,3}"
 TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-4}"
