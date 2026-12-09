@@ -233,6 +233,56 @@ def test_sparse_index_scores_match_the_dense_scorer(
         )
 
 
+@pytest.mark.parametrize("live_columns", [(0,), (1000,), (2047,), (0, 17, 2047)])
+def test_sparse_index_scores_stop_at_the_last_live_tile(live_columns):
+    """Only the last live candidate bounds the tile loop, wherever it sits.
+
+    Live candidates isolated among nulls, including the last column, must
+    score exactly as the dense scorer does, and every tile after the last live
+    one must read ``-inf``, whichever CTA of the split owns it.
+    """
+    from tokenspeed_kernel.ops.attention.dsv41 import cute_dsl, deep_gemm
+    from tokenspeed_kernel.ops.attention.dsv41.triton import candidate_scores
+    from tokenspeed_kernel.platform import pdl_enabled
+
+    if not deep_gemm.platform.is_hopper:
+        pytest.skip("the CuTe sparse index scorer is Hopper-only")
+    device = torch.device("cuda:0")
+    blocks, pages, table_width = 2048, 300, 256
+    cache, _, _, queries, folded, table, visible, candidates, capacity = (
+        _hopper_index_case(device, 5, 64, blocks, pages, table_width, 11)
+    )
+    live = candidates[:, list(live_columns)].clone()
+    candidates.fill_(-1)
+    candidates[:, list(live_columns)] = live
+    # Keep the first and last queries mapped and visible enough to score.
+    visible.fill_(capacity)
+    table[:, 1] = table[:, 0]
+    table[:, 2] = table[:, 0]
+    values, scales = deep_gemm._index_planes(cache)
+    actual = cute_dsl.sparse_index_scores(
+        queries,
+        folded,
+        values.view(torch.float8_e4m3fn),
+        scales,
+        table,
+        visible,
+        candidates,
+        pdl_enabled(),
+    )
+    logits = deep_gemm._hopper_paged_scores(
+        (queries,), cache, folded, table, visible, capacity, clean=True
+    )
+    expected = candidate_scores(logits, candidates)
+    torch.testing.assert_close(
+        torch.isinf(actual), torch.isinf(expected), rtol=0, atol=0
+    )
+    finite = ~torch.isinf(expected)
+    assert (actual[finite] - expected[finite]).norm() <= 1e-3 * expected[finite].norm()
+    last_tile = max(live_columns) // cute_dsl._BLOCKS_PER_TILE
+    assert torch.isinf(actual[:, (last_tile + 1) * 128 :]).all()
+
+
 def test_sparse_index_scores_compile_once_across_table_and_pool_widths():
     """One compiled kernel serves every table width and candidate width.
 

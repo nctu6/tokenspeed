@@ -235,6 +235,34 @@ class SparseIndexScoreKernel:
         cute.arch.griddepcontrol_wait()
         visible = gVisible[token]
 
+        # The pool is -1 padded and a decode query reaches a few dozen blocks
+        # of a 2048-block pool, so most tiles are wholly null. Every warp finds
+        # the last live candidate itself (the row is read through cache, and
+        # this needs no shared-memory hand-off), the pipeline below stops
+        # there, and the tail tiles this CTA owns are written -inf in one pass
+        # instead of each going through the gather/MMA handshake. The bound is
+        # a runtime value: the compiled kernel does not depend on it.
+        last_live = Int32(-1)
+        for i in cutlass.range(lane_id, gCandidates.shape[1], 32):
+            if gCandidates[token, i] >= 0:
+                last_live = Int32(i)
+        for i in cutlass.range_constexpr(5):
+            other = cute.arch.shuffle_sync_bfly(
+                last_live, offset=1 << i, mask=-1, mask_and_clamp=31
+            )
+            if other > last_live:
+                last_live = other
+        live_tiles = Int32(0)
+        if last_live >= 0:
+            live_tiles = last_live // self.BLOCKS_PER_TILE + 1
+        # Tiles at or past live_tiles score -inf wholesale. Threads of every
+        # warp stride over the owned ones; no pipeline stage is involved.
+        tail_first = live_tiles + (split_id - live_tiles % split_k + split_k) % split_k
+        thread_id = warp_id * 32 + lane_id
+        for tile in cutlass.range(tail_first, num_tiles, split_k):
+            if thread_id < self.TILE_ROWS:
+                gOut[token, tile * self.TILE_ROWS + thread_id] = Float32(float("-inf"))
+
         if warp_id == self.NUM_MMA_WARPS:
             gQ_tile = cute.local_tile(
                 cute.domain_offset((token, 0, 0), Q_tma.tma_tensor),
@@ -249,7 +277,7 @@ class SparseIndexScoreKernel:
 
             stage = 0
             parity = 1
-            for tile in cutlass.range(split_id, num_tiles, split_k):
+            for tile in cutlass.range(split_id, live_tiles, split_k):
                 # Resolve the tile's blocks one per lane. The page-table read
                 # depends on the candidate id, so resolving them inside the
                 # issue loop would serialise the whole gather behind sixteen
@@ -382,7 +410,7 @@ class SparseIndexScoreKernel:
             row_lo = lane_id // 4
             stage = 0
             parity = 0
-            for tile in cutlass.range(split_id, num_tiles, split_k):
+            for tile in cutlass.range(split_id, live_tiles, split_k):
                 rC.fill(0.0)
                 cute.arch.mbarrier_wait(tma_full_mbar + stage, parity)
                 # A tile the gather warp found wholly null holds no K; its
