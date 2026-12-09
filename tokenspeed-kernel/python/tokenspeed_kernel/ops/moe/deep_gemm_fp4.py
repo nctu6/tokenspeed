@@ -81,8 +81,11 @@ class _DeepGemmFp4State:
 def block_m_for(num_tokens: int, top_k: int, num_experts: int) -> int:
     """GEMM row block for a batch: the smallest block that keeps the average expert busy.
 
-    Measured on H200 with the V4.1 shapes (384 experts, top-6): 16 rows win up to
-    about 12 rows per expert, 32 up to 36, 64 up to 320, 128 beyond.
+    Measured on H200 with the V4.1 shapes (hidden 5120, 576 intermediate, top-6, 64
+    experts): 16 rows win up to about 12 rows per expert, 32 up to 32, 64 up to 2048
+    (DeepGEMM runs the 64-row tile two CTAs per SM, 12 % faster than one CTA, which
+    puts it ahead of 128 rows until the average expert has about 2000 rows), 128
+    beyond.
 
     Args:
         num_tokens: Tokens of the call (a graph bucket size under capture).
@@ -95,9 +98,9 @@ def block_m_for(num_tokens: int, top_k: int, num_experts: int) -> int:
     average = num_tokens * top_k / num_experts
     if average <= 12:
         return 16
-    if average <= 36:
+    if average <= 32:
         return 32
-    if average <= 320:
+    if average <= 2048:
         return 64
     return 128
 

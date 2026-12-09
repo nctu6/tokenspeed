@@ -236,10 +236,14 @@ def test_glue_kernels_do_not_recompile_per_batch():
 
 
 def test_block_m_follows_average_rows_per_expert():
-    assert [leaf.block_m_for(t, 6, 256) for t in (1, 512, 1024, 4096, 16384)] == [
+    assert [
+        leaf.block_m_for(t, 6, 256) for t in (1, 512, 1024, 1536, 4096, 16384, 131072)
+    ] == [
         16,
         16,
         32,
+        64,
+        64,
         64,
         128,
     ]
