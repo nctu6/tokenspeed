@@ -86,3 +86,11 @@ histories keep their dense per-request window. DeepGEMM compiles the paged
 schedule kernel per power-of-two batch bound, and the Hopper warmup compiles
 every bound up to 32768 rows, so a merged window of any row count does not
 compile while serving.
+Hopper's query tile (`hopper_index_tile`) bounds FP32 score bytes per launch:
+128 MiB of `[tile, capacity]` logits for dense and paged scoring (the paged
+logits and their cleaned copy can coexist), and 128 MiB of `[tile, pool]`
+scores for a sparse Reindex pass. The
+Reindex tile follows the candidate pool (at most 2048 blocks, 16384 columns),
+not the page table's history capacity, so a decode graph whose table spans the
+configured context scores its whole Reindex verify batch in one launch
+instead of one per 32 queries, and its full-history passes in 128-query tiles.

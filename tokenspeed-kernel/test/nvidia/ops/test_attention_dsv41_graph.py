@@ -134,9 +134,19 @@ def _hopper_index_case(device, tokens, heads, blocks, pages, table_width, seed):
 
 
 @pytest.mark.parametrize(
-    "blocks,pages,table_width", [(16, 64, 64), (48, 64, 32), (2048, 300, 256)]
+    "blocks,pages,table_width,live_blocks",
+    [
+        (16, 64, 64, None),
+        (48, 64, 32, None),
+        (2048, 300, 256, None),
+        # Decode's shape: a 2048-block pool holding a short history, so most
+        # 16-block tiles are wholly null and skip their gather.
+        (2048, 300, 256, 41),
+    ],
 )
-def test_sparse_index_scores_match_the_dense_scorer(blocks, pages, table_width):
+def test_sparse_index_scores_match_the_dense_scorer(
+    blocks, pages, table_width, live_blocks
+):
     """The pool scorer reproduces the dense score's masks exactly and its values closely.
 
     Masks (null candidates, blocks past the table, unmapped pages, rows past
@@ -155,6 +165,9 @@ def test_sparse_index_scores_match_the_dense_scorer(blocks, pages, table_width):
     cache, _, _, queries, folded, table, visible, candidates, capacity = (
         _hopper_index_case(device, tokens, 64, blocks, pages, table_width, 53)
     )
+    if live_blocks is not None:
+        candidates[:, live_blocks:] = -1
+        candidates[2] = -1  # a row with no live tile at all
     assert cute_dsl.sparse_index_scores_supported(queries, folded, table, candidates)
     # The op contract admits any table and candidate view. The scorer's
     # dynamic layouts express a row stride but not a column one, so a view

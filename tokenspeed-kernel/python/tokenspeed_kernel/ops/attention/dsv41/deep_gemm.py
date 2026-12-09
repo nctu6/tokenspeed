@@ -1221,6 +1221,38 @@ def _native_select(
         block_lengths.zero_()
 
 
+# FP32 score bytes one Hopper index_topk tile may hold: the dense scorer's
+# [tile, capacity] logits, the paged scorer's logits and cleaned copy, or the
+# sparse scorer's [tile, pool] scores.
+_HOPPER_DENSE_SCORE_BYTES = 128 << 20
+_HOPPER_PAGED_SCORE_BYTES = 128 << 20
+_HOPPER_SPARSE_SCORE_BYTES = 128 << 20
+
+
+def hopper_index_tile(
+    query_chunk_size: int,
+    capacity: int,
+    *,
+    dense: bool,
+    pool_columns: int | None,
+) -> int:
+    """Queries one Hopper index_topk tile scores and selects.
+
+    The full-history scorers write FP32 [tile, capacity] logits, so their tile
+    follows the table's history capacity. A Reindex pass on the sparse scorer
+    (``pool_columns`` set) writes only FP32 [tile, pool] scores, so its tile
+    follows the candidate pool: a decode batch graph-captured with a
+    long-context page table then stays one or two launches instead of one per
+    32 queries (a 1024k-token table holds 262144 index rows).
+    """
+    if pool_columns is not None:
+        width, budget = pool_columns, _HOPPER_SPARSE_SCORE_BYTES
+    else:
+        width = capacity
+        budget = _HOPPER_DENSE_SCORE_BYTES if dense else _HOPPER_PAGED_SCORE_BYTES
+    return min(query_chunk_size, max(1, budget // (max(1, width) * 4)))
+
+
 @_register_sm120(
     "dsv41_index_topk",
     "deep_gemm_sm120_dsv41_index_topk",
@@ -1313,8 +1345,6 @@ def hopper_index_topk(
         )
     del index_metadata
     dense = page_table.stride(0) == 0 and n > 1
-    budget = (128 if dense else 32) << 20
-    tile = min(query_chunk_size, max(1, budget // (capacity * 4)))
     # The logits kernels apply no query scale, so it rides in the weights.
     queries, folded = quantize_index_queries(index_q, weights)
     keys = None
@@ -1339,6 +1369,12 @@ def hopper_index_topk(
     if sparse:
         values, scales = _index_planes(index_cache)
         planes = (values.view(torch.float8_e4m3fn), scales)
+    tile = hopper_index_tile(
+        query_chunk_size,
+        capacity,
+        dense=dense,
+        pool_columns=candidate_blocks.shape[1] * 8 if sparse else None,
+    )
     for begin in range(0, n, tile):
         end = min(begin + tile, n)
         visible = visible_lens[begin:end].clamp(0, capacity).to(torch.int32)

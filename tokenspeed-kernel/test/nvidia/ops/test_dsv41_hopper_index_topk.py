@@ -37,7 +37,7 @@ from utils import assert_no_triton_compile
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.version.hip is not None
-    or not impl.is_hopper_indexer_available(),
+    or not impl.is_fp8_indexer_available(),
     reason="requires the Hopper FP8 indexer",
 )
 
@@ -309,6 +309,50 @@ def test_index_topk_matches_unfused_glue(dense, mode, chunk):
     assert int(got[1].max()) > 0
     if mode == "source":
         assert int(got[3].max()) > 0
+
+
+def test_reindex_tile_follows_the_pool_not_the_history():
+    # A decode graph's page table spans the configured context (here 4096
+    # pages, 262144 index rows), far past what any request holds. The full-
+    # history scorers are tiled by that capacity (128 MiB of FP32 logits);
+    # the sparse Reindex scorer only writes [tile, pool] scores, so a whole
+    # verify batch is one tile.
+    capacity = 4096 * 64
+    assert impl.hopper_index_tile(1856, capacity, dense=False, pool_columns=None) == 128
+    assert (
+        impl.hopper_index_tile(1856, capacity, dense=False, pool_columns=2048 * 8)
+        == 1856
+    )
+    assert (
+        impl.hopper_index_tile(4096, capacity, dense=False, pool_columns=2048 * 8)
+        == 2048
+    )
+    n, pages, width = 96, 96, 4096
+    cache, generator = _index_cache(pages, 5)
+    q = torch.randn(
+        (n, 32, 128), dtype=torch.bfloat16, device=DEVICE, generator=generator
+    )
+    w = torch.rand((n, 32), dtype=torch.float32, device=DEVICE, generator=generator)
+    # Short histories inside a long-context table, as in serving.
+    table = torch.randint(
+        0, pages, (n, width), device=DEVICE, generator=generator, dtype=torch.int32
+    )
+    table[:, 1] = -1
+    visible = torch.randint(
+        1, 40 * 64, (n,), device=DEVICE, generator=generator, dtype=torch.int32
+    )
+    cands = _candidates(n, 128, 40 * 8, generator)
+    # One-query tiles in the reference against one tile for the whole batch.
+    want, _ = _reference_index_topk(q, w, cache, table, visible, cands, 512, 0, 1)
+    got = dsv41.index_topk(
+        q, w, cache, table, visible, cands, 512, 0, 8, n, 256, None, None,
+        "deep_gemm",
+    )  # fmt: skip
+    for name, actual, expected in zip(
+        ("rows", "lengths", "blocks", "block lengths"), got, want, strict=True
+    ):
+        assert torch.equal(actual, expected), name
+    assert int(got[1].max()) > 0
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])

@@ -285,33 +285,40 @@ class SparseIndexScoreKernel:
                 for r in cutlass.range_constexpr(BLOCK_ROWS):
                     lane_scales[r] = page_scales[lane_row0 + r]
 
+                # A tile with no live block (the -1 padding of a pool wider
+                # than the history, the common decode case) copies nothing: the
+                # epilogue writes -inf for every one of its rows from the
+                # staged block ids alone, so its stale K stage is never used.
+                live = cute.arch.vote_any_sync(lane_block >= 0)
+                tile_bytes = Int32(0)
+                if live:
+                    tile_bytes = Int32(self.TILE_ROWS * HEAD_DIM)
                 mbar = tma_full_mbar + stage
                 cute.arch.mbarrier_wait(tma_empty_mbar + stage, parity)
                 with cute.arch.elect_one():
-                    cute.arch.mbarrier_arrive_and_expect_tx(
-                        mbar, self.TILE_ROWS * HEAD_DIM
-                    )
+                    cute.arch.mbarrier_arrive_and_expect_tx(mbar, tile_bytes)
                 # The transaction count must be posted before any copy can
                 # arrive against it.
                 cute.arch.sync_warp()
-                for j in cutlass.range_constexpr(self.BLOCKS_PER_TILE):
-                    page = cute.arch.shuffle_sync(lane_page, j)
-                    row0 = cute.arch.shuffle_sync(lane_row0, j)
-                    simple_tma_copy(
-                        K_tma.atom,
-                        cute.local_tile(
-                            cute.domain_offset((page, row0, 0), K_tma.tma_tensor),
-                            tiler=(1, BLOCK_ROWS, HEAD_DIM),
-                            coord=(0, 0, 0),
-                        ),
-                        cute.local_tile(
-                            sK_all,
-                            (BLOCK_ROWS, HEAD_DIM, 1),
-                            (j, 0, stage),
-                        ),
-                        mbar,
-                        cache_policy=EVICT_FIRST,
-                    )
+                if live:
+                    for j in cutlass.range_constexpr(self.BLOCKS_PER_TILE):
+                        page = cute.arch.shuffle_sync(lane_page, j)
+                        row0 = cute.arch.shuffle_sync(lane_row0, j)
+                        simple_tma_copy(
+                            K_tma.atom,
+                            cute.local_tile(
+                                cute.domain_offset((page, row0, 0), K_tma.tma_tensor),
+                                tiler=(1, BLOCK_ROWS, HEAD_DIM),
+                                coord=(0, 0, 0),
+                            ),
+                            cute.local_tile(
+                                sK_all,
+                                (BLOCK_ROWS, HEAD_DIM, 1),
+                                (j, 0, stage),
+                            ),
+                            mbar,
+                            cache_policy=EVICT_FIRST,
+                        )
 
                 if lane_id < self.BLOCKS_PER_TILE:
                     sBlocks[stage * self.BLOCKS_PER_TILE + lane_id] = lane_block
@@ -378,17 +385,26 @@ class SparseIndexScoreKernel:
             for tile in cutlass.range(split_id, num_tiles, split_k):
                 rC.fill(0.0)
                 cute.arch.mbarrier_wait(tma_full_mbar + stage, parity)
-                for k in cutlass.range_constexpr(K_STEPS):
-                    cute.copy(
-                        ldsm_atom, sK_ldsm[None, (None, k, stage)], rK[None, None, k]
-                    )
-                    for m in cutlass.range_constexpr(2):
-                        for n in cutlass.range_constexpr(N_TILES):
-                            rC[None, m, n] = mma_sync(
-                                rK[None, m, k],
-                                rQ[(None, k % 2), k // 2, n],
-                                rC[None, m, n],
-                            )
+                # A tile the gather warp found wholly null holds no K; its
+                # rows all score -inf from the staged block ids, so the MMAs
+                # (the scorer's main cost over a mostly padded pool) are skipped.
+                lane_live = Int32(-1)
+                if lane_id < self.BLOCKS_PER_TILE:
+                    lane_live = sBlocks[stage * self.BLOCKS_PER_TILE + lane_id]
+                if cute.arch.vote_any_sync(lane_live >= 0):
+                    for k in cutlass.range_constexpr(K_STEPS):
+                        cute.copy(
+                            ldsm_atom,
+                            sK_ldsm[None, (None, k, stage)],
+                            rK[None, None, k],
+                        )
+                        for m in cutlass.range_constexpr(2):
+                            for n in cutlass.range_constexpr(N_TILES):
+                                rC[None, m, n] = mma_sync(
+                                    rK[None, m, k],
+                                    rQ[(None, k % 2), k // 2, n],
+                                    rC[None, m, n],
+                                )
                 # The staged scales and block ids live in the stage's buffers,
                 # so take them into registers before releasing it.
                 rScale = cute.make_rmem_tensor((2, 2), Float32)

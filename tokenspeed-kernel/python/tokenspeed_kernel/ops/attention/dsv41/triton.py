@@ -1982,26 +1982,35 @@ def _rope_pad_query(
     HP: tl.constexpr,
     R: tl.constexpr,
     MAX_POS: tl.constexpr,
+    HB: tl.constexpr,
 ):
+    # One program writes HB consecutive output heads of one token: live heads
+    # rotated, padding heads zero. Several heads per program keep the stores
+    # wide; one head per program made the 75 % zero padding launch-bound.
     token = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64) * HB + tl.arange(0, HB)
     d = tl.arange(0, 512)
     position = tl.maximum(tl.load(POS + token * P0).to(tl.int64), 0)
     valid_position = position < MAX_POS
     tl.device_assert(valid_position, "RoPE position is outside the cosine/sine table")
-    live = head < H
-    x = tl.load(X + token * X0 + head * X1 + d, live, 0.0)
-    partner = tl.gather(x, d ^ 1, axis=0).to(tl.float32)
-    tail = d >= 512 - R
+    live = (head < H)[:, None]
+    tail = (d >= 512 - R)[None, :]
+    source = X + token * X0 + head[:, None] * X1
+    x = tl.load(source + d[None, :], live, 0.0)
+    partner = tl.load(source + (d ^ 1)[None, :], live & tail, 0.0).to(tl.float32)
     pair = (d - (512 - R)) // 2
-    cosine = tl.load(CS + position * CS0 + pair, tail & live & valid_position, 1.0)
-    sine = tl.load(
-        CS + position * CS0 + R // 2 + pair, tail & live & valid_position, 0.0
-    )
-    rotated = _rotate_interleaved(x, partner, cosine, sine, (d & 1) != 0)
+    rope = (d >= 512 - R) & valid_position
+    cosine = tl.load(CS + position * CS0 + pair, rope, 1.0)[None, :]
+    sine = tl.load(CS + position * CS0 + R // 2 + pair, rope, 0.0)[None, :]
+    rotated = _rotate_interleaved(x, partner, cosine, sine, ((d & 1) != 0)[None, :])
     value = tl.where(tail, rotated.to(x.dtype), x)
     value = tl.where(live, value, 0.0)
-    tl.store(OUT + (token * HP + head) * 512 + d, value)
+    tl.store(OUT + (token * HP + head[:, None]) * 512 + d[None, :], value)
+
+
+# Output heads per _rope_pad_query program; padded head counts (64, 128 or a
+# multiple of 16) are multiples of it.
+_ROPE_PAD_HEADS = 4
 
 
 @_register_rope("dsv41_rope_pad_query")
@@ -2018,8 +2027,12 @@ def rope_pad_query(values, positions, cache):
 def _launch_query(values, positions, cache, output, heads_to_write):
     n, h, _ = values.shape
     hp = output.shape[1]
+    if heads_to_write % _ROPE_PAD_HEADS:
+        raise ValueError(
+            f"padded query heads must be a multiple of {_ROPE_PAD_HEADS}, got {heads_to_write}"
+        )
     if n:
-        _rope_pad_query[(n, heads_to_write)](
+        _rope_pad_query[(n, heads_to_write // _ROPE_PAD_HEADS)](
             values,
             positions,
             cache,
@@ -2032,6 +2045,7 @@ def _launch_query(values, positions, cache, output, heads_to_write):
             hp,
             cache.shape[1],
             cache.shape[0],
+            _ROPE_PAD_HEADS,
             num_warps=4,
             enable_fp_fusion=False,
             debug=True,
