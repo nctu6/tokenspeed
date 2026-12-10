@@ -2927,6 +2927,25 @@ DP budget metadata uses the global attention host group. Startup's
 authoritative TP packet broadcast uses a TP-local host group: different
 DP groups must not supply different roots to the same global collective.
 
+Sampler variants under adaptive DSpark. Each width captures every sampler
+variant, so a sampler that declares many route variants multiplies the
+captures. The full triton sampler therefore joins adaptive DSpark only with
+the coupled draft (`--dsv41-dspark-coupled-draft`), and with block
+verification bound it declares two variants: `default` (every route, block
+verification for the rows that use it) and `triton_full_argmax` (every request
+greedy: argmax rows, no Gumbel draw, no block verification). The drafter's
+per-batch width budget (`MAX_VERIFY_GRAPHS_PER_BATCH`) is shared by the
+captured variants, so two variants get half the widths each and the graph
+memory stays that of one (a full set of widths per variant left too little KV
+cache on an H200 at TP=4 for `--max-num-seqs 1024`). The startup cost profile
+replays the variant the sampler names (`cuda_graph_profile_variant`: the
+argmax one here). The replay
+variant comes from the batch's sampling parameters on the host
+(`prepare_step`), the same in eager and graph execution; no device-side branch
+selects it. The packed rows are laid out in the native window before the
+sampler runs (`runtime/sampling/packed_verify.py`) and each request's chain is
+cut at its computed rows.
+
 ### Packed verify rows on the native mixer layout
 
 Suffix decoding's adaptive verification (`drafter/adaptive_verify.py`) uses

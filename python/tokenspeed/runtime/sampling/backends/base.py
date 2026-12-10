@@ -707,6 +707,10 @@ class SamplingBackend(ABC):
     def cuda_graph_replay_variant(self, num_tokens_per_req: int) -> str:
         return CUDA_GRAPH_VARIANT_DEFAULT
 
+    def cuda_graph_profile_variant(self) -> str:
+        """The captured variant adaptive DSpark's startup cost profile replays."""
+        return CUDA_GRAPH_VARIANT_DEFAULT
+
     def _prepare_step_hook(
         self,
         num_tokens_per_req: int,

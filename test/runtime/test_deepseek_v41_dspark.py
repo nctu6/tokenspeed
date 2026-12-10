@@ -1792,6 +1792,20 @@ def test_verify_graph_count_is_bounded_and_covers_both_ends(bs):
         assert steps <= {16}
 
 
+def test_verify_graph_budget_is_shared_by_the_sampler_variants():
+    """Each sampler variant captures every width; the budget covers them all."""
+    drafter = object.__new__(DeepseekV41DSpark)
+    drafter.spec_num_tokens = 6
+    drafter.adaptive_min_batch_size = 1
+    drafter.confidence_scores = torch.empty(1)
+    drafter.verify_graph_token_step = 16
+    one = drafter.decode_graph_query_capacities(512)
+    drafter.verify_graphs_per_batch = MAX_VERIFY_GRAPHS_PER_BATCH // 2
+    two = drafter.decode_graph_query_capacities(512)
+    assert len(two) <= MAX_VERIFY_GRAPHS_PER_BATCH // 2 + 1 < len(one)
+    assert two[0] == one[0] == 512 and two[-1] == one[-1] == 512 * 6
+
+
 @pytest.mark.parametrize("actual,padded", [(0, 32), (29, 32), (16, 16)])
 def test_small_or_padded_batches_keep_full_verification(actual, padded):
     from tokenspeed.runtime.execution.drafter.verify_budget import VerifyBudgetPolicy

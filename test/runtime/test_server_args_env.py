@@ -202,21 +202,42 @@ def test_dspark_sampled_draft_flags_validate_their_prerequisites():
                 "--dsv41-dspark-block-verify",
             ]
         )
-    # Adaptive DSpark refuses the triton samplers the coupled draft needs.
-    for backend in ("triton", "triton_full"):
-        with pytest.raises(ValueError, match="adaptive verification requires"):
-            prepare_server_args(
-                [
-                    "--model",
-                    "x",
-                    "--speculative-algorithm",
-                    "DSPARK",
-                    "--sampling-backend",
-                    backend,
-                    "--grammar-backend",
-                    "none",
-                    "--dsv41-dspark-coupled-draft",
-                    "--enable-dsv41-adaptive-dspark",
-                    "--disable-prefill-graph",
-                ]
-            )
+    # Adaptive DSpark verifies packed rows: the plain triton sampler refuses
+    # them, the full one lays them out.
+    adaptive = [
+        "--model",
+        "x",
+        "--speculative-algorithm",
+        "DSPARK",
+        "--grammar-backend",
+        "none",
+        "--dsv41-dspark-coupled-draft",
+        "--enable-dsv41-adaptive-dspark",
+        "--disable-prefill-graph",
+    ]
+    with pytest.raises(ValueError, match="adaptive verification requires"):
+        prepare_server_args([*adaptive, "--sampling-backend", "triton"])
+    with pytest.raises(ValueError, match="adaptive verification requires"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--speculative-algorithm",
+                "DSPARK",
+                "--grammar-backend",
+                "none",
+                "--sampling-backend",
+                "triton_full",
+                "--enable-dsv41-adaptive-dspark",
+                "--disable-prefill-graph",
+            ]
+        )
+    args = prepare_server_args(
+        [
+            *adaptive,
+            "--sampling-backend",
+            "triton_full",
+            "--dsv41-dspark-block-verify",
+        ]
+    )
+    assert args.enable_dsv41_adaptive_dspark and args.dsv41_dspark_block_verify

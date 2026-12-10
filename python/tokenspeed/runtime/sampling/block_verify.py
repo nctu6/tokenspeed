@@ -191,6 +191,7 @@ def block_verify_chain(
     predict: torch.Tensor,
     accept_index: torch.Tensor,
     accept_length: torch.Tensor,
+    lengths: torch.Tensor | None = None,
 ) -> None:
     """Fill ``predict``/``accept_index``/``accept_length`` like
     ``verify_chain_target_sampled`` (``accept_length`` excludes the bonus).
@@ -200,6 +201,12 @@ def block_verify_chain(
         draft_logits_full: ``[bs, steps, >= V]`` FP32 draft logits.
         candidates: ``[bs, n]`` int32 anchor + drafts.
         temperature: ``[bs]`` sampling temperature (> 0).
+        lengths: ``[bs]`` optional count of target rows each request computed
+            (adaptive DSpark verifies a prefix of the window). A request with
+            ``lengths = k + 1`` is verified as a block of its first ``k``
+            drafts: the joint rule is exact for any block length, so the
+            rows past it (never computed) take no part in the decision.
+            ``None`` verifies every request's whole window.
     """
     bs, n = candidates.shape
     steps = n - 1
@@ -226,9 +233,17 @@ def block_verify_chain(
     denom = resid + 1.0 - p[:, : steps - 1]
     h = torch.where(denom > 0, resid / denom.clamp_min(1.0e-30), torch.ones_like(resid))
     h = torch.cat([h, p[:, steps - 1 :]], dim=1)  # last position: h = p
-    u = torch.rand(bs, steps, device=h.device).clamp_min(1.0e-7)
-    ok = u <= h
+    # A request's last verified position is its block's last: h = p there,
+    # and positions past it cannot be accepted.
     idx = torch.arange(1, steps + 1, device=h.device)
+    drafts_live = (
+        torch.full((bs,), steps, device=h.device, dtype=torch.long)
+        if lengths is None
+        else (lengths.long() - 1).clamp(0, steps)
+    )
+    h = torch.where(idx[None, :] == drafts_live[:, None], p, h)
+    u = torch.rand(bs, steps, device=h.device).clamp_min(1.0e-7)
+    ok = (u <= h) & (idx[None, :] <= drafts_live[:, None])
     acc = torch.where(ok, idx, torch.zeros_like(idx)).amax(dim=1)  # [bs]
     # Next token: residual after acc accepted tokens, or P after a full block.
     rows = torch.arange(bs, device=h.device)
@@ -241,7 +256,7 @@ def block_verify_chain(
     q_row = lq[rows, acc.clamp_max(steps - 1)].exp()
     res = torch.clamp(pa[:, None] * p_row - q_row, min=0.0)
     res = torch.where(
-        (acc == steps)[:, None] | (res.sum(-1, keepdim=True) <= 0), p_row, res
+        (acc == drafts_live)[:, None] | (res.sum(-1, keepdim=True) <= 0), p_row, res
     )
     g = -torch.log(-torch.log(torch.rand_like(res).clamp(1.0e-7, 1.0 - 1.0e-7)))
     final = (torch.log(res.clamp_min(1.0e-38)) + g).argmax(-1)  # [bs]
@@ -271,6 +286,7 @@ def block_verify_chain_chunked(
     accept_index: torch.Tensor,
     accept_length: torch.Tensor,
     chunk: int,
+    lengths: torch.Tensor | None = None,
 ) -> None:
     """``draft_logits`` + ``block_verify_chain`` over ``chunk`` requests at a time.
 
@@ -282,6 +298,11 @@ def block_verify_chain_chunked(
     pred = predict.view(bs, n)
     aidx = accept_index.view(bs, n)
     tp = _BLOCK_VERIFY_TP and state.tp_size > 1
+    if tp and lengths is not None:
+        raise ValueError(
+            "TOKENSPEED_DSPARK_BLOCK_VERIFY_TP does not verify packed (adaptive) "
+            "windows; unset it"
+        )
     for s in range(0, bs, chunk):
         e = min(bs, s + chunk)
         if tp:
@@ -307,6 +328,7 @@ def block_verify_chain_chunked(
             pred[s:e],
             aidx[s:e],
             accept_length[s:e],
+            None if lengths is None else lengths[s:e],
         )
         sub = aidx[s:e]
         sub.copy_(torch.where(sub >= 0, sub + s * n, sub))

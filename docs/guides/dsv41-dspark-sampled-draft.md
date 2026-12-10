@@ -19,7 +19,8 @@ accepts them. The output is still the target's sample, so any proposal is
 lossless.
 
 Needs `--sampling-backend triton` or `triton_full` (the samplers that own the
-seed and position pools). Not combinable with `--enable-dsv41-adaptive-dspark`.
+seed and position pools). It combines with `--enable-dsv41-adaptive-dspark`
+only on `triton_full` (see [Adaptive DSpark](#adaptive-dspark)).
 
 ## Block verification: `--dsv41-dspark-block-verify`
 
@@ -32,7 +33,7 @@ token-wise test and keeps the target distribution. Implementation:
 
 Needs `--dsv41-dspark-coupled-draft` (the proposals must be samples of the
 recorded `q`) and `--sampling-backend triton_full`, no attention DP, no PD
-disaggregation. Not combinable with adaptive DSpark.
+disaggregation.
 
 The drafter keeps per request slot the base logits of the last drafted block
 (`[slots, block, local vocab]` FP32) and a flag saying whether they belong to
@@ -48,9 +49,42 @@ verify instead, which serves their own target distribution:
 - batches above `TOKENSPEED_DSPARK_BLOCK_VERIFY_MAX_BS` (default 128)
   requests, where the full-vocabulary work costs more than it gains.
 
+A batch in which every request is greedy runs no block verification at all.
+`triton_full` selects the argmax route for such a batch (every row's argmax,
+the same token as the top-k = 1 Gumbel draw) and replays the graph variant
+`triton_full_argmax`, which holds neither the Gumbel draw nor the block
+verification. Every other batch replays the `default` variant, whose generic
+route serves any mix of requests and runs block verification for the rows
+that can use it. With block verification bound, these two are the only
+sampler variants captured (each with half of the adaptive verify widths), so
+the choice is made on the host per batch from the requests' sampling
+parameters, in eager and in graph execution alike.
+
+## Adaptive DSpark
+
+`--enable-dsv41-adaptive-dspark` verifies only some rows of each request's
+window (packed rows). On `triton_full` with the coupled draft the packed rows
+are laid out in the native window (`runtime/sampling/packed_verify.py`, the
+expansion the `flashinfer` sampler uses), verified, and each request's chain
+is cut at the rows it computed. Both rules stay lossless under the cut:
+
+- the exact-match rule decides position `j` from row `j` alone, so the cut
+  chain is the chain of a shorter window;
+- block verification of a request that computed `k + 1` rows is block
+  verification of its first `k` drafts (`lengths` in `block_verify_chain`):
+  the joint test is exact for any block length, and rows that were never
+  computed take no part in it.
+
+`TOKENSPEED_DSPARK_BLOCK_VERIFY_TP=1` (the per-shard verification) does not
+verify packed windows and refuses them. Grammar masks, output logprobs and
+synthetic acceptance are refused with packed rows, as on `flashinfer`.
+
 ## H200 launcher
 
 `scripts/deepseek-v4.1-flash-1017-h200.sh` selects the mode with
-`DSPARK_DRAFT_SAMPLING=greedy|coupled|block` (`coupled` and `block` need
-`ADAPTIVE_DSPARK=0`). The drafter is not reloaded by `ts reload-forward`, so a
-change needs a restart.
+`DSPARK_DRAFT_SAMPLING=greedy|coupled|block`. The default is `block` with
+adaptive DSpark: on an 8x H200 host (TP=4) it served greedy RAG traffic as
+fast as `greedy` (the argmax route) and sampled agent traffic faster (more
+accepted tokens per round). `coupled` needs `ADAPTIVE_DSPARK=0`; without
+DSpark set `DSPARK_DRAFT_SAMPLING=greedy`. The drafter is not reloaded by
+`ts reload-forward`, so a change needs a restart.

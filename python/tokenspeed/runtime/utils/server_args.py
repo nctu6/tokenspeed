@@ -1151,14 +1151,23 @@ class ServerArgs:
             raise ValueError("adaptive DSpark requires real acceptance")
         from tokenspeed.runtime.utils.env import envs
 
-        # Both verify packed rows with the target-only chain rule.
-        if self.speculative_algorithm != "DSPARK" or self.sampling_backend not in (
-            "greedy",
-            "flashinfer",
+        # Each verifies packed rows with the target-only chain rule. The full
+        # triton sampler lays them out like flashinfer does; it joins only for
+        # the coupled draft, whose configuration trims the sampler's graph
+        # variants (adaptive captures every variant once per verify width).
+        # The plain triton sampler's top-k routes select per vocabulary shard
+        # and refuse packed rows.
+        adaptive_backends = ("greedy", "flashinfer") + (
+            ("triton_full",) if self.dsv41_dspark_coupled_draft else ()
+        )
+        if (
+            self.speculative_algorithm != "DSPARK"
+            or self.sampling_backend not in adaptive_backends
         ):
             raise ValueError(
                 "V4.1 adaptive verification requires DSPARK and the greedy or "
-                "flashinfer sampling backend"
+                "flashinfer sampling backend (triton_full with "
+                "--dsv41-dspark-coupled-draft)"
             )
         if (
             self.kv_parallel_size != 1
@@ -1214,14 +1223,6 @@ class ServerArgs:
                 "--dsv41-dspark-coupled-draft needs --sampling-backend triton or "
                 "triton_full; --dsv41-dspark-block-verify needs triton_full "
                 f"(got {self.sampling_backend!r})"
-            )
-        # The coupled draft's noise pools live in the triton samplers, which
-        # adaptive DSpark's packed verify does not cover for every request
-        # (top-k rows select per vocabulary shard), so the two stay apart.
-        if self.enable_dsv41_adaptive_dspark:
-            raise ValueError(
-                "--dsv41-dspark-coupled-draft does not combine with "
-                "--enable-dsv41-adaptive-dspark"
             )
         if self.dsv41_dspark_block_verify and (
             self.disaggregation_mode != "null" or self.mapping.has_attn_dp

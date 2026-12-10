@@ -528,11 +528,20 @@ def test_h200_script_defaults_to_the_original_checkpoint_and_served_name(tmp_pat
 
 
 def test_h200_script_dspark_draft_sampling_modes(tmp_path):
+    # Default: coupled draft + block verification with adaptive DSpark.
     out = _v41_flash_h200_run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert _flag(argv, "--sampling-backend") == "triton_full"
+    assert "--dsv41-dspark-coupled-draft" in argv
+    assert "--dsv41-dspark-block-verify" in argv
+    assert "--enable-dsv41-adaptive-dspark" in argv
+    out = _v41_flash_h200_run(tmp_path, DSPARK_DRAFT_SAMPLING="greedy")
     assert out.returncode == 0, out.stderr
     argv = out.stdout.splitlines()
     assert "--sampling-backend" not in argv
     assert "--dsv41-dspark-coupled-draft" not in argv
+    assert "--enable-dsv41-adaptive-dspark" in argv
     out = _v41_flash_h200_run(
         tmp_path, DSPARK_DRAFT_SAMPLING="coupled", ADAPTIVE_DSPARK="0"
     )
@@ -552,7 +561,6 @@ def test_h200_script_dspark_draft_sampling_modes(tmp_path):
     assert "--dsv41-dspark-block-verify" in argv
     assert "--enable-dsv41-adaptive-dspark" not in argv
     for env, message in (
-        ({"DSPARK_DRAFT_SAMPLING": "block"}, "needs ADAPTIVE_DSPARK=0"),
         ({"DSPARK_DRAFT_SAMPLING": "coupled"}, "needs ADAPTIVE_DSPARK=0"),
         ({"DSPARK_DRAFT_SAMPLING": "maybe"}, "must be greedy, coupled or block"),
         (
@@ -625,8 +633,10 @@ def test_h200_script_adaptive_and_short_first_opt_out(tmp_path):
     ):
         assert flag not in argv
     assert "--enable-short-prefill-first" not in argv
-    # Without DSpark the adaptive default must be turned off explicitly.
-    out = _v41_flash_h200_run(tmp_path, ENABLE_DSPARK="0", ADAPTIVE_DSPARK="0")
+    # Without DSpark the adaptive and block defaults must be turned off explicitly.
+    out = _v41_flash_h200_run(
+        tmp_path, ENABLE_DSPARK="0", ADAPTIVE_DSPARK="0", DSPARK_DRAFT_SAMPLING="greedy"
+    )
     assert out.returncode == 0, out.stderr
     assert "--speculative-algorithm" not in out.stdout.splitlines()
 

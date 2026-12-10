@@ -74,7 +74,10 @@ from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
     dspark_greedy_workspace,
     sample_dspark_block_greedy,
 )
-from tokenspeed.runtime.sampling.backends.base import SpeculativeSamplingPools
+from tokenspeed.runtime.sampling.backends.base import (
+    CUDA_GRAPH_VARIANT_DEFAULT,
+    SpeculativeSamplingPools,
+)
 from tokenspeed.runtime.sampling.block_verify import DSparkBlockVerifyState
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -90,10 +93,35 @@ if TYPE_CHECKING:
 
 logger = get_colorful_logger(__name__)
 
+# Temperature the coupled draft uses for a greedy request: a power of two, so
+# dividing a logit by it is exact and keeps every logit's order, and small
+# enough that the Gumbel noise (a few units) never reorders two logits. The
+# block step then proposes the plain argmax, the token the verifier picks.
+COUPLED_GREEDY_TEMPERATURE = 2.0**-64
+
+
+def coupled_draft_temperatures(
+    pools: SpeculativeSamplingPools, slots: torch.Tensor, scale: float
+) -> torch.Tensor:
+    """``[rows]`` FP32 temperatures of the coupled draft's block steps.
+
+    Greedy requests are stored as ``temperature 1, top_k 1``; drawing their
+    draft at temperature 1 would propose tokens the argmax verify rejects.
+    """
+    greedy = pools.top_k.index_select(0, slots) == 1
+    return torch.where(
+        greedy,
+        torch.full_like(pools.temperature[:1], COUPLED_GREEDY_TEMPERATURE),
+        pools.temperature.index_select(0, slots) * scale,
+    )
+
+
 # Most query-width graphs captured for one adaptive batch size. Each costs
 # about 11 MB of device memory on V4.1 (TP=4, H200), and with decode graphs up
 # to 512 requests the base step would capture about 1400 of them. The base step
-# gives exactly this many at 128 requests with a verify width of 6.
+# gives exactly this many at 128 requests with a verify width of 6. The budget
+# covers every sampler variant: each variant captures every width, so a sampler
+# with two variants (triton_full with block verification) gets half the widths.
 MAX_VERIFY_GRAPHS_PER_BATCH = 40
 # Server arguments left out of the cost-cache key: they choose the verify
 # width or when prefill is scheduled, and change no measured step cost.
@@ -259,6 +287,10 @@ class DeepseekV41DSpark(BaseDrafter):
                 device=self.device,
             )
 
+    # Query widths captured per adaptive batch size and sampler variant; see
+    # MAX_VERIFY_GRAPHS_PER_BATCH. bind_sampling_backend divides the budget.
+    verify_graphs_per_batch = MAX_VERIFY_GRAPHS_PER_BATCH
+
     def bind_sampling_backend(self, sampling_backend) -> None:
         super().bind_sampling_backend(sampling_backend)
         coupled = global_server_args_dict["dsv41_dspark_coupled_draft"]
@@ -299,6 +331,17 @@ class DeepseekV41DSpark(BaseDrafter):
                 ),
             )
             sampling_backend.bind_block_verify(self.block_verify_state)
+        # Bound after block verification: binding it changes the variants.
+        # The forward step always captures the default variant beside them.
+        variants = dict.fromkeys(
+            (
+                CUDA_GRAPH_VARIANT_DEFAULT,
+                *sampling_backend.cuda_graph_capture_variants(self.spec_num_tokens),
+            )
+        )
+        self.verify_graphs_per_batch = max(
+            1, MAX_VERIFY_GRAPHS_PER_BATCH // len(variants)
+        )
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
         rows = [] if self.confidence_scores is None else [self.confidence_scores[slot]]
@@ -361,8 +404,9 @@ class DeepseekV41DSpark(BaseDrafter):
         # the base step yields MAX_VERIFY_GRAPHS_PER_BATCH widths, widen the
         # step in whole multiples of the base so the count stays bounded.
         widths = -(-(full - bs) // step)
-        if widths > MAX_VERIFY_GRAPHS_PER_BATCH:
-            step *= -(-widths // MAX_VERIFY_GRAPHS_PER_BATCH)
+        budget = self.verify_graphs_per_batch
+        if widths > budget:
+            step *= -(-widths // budget)
         return tuple(dict.fromkeys((*range(bs, full, step), full)))
 
     def prepare_decode_graph_token_capture_layout(
@@ -1141,8 +1185,9 @@ class DeepseekV41DSpark(BaseDrafter):
             ]
             sampling = (
                 self.coupled_pools.seed.index_select(0, slots),
-                self.coupled_pools.temperature.index_select(0, slots)
-                * COUPLED_TEMPERATURE_SCALE,
+                coupled_draft_temperatures(
+                    self.coupled_pools, slots, COUPLED_TEMPERATURE_SCALE
+                ),
                 start_pos + (2 + COUPLED_POSITION_SHIFT),
             )
         sample_dspark_block_greedy(

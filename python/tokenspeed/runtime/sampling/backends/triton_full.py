@@ -31,6 +31,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling.triton import (
     accumulate_counts_inplace,
     apply_penalties_logit_bias_inplace,
@@ -53,6 +54,7 @@ from tokenspeed.runtime.sampling.backends.base import (
 from tokenspeed.runtime.sampling.backends.triton import (
     _COMPACT_GUMBEL_BLOCK_SIZE,
     _COMPACT_GUMBEL_VOCAB_MAX,
+    _SAMPLE_ROUTE_ARGMAX,
     _SAMPLE_ROUTE_GUMBEL_NO_FILTER,
     _SAMPLE_ROUTE_GUMBEL_TOP_K,
     _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P,
@@ -65,6 +67,10 @@ from tokenspeed.runtime.sampling.backends.triton import (
     TritonSamplingBackend,
 )
 from tokenspeed.runtime.sampling.block_verify import block_verify_chain_chunked
+from tokenspeed.runtime.sampling.packed_verify import (
+    expand_packed_logits,
+    truncate_packed_verify,
+)
 from tokenspeed.runtime.sampling.sampling_params import _SAMPLING_EPS, _TOP_K_DISABLED
 
 _BLOCK_VERIFY_MAX_BS = int(
@@ -84,6 +90,7 @@ if TYPE_CHECKING:
 
 CUDA_GRAPH_VARIANT_TRITON_FULL_MIN_P = "triton_full_min_p"
 CUDA_GRAPH_VARIANT_TRITON_FULL_TOP_K_TOP_P_MIN_P = "triton_full_top_k_top_p_min_p"
+CUDA_GRAPH_VARIANT_TRITON_FULL_ARGMAX = "triton_full_argmax"
 
 
 class TritonFullSamplingBackend(TritonSamplingBackend):
@@ -139,6 +146,18 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             device=config.device,
         )
         self._full_has_min_p = True
+        # Set by bind_block_verify.
+        self._block_verify_state = None
+
+    @staticmethod
+    def _select_sample_route(sampling_params_list: list[SamplingParams]) -> int:
+        # Greedy requests normalize to top_k = 1: a batch of them needs no
+        # Gumbel draw, only each row's argmax.
+        if sampling_params_list and all(
+            int(sp.top_k) == 1 for sp in sampling_params_list
+        ):
+            return _SAMPLE_ROUTE_ARGMAX
+        return TritonSamplingBackend._select_sample_route(sampling_params_list)
 
     def prepare_step(
         self,
@@ -165,6 +184,15 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         num_tokens_per_req: int,
         variant: str,
     ) -> None:
+        if variant == CUDA_GRAPH_VARIANT_TRITON_FULL_ARGMAX:
+            self._full_has_min_p = False
+            self._sample_route = _SAMPLE_ROUTE_ARGMAX
+            SamplingBackend.prepare_capture(
+                self,
+                bs=bs,
+                num_tokens_per_req=num_tokens_per_req,
+            )
+            return
         if variant == CUDA_GRAPH_VARIANT_TRITON_FULL_MIN_P:
             self._full_has_min_p = True
             self._sample_route = _SAMPLE_ROUTE_GUMBEL_NO_FILTER
@@ -192,13 +220,33 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         )
 
     def cuda_graph_capture_variants(self, num_tokens_per_req: int) -> tuple[str, ...]:
+        if self._block_verify_state is not None:
+            # Block verification runs in the default variant (every route in
+            # one graph) and not at all in the all-greedy one. Adaptive DSpark
+            # captures each of these once per verify width, so the route
+            # specializations stay out of this configuration.
+            return (CUDA_GRAPH_VARIANT_TRITON_FULL_ARGMAX,)
         return (
             *super().cuda_graph_capture_variants(num_tokens_per_req),
             CUDA_GRAPH_VARIANT_TRITON_FULL_MIN_P,
             CUDA_GRAPH_VARIANT_TRITON_FULL_TOP_K_TOP_P_MIN_P,
+            CUDA_GRAPH_VARIANT_TRITON_FULL_ARGMAX,
         )
 
+    def cuda_graph_profile_variant(self) -> str:
+        # With block verification bound the default variant also carries the
+        # full-vocabulary block work for up to _BLOCK_VERIFY_MAX_BS requests;
+        # timing it would price every verify row as a sampled one. The argmax
+        # variant times the model and the drafter with the cheapest verify.
+        if self._block_verify_state is not None:
+            return CUDA_GRAPH_VARIANT_TRITON_FULL_ARGMAX
+        return CUDA_GRAPH_VARIANT_DEFAULT
+
     def cuda_graph_replay_variant(self, num_tokens_per_req: int) -> str:
+        if self._sample_route == _SAMPLE_ROUTE_ARGMAX:
+            return CUDA_GRAPH_VARIANT_TRITON_FULL_ARGMAX
+        if self._block_verify_state is not None:
+            return CUDA_GRAPH_VARIANT_DEFAULT
         if self._full_has_min_p:
             if self._sample_route == _SAMPLE_ROUTE_GUMBEL_NO_FILTER:
                 return CUDA_GRAPH_VARIANT_TRITON_FULL_MIN_P
@@ -291,6 +339,8 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         num_tokens_per_req: int = 1,
     ) -> torch.Tensor:
         rows = logits.shape[0]
+        if self._sample_route == _SAMPLE_ROUTE_ARGMAX:
+            return sampling_argmax(logits, out=out[:rows])
         if (
             self._full_has_min_p
             and self._sample_route == _SAMPLE_ROUTE_GUMBEL_NO_FILTER
@@ -542,13 +592,34 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         candidates: torch.Tensor,
         *,
         tree: TreeVerifyBatch | None,
+        query_start_loc: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``query_start_loc`` ([bs + 1] CSR) marks packed logits: request ``i``
+        computed rows ``query_start_loc[i]:query_start_loc[i + 1]``, the first
+        ones of its window. They are laid out in the native window and each
+        request's chain stops at its computed rows (see ``packed_verify.py``).
+        """
         if tree is not None:
             raise NotImplementedError(
                 f"{type(self).__name__} cannot verify draft trees"
             )
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
+        packed_lengths = None
+        if query_start_loc is not None:
+            if (
+                sampling_info.vocab_mask is not None
+                or self.config.enable_output_logprobs
+                or self.config.synthetic_acceptance_length is not None
+                or num_tokens_per_req < 2
+            ):
+                raise ValueError(
+                    "packed verification supports the target-only chain rule "
+                    "without grammar, output logprobs or synthetic acceptance"
+                )
+            logits_output, packed_lengths = expand_packed_logits(
+                logits_output, query_start_loc, num_tokens_per_req
+            )
 
         predict = self._predict_buf[: bs * num_tokens_per_req]
         accept_index = (
@@ -586,10 +657,12 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         # (bs x steps x vocab fp32) every step; past a few dozen requests that
         # all-gather and the full-vocab softmaxes cost more than the extra
         # accepted tokens, so large batches keep the exact-match verify.
+        # The all-greedy route has no request that block verification serves.
         if (
             block_state is not None
             and num_tokens_per_req > 1
             and bs <= _BLOCK_VERIFY_MAX_BS
+            and self._sample_route != _SAMPLE_ROUTE_ARGMAX
         ):
             slots = req_pool_indices.long()
             block_verify_chain_chunked(
@@ -602,6 +675,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
                 accept_index,
                 accept_length,
                 _BLOCK_VERIFY_CHUNK,
+                lengths=packed_lengths,
             )
             exact_predict = self._exact_predict_buf[: bs * num_tokens_per_req]
             exact_index = (
@@ -636,6 +710,10 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             accept_index.copy_(torch.where(exact[:, None], exact_index, accept_index))
             accept_length.copy_(torch.where(exact, exact_length, accept_length))
             accept_length += 1
+            if packed_lengths is not None:
+                truncate_packed_verify(
+                    predict, accept_index, accept_length, packed_lengths
+                )
             self.broadcast_verify_outputs()
             valid = accept_index >= 0
             safe_positions = accept_index.clamp(min=0).long()
@@ -670,6 +748,8 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         )
 
         accept_length += 1
+        if packed_lengths is not None:
+            truncate_packed_verify(predict, accept_index, accept_length, packed_lengths)
 
         self.broadcast_verify_outputs()
 

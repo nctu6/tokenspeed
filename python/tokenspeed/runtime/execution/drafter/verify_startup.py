@@ -213,7 +213,6 @@ def profile_dsv41_startup(executor) -> None:
     )
     from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
     from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
-    from tokenspeed.runtime.sampling.backends.base import CUDA_GRAPH_VARIANT_DEFAULT
     from tokenspeed.runtime.utils import get_colorful_logger
 
     logger = get_colorful_logger(__name__)
@@ -223,6 +222,8 @@ def profile_dsv41_startup(executor) -> None:
         return
     if not drafter._verify_budget_buffers:
         return
+    # The sampler names the captured variant whose cost the profile measures.
+    profile_variant = runner.sampling_backend.cuda_graph_profile_variant()
     arena = runner.token_to_kv_pool.arena
     device = torch.device(runner.device)
     group = (
@@ -271,7 +272,7 @@ def profile_dsv41_startup(executor) -> None:
                     overlap_schedule_depth=runner.overlap_schedule_depth,
                 )
                 keys = {
-                    q: (runner._query_variant(CUDA_GRAPH_VARIANT_DEFAULT, q, bs), bs)
+                    q: (runner._query_variant(profile_variant, q, bs), bs)
                     for q in capacities
                 }
                 available = plan is not None and all(
@@ -376,7 +377,7 @@ def profile_dsv41_startup(executor) -> None:
                                     torch.iinfo(torch.int32).max
                                 )
                                 runner._prepare_sampling_capture(
-                                    bs=bs, variant=CUDA_GRAPH_VARIANT_DEFAULT
+                                    bs=bs, variant=profile_variant
                                 )
                                 runner._prepare_decode_metadata(
                                     bs,

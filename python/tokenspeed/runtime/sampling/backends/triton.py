@@ -104,6 +104,9 @@ _SAMPLE_ROUTE_GUMBEL_NO_FILTER = 1
 _SAMPLE_ROUTE_GUMBEL_TOP_K = 2
 _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P = 3
 _SAMPLE_ROUTE_GUMBEL_TOP_P = 4
+# Every row greedy: a plain argmax. Only the full sampler selects it
+# (``TritonFullSamplingBackend._select_sample_route``).
+_SAMPLE_ROUTE_ARGMAX = 5
 CUDA_GRAPH_VARIANT_TRITON_NO_FILTER = "triton_no_filter"
 CUDA_GRAPH_VARIANT_TRITON_TOP_K = "triton_top_k"
 CUDA_GRAPH_VARIANT_TRITON_TOP_K_TOP_P = "triton_top_k_top_p"

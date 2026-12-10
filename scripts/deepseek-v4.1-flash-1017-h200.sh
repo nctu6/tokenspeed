@@ -76,13 +76,16 @@
 #   ENABLE_DSPARK        (1) --speculative-algorithm DSPARK; 0 to disable.
 #   ADAPTIVE_DSPARK      (1) adaptive DSpark verification (needs ENABLE_DSPARK=1);
 #                        0 verifies every draft row.
-#   DSPARK_DRAFT_SAMPLING (greedy) how DSpark proposes and verifies under
+#   DSPARK_DRAFT_SAMPLING (block) how DSpark proposes and verifies under
 #                        sampling (docs/guides/dsv41-dspark-sampled-draft.md):
 #                        greedy = greedy block, exact-match verify (flashinfer
 #                        sampler); coupled = each block step drawn with the
 #                        verifier's Gumbel noise (triton sampler); block =
 #                        coupled draft + block verification (triton_full
-#                        sampler). Both need ADAPTIVE_DSPARK=0.
+#                        sampler; combines with ADAPTIVE_DSPARK=1; all-greedy
+#                        batches take an argmax route without block work).
+#                        coupled needs ADAPTIVE_DSPARK=0. Without DSpark set
+#                        greedy.
 #   SHORT_PREFILL_FIRST  (1) 0 keeps prompt admission in arrival order.
 #   PREFILL_GATE         (1) 0 plans prefill on every round.
 #   ENABLE_PREFIX_CACHING (1) 0 passes --disable-prefix-caching.
@@ -138,7 +141,7 @@ TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-4}"
 MOE_BACKEND="${MOE_BACKEND:-deep_gemm_fp4}"
 ENABLE_DSPARK="${ENABLE_DSPARK:-1}"
 ADAPTIVE_DSPARK="${ADAPTIVE_DSPARK:-1}"
-DSPARK_DRAFT_SAMPLING="${DSPARK_DRAFT_SAMPLING:-greedy}"
+DSPARK_DRAFT_SAMPLING="${DSPARK_DRAFT_SAMPLING:-block}"
 SHORT_PREFILL_FIRST="${SHORT_PREFILL_FIRST:-1}"
 PREFILL_GATE="${PREFILL_GATE:-1}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
@@ -260,11 +263,11 @@ if [[ "$ADAPTIVE_DSPARK" == "1" ]]; then
 fi
 if [[ "$DSPARK_DRAFT_SAMPLING" != "greedy" ]]; then
     if [[ "$ENABLE_DSPARK" != "1" ]]; then
-        echo "ERROR: DSPARK_DRAFT_SAMPLING=$DSPARK_DRAFT_SAMPLING needs ENABLE_DSPARK=1." >&2
+        echo "ERROR: DSPARK_DRAFT_SAMPLING=$DSPARK_DRAFT_SAMPLING needs ENABLE_DSPARK=1 (set DSPARK_DRAFT_SAMPLING=greedy)." >&2
         exit 1
     fi
-    if [[ "$ADAPTIVE_DSPARK" == "1" ]]; then
-        echo "ERROR: DSPARK_DRAFT_SAMPLING=$DSPARK_DRAFT_SAMPLING needs ADAPTIVE_DSPARK=0." >&2
+    if [[ "$DSPARK_DRAFT_SAMPLING" == "coupled" && "$ADAPTIVE_DSPARK" == "1" ]]; then
+        echo "ERROR: DSPARK_DRAFT_SAMPLING=coupled needs ADAPTIVE_DSPARK=0." >&2
         exit 1
     fi
     if [[ "$DSPARK_DRAFT_SAMPLING" == "coupled" ]]; then
