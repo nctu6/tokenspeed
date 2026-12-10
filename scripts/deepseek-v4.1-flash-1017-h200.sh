@@ -76,6 +76,13 @@
 #   ENABLE_DSPARK        (1) --speculative-algorithm DSPARK; 0 to disable.
 #   ADAPTIVE_DSPARK      (1) adaptive DSpark verification (needs ENABLE_DSPARK=1);
 #                        0 verifies every draft row.
+#   DSPARK_DRAFT_SAMPLING (greedy) how DSpark proposes and verifies under
+#                        sampling (docs/guides/dsv41-dspark-sampled-draft.md):
+#                        greedy = greedy block, exact-match verify (flashinfer
+#                        sampler); coupled = each block step drawn with the
+#                        verifier's Gumbel noise (triton sampler); block =
+#                        coupled draft + block verification (triton_full
+#                        sampler). Both need ADAPTIVE_DSPARK=0.
 #   SHORT_PREFILL_FIRST  (1) 0 keeps prompt admission in arrival order.
 #   PREFILL_GATE         (1) 0 plans prefill on every round.
 #   ENABLE_PREFIX_CACHING (1) 0 passes --disable-prefix-caching.
@@ -131,6 +138,7 @@ TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-4}"
 MOE_BACKEND="${MOE_BACKEND:-deep_gemm_fp4}"
 ENABLE_DSPARK="${ENABLE_DSPARK:-1}"
 ADAPTIVE_DSPARK="${ADAPTIVE_DSPARK:-1}"
+DSPARK_DRAFT_SAMPLING="${DSPARK_DRAFT_SAMPLING:-greedy}"
 SHORT_PREFILL_FIRST="${SHORT_PREFILL_FIRST:-1}"
 PREFILL_GATE="${PREFILL_GATE:-1}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
@@ -173,6 +181,13 @@ for _flag in ENABLE_DSPARK ADAPTIVE_DSPARK SHORT_PREFILL_FIRST PREFILL_GATE ENAB
         exit 1
     fi
 done
+case "$DSPARK_DRAFT_SAMPLING" in
+    greedy | coupled | block) ;;
+    *)
+        echo "ERROR: DSPARK_DRAFT_SAMPLING must be greedy, coupled or block." >&2
+        exit 1
+        ;;
+esac
 # This launcher is sm90 only: refuse any other GPU instead of picking defaults.
 _FIRST_DEVICE="$(echo "${CUDA_DEVICES%%,*}" | tr -d '[:space:]')"
 _CUDA_CAP="$(nvidia-smi --id="$_FIRST_DEVICE" --query-gpu=compute_cap --format=csv,noheader,nounits \
@@ -197,7 +212,7 @@ else
     exit 1
 fi
 
-echo "[deepseek-v4.1-flash-1017-h200] arch=sm90 CUDA_DEVICES=${CUDA_DEVICES} TP=${TENSOR_PARALLEL_SIZE} moe_backend=${MOE_BACKEND} dspark=${ENABLE_DSPARK} adaptive_dspark=${ADAPTIVE_DSPARK} short_prefill_first=${SHORT_PREFILL_FIRST} prefill_gate=${PREFILL_GATE} kvstore=${ENABLE_KVSTORE} prefix_caching=${ENABLE_PREFIX_CACHING} MAX_MODEL_LEN=${MAX_MODEL_LEN} MAX_TOTAL_TOKENS=${MAX_TOTAL_TOKENS} MAX_NUM_SEQS=${MAX_NUM_SEQS} cudagraph_cap=${MAX_CUDAGRAPH_CAPTURE_SIZE} gpu_mem_util=${GPU_MEMORY_UTILIZATION:-engine_default} engram_host_table=${ENGRAM_HOST_TABLE:-off} lm_only=${LANGUAGE_MODEL_ONLY:-off} NCCL_NET_PLUGIN=${NCCL_NET_PLUGIN} port=${HOST_PORT} model=${MODEL_PATH}" >&2
+echo "[deepseek-v4.1-flash-1017-h200] arch=sm90 CUDA_DEVICES=${CUDA_DEVICES} TP=${TENSOR_PARALLEL_SIZE} moe_backend=${MOE_BACKEND} dspark=${ENABLE_DSPARK} adaptive_dspark=${ADAPTIVE_DSPARK} dspark_draft_sampling=${DSPARK_DRAFT_SAMPLING} short_prefill_first=${SHORT_PREFILL_FIRST} prefill_gate=${PREFILL_GATE} kvstore=${ENABLE_KVSTORE} prefix_caching=${ENABLE_PREFIX_CACHING} MAX_MODEL_LEN=${MAX_MODEL_LEN} MAX_TOTAL_TOKENS=${MAX_TOTAL_TOKENS} MAX_NUM_SEQS=${MAX_NUM_SEQS} cudagraph_cap=${MAX_CUDAGRAPH_CAPTURE_SIZE} gpu_mem_util=${GPU_MEMORY_UTILIZATION:-engine_default} engram_host_table=${ENGRAM_HOST_TABLE:-off} lm_only=${LANGUAGE_MODEL_ONLY:-off} NCCL_NET_PLUGIN=${NCCL_NET_PLUGIN} port=${HOST_PORT} model=${MODEL_PATH}" >&2
 
 # --served-model-name is nargs="+": SPACE-separated names, each its own argv item.
 # shellcheck disable=SC2206
@@ -242,6 +257,22 @@ if [[ "$ADAPTIVE_DSPARK" == "1" ]]; then
     fi
     cmd+=(--enable-dsv41-adaptive-dspark --dsv41-dspark-min-batch-size 32
         --dsv41-dspark-max-step-fraction 0.68)
+fi
+if [[ "$DSPARK_DRAFT_SAMPLING" != "greedy" ]]; then
+    if [[ "$ENABLE_DSPARK" != "1" ]]; then
+        echo "ERROR: DSPARK_DRAFT_SAMPLING=$DSPARK_DRAFT_SAMPLING needs ENABLE_DSPARK=1." >&2
+        exit 1
+    fi
+    if [[ "$ADAPTIVE_DSPARK" == "1" ]]; then
+        echo "ERROR: DSPARK_DRAFT_SAMPLING=$DSPARK_DRAFT_SAMPLING needs ADAPTIVE_DSPARK=0." >&2
+        exit 1
+    fi
+    if [[ "$DSPARK_DRAFT_SAMPLING" == "coupled" ]]; then
+        cmd+=(--sampling-backend triton --dsv41-dspark-coupled-draft)
+    else
+        cmd+=(--sampling-backend triton_full --dsv41-dspark-coupled-draft
+            --dsv41-dspark-block-verify)
+    fi
 fi
 if [[ "$SHORT_PREFILL_FIRST" == "1" ]]; then
     cmd+=(--enable-short-prefill-first)

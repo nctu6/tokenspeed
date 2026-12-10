@@ -65,6 +65,7 @@ from tokenspeed.runtime.sampling.backends.triton import (
     TritonSamplingBackend,
 )
 from tokenspeed.runtime.sampling.block_verify import block_verify_chain_chunked
+from tokenspeed.runtime.sampling.sampling_params import _SAMPLING_EPS, _TOP_K_DISABLED
 
 _BLOCK_VERIFY_MAX_BS = int(
     os.environ.get("TOKENSPEED_DSPARK_BLOCK_VERIFY_MAX_BS", "128")
@@ -506,7 +507,32 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
 
     def bind_block_verify(self, state) -> None:
         """Verify DSpark chains jointly (block verification); see block_verify.py."""
+        if state.valid is None:
+            raise ValueError("block verification needs the per-slot validity flags")
         self._block_verify_state = state
+        # Rows that cannot use block verification take the exact-match rule,
+        # computed into these and merged per request.
+        self._exact_predict_buf = torch.empty_like(self._predict_buf)
+        self._exact_accept_index_buf = torch.empty_like(self._accept_index_buf)
+        self._exact_accept_length_buf = torch.empty_like(self._accept_length_buf)
+
+    def _exact_match_requests(self, slots: torch.Tensor) -> torch.Tensor:
+        """``[bs]`` bool: the requests whose rows verify by exact match.
+
+        Block verification samples from the temperature-only distribution
+        against the recorded q, so a request with a truncated target (top-k,
+        top-p, min-p), a greedy one, or a slot whose recorded q does not belong
+        to its current candidates (the first round after a prefill) keeps the
+        exact-match rule, which serves its own target distribution.
+        """
+        state = self._block_verify_state
+        return (
+            (state.valid.index_select(0, slots) == 0)
+            | (self._temperature_pool.index_select(0, slots) <= _SAMPLING_EPS)
+            | (self._top_k_pool.index_select(0, slots) != _TOP_K_DISABLED)
+            | (self._top_p_pool.index_select(0, slots) < 1.0)
+            | (self._min_p_pool.index_select(0, slots) > 0.0)
+        )
 
     @nvtx_range("sampling:verify", color="yellow")
     def verify(
@@ -577,6 +603,38 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
                 accept_length,
                 _BLOCK_VERIFY_CHUNK,
             )
+            exact_predict = self._exact_predict_buf[: bs * num_tokens_per_req]
+            exact_index = (
+                self._exact_accept_index_buf[: bs * num_tokens_per_req]
+                .view(bs, num_tokens_per_req)
+                .fill_(-1)
+            )
+            exact_length = self._exact_accept_length_buf[:bs]
+            exact_sampled = self._gumbel_sample_full_logits(
+                logits,
+                req_pool_indices,
+                self._prepare_sampling_offsets(sampling_info),
+                self._gumbel_verify_out[: bs * num_tokens_per_req],
+                num_tokens_per_req=num_tokens_per_req,
+            )
+            verify_chain_target_sampled(
+                predicts=exact_predict,
+                accept_index=exact_index,
+                accept_token_num=exact_length,
+                candidates=candidates.to(torch.int32),
+                target_sampled=exact_sampled,
+                write_rejected_targets=False,
+            )
+            exact = self._exact_match_requests(slots)
+            predict.view(bs, num_tokens_per_req).copy_(
+                torch.where(
+                    exact[:, None],
+                    exact_predict.view(bs, num_tokens_per_req),
+                    predict.view(bs, num_tokens_per_req),
+                )
+            )
+            accept_index.copy_(torch.where(exact[:, None], exact_index, accept_index))
+            accept_length.copy_(torch.where(exact, exact_length, accept_length))
             accept_length += 1
             self.broadcast_verify_outputs()
             valid = accept_index >= 0

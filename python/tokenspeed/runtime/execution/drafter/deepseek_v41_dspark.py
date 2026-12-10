@@ -109,10 +109,8 @@ VERIFY_COST_IRRELEVANT_ARGS = frozenset(
     }
 )
 
-# Draw each block step with the verifier's own Gumbel noise (coupled drafting)
-# instead of greedily; needs a Gumbel-pool sampling backend (triton, triton_full).
-COUPLED_DRAFT = os.environ.get("TOKENSPEED_DSPARK_COUPLED_DRAFT", "0") == "1"
-# Calibration offset added to the derived Philox position of the block draws.
+# Calibration offset added to the derived Philox position of the block draws
+# (coupled draft; ``--dsv41-dspark-coupled-draft``).
 COUPLED_POSITION_SHIFT = int(os.environ.get("TOKENSPEED_DSPARK_COUPLED_SHIFT", "0"))
 # The draft samples at the request's temperature times this scale. Only the
 # proposal changes (the verifier's sample is still the output), so any value is
@@ -120,11 +118,6 @@ COUPLED_POSITION_SHIFT = int(os.environ.get("TOKENSPEED_DSPARK_COUPLED_SHIFT", "
 COUPLED_TEMPERATURE_SCALE = float(
     os.environ.get("TOKENSPEED_DSPARK_COUPLED_TEMP_SCALE", "1.0")
 )
-
-
-# Verify the block jointly (Sun et al., block verification) instead of token by
-# token; needs the draft's logits, kept per request slot between steps.
-BLOCK_VERIFY = os.environ.get("TOKENSPEED_DSPARK_BLOCK_VERIFY", "0") == "1"
 
 
 @dataclass
@@ -268,13 +261,15 @@ class DeepseekV41DSpark(BaseDrafter):
 
     def bind_sampling_backend(self, sampling_backend) -> None:
         super().bind_sampling_backend(sampling_backend)
-        if COUPLED_DRAFT or BLOCK_VERIFY:
+        coupled = global_server_args_dict["dsv41_dspark_coupled_draft"]
+        block = global_server_args_dict["dsv41_dspark_block_verify"]
+        if coupled or block:
             self.coupled_pools = sampling_backend.coupled_draft_pools()
-        if BLOCK_VERIFY:
+        if block:
             if COUPLED_TEMPERATURE_SCALE != 1.0:
                 raise ValueError(
-                    "TOKENSPEED_DSPARK_BLOCK_VERIFY needs the draft sampled at the "
-                    "request temperature (COUPLED_TEMP_SCALE=1)"
+                    "--dsv41-dspark-block-verify needs the draft sampled at the "
+                    "request temperature (TOKENSPEED_DSPARK_COUPLED_TEMP_SCALE=1)"
                 )
             projection = self.model.markov_projection
             self.block_verify_state = DSparkBlockVerifyState(
@@ -295,11 +290,26 @@ class DeepseekV41DSpark(BaseDrafter):
                 # wire_target may run before or after this binding; whichever
                 # runs second copies the target's TP group into the state.
                 tp_group=self.tp_group,
+                # The pool row of a slot holds the q of the block drafted for
+                # it; 0 until the slot drafts, and again after its prefill.
+                valid=torch.zeros(
+                    int(self.coupled_pools.seed.shape[0]),
+                    dtype=torch.int32,
+                    device=self.device,
+                ),
             )
             sampling_backend.bind_block_verify(self.block_verify_state)
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
-        return [] if self.confidence_scores is None else [self.confidence_scores[slot]]
+        rows = [] if self.confidence_scores is None else [self.confidence_scores[slot]]
+        if self.block_verify_state is not None:
+            # The recorded draft logits and whether they belong to the slot's
+            # current block; block verification rebuilds q from them.
+            rows += [
+                self.block_verify_state.pool[slot],
+                self.block_verify_state.valid[slot],
+            ]
+        return rows
 
     def export_slot_state(self, slot, out, stream, *, admission_id: int) -> None:
         if (
@@ -308,11 +318,11 @@ class DeepseekV41DSpark(BaseDrafter):
         ):
             from tokenspeed.runtime.execution.slot_state import pack_slot_rows
 
-            pack_slot_rows(
-                [torch.full_like(self.confidence_scores[slot], float("inf"))],
-                out,
-                stream,
-            )
+            rows = self.slot_state_rows(slot)
+            rows[0] = torch.full_like(self.confidence_scores[slot], float("inf"))
+            if self.block_verify_state is not None:
+                rows[-1] = torch.zeros_like(self.block_verify_state.valid[slot])
+            pack_slot_rows(rows, out, stream)
         else:
             super().export_slot_state(slot, out, stream, admission_id=admission_id)
 
@@ -1155,6 +1165,7 @@ class DeepseekV41DSpark(BaseDrafter):
             self.block_verify_state.pool.index_copy_(
                 0, verify_slots, local_logits[:, : self.spec_num_tokens - 1]
             )
+            self.block_verify_state.valid.index_fill_(0, verify_slots, 1)
         if capture is not None:
             scores = self.model.confidence_logits(
                 capture, next_tokens[num_extends:, :-1]
@@ -1226,6 +1237,16 @@ class DeepseekV41DSpark(BaseDrafter):
             num_prefill_outputs=num_prefill_outputs,
             decode_query_indptr=base_ctx.decode_query_indptr,
         )
+
+        if self.block_verify_state is not None and num_prefill_outputs:
+            # A completing prefill's row has no drafted block: its next
+            # verify's candidates are the bonus token repeated, not samples
+            # of the recorded q, so it takes the exact-match verify.
+            self.block_verify_state.valid.index_fill_(
+                0,
+                self.input_buffers.req_pool_indices_buf[:num_prefill_outputs].long(),
+                0,
+            )
 
         # Every captured row writes its window row: a prompt's kept tail seeds
         # the history the first decode reads, verify rows refresh the block

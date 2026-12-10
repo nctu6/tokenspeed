@@ -141,3 +141,82 @@ def test_adaptive_dspark_cli_reaches_runtime_and_resets():
     finally:
         global_server_args_dict.clear()
         global_server_args_dict.update(original)
+
+
+def _dspark_args(*extra):
+    return [
+        "--model",
+        "x",
+        "--speculative-algorithm",
+        "DSPARK",
+        "--sampling-backend",
+        "triton_full",
+        "--grammar-backend",
+        "none",
+        *extra,
+    ]
+
+
+def test_dspark_sampled_draft_flags_reach_runtime_and_reset():
+    original = global_server_args_dict.copy()
+    try:
+        args = prepare_server_args(
+            _dspark_args("--dsv41-dspark-coupled-draft", "--dsv41-dspark-block-verify")
+        )
+        global_server_args_dict_update(args)
+        assert global_server_args_dict["dsv41_dspark_coupled_draft"] is True
+        assert global_server_args_dict["dsv41_dspark_block_verify"] is True
+        global_server_args_dict_update(prepare_server_args(["--model", "x"]))
+        assert global_server_args_dict["dsv41_dspark_coupled_draft"] is False
+        assert global_server_args_dict["dsv41_dspark_block_verify"] is False
+    finally:
+        global_server_args_dict.clear()
+        global_server_args_dict.update(original)
+
+
+def test_dspark_sampled_draft_flags_validate_their_prerequisites():
+    with pytest.raises(ValueError, match="add --dsv41-dspark-coupled-draft"):
+        prepare_server_args(_dspark_args("--dsv41-dspark-block-verify"))
+    with pytest.raises(ValueError, match="triton or triton_full"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--speculative-algorithm",
+                "DSPARK",
+                "--sampling-backend",
+                "flashinfer",
+                "--dsv41-dspark-coupled-draft",
+            ]
+        )
+    with pytest.raises(ValueError, match="needs triton_full"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--speculative-algorithm",
+                "DSPARK",
+                "--sampling-backend",
+                "triton",
+                "--dsv41-dspark-coupled-draft",
+                "--dsv41-dspark-block-verify",
+            ]
+        )
+    # Adaptive DSpark refuses the triton samplers the coupled draft needs.
+    for backend in ("triton", "triton_full"):
+        with pytest.raises(ValueError, match="adaptive verification requires"):
+            prepare_server_args(
+                [
+                    "--model",
+                    "x",
+                    "--speculative-algorithm",
+                    "DSPARK",
+                    "--sampling-backend",
+                    backend,
+                    "--grammar-backend",
+                    "none",
+                    "--dsv41-dspark-coupled-draft",
+                    "--enable-dsv41-adaptive-dspark",
+                    "--disable-prefill-graph",
+                ]
+            )

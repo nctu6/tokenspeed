@@ -527,6 +527,48 @@ def test_h200_script_defaults_to_the_original_checkpoint_and_served_name(tmp_pat
         )
 
 
+def test_h200_script_dspark_draft_sampling_modes(tmp_path):
+    out = _v41_flash_h200_run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert "--sampling-backend" not in argv
+    assert "--dsv41-dspark-coupled-draft" not in argv
+    out = _v41_flash_h200_run(
+        tmp_path, DSPARK_DRAFT_SAMPLING="coupled", ADAPTIVE_DSPARK="0"
+    )
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert _flag(argv, "--sampling-backend") == "triton"
+    assert "--dsv41-dspark-coupled-draft" in argv
+    assert "--dsv41-dspark-block-verify" not in argv
+    assert "--enable-dsv41-adaptive-dspark" not in argv
+    out = _v41_flash_h200_run(
+        tmp_path, DSPARK_DRAFT_SAMPLING="block", ADAPTIVE_DSPARK="0"
+    )
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert _flag(argv, "--sampling-backend") == "triton_full"
+    assert "--dsv41-dspark-coupled-draft" in argv
+    assert "--dsv41-dspark-block-verify" in argv
+    assert "--enable-dsv41-adaptive-dspark" not in argv
+    for env, message in (
+        ({"DSPARK_DRAFT_SAMPLING": "block"}, "needs ADAPTIVE_DSPARK=0"),
+        ({"DSPARK_DRAFT_SAMPLING": "coupled"}, "needs ADAPTIVE_DSPARK=0"),
+        ({"DSPARK_DRAFT_SAMPLING": "maybe"}, "must be greedy, coupled or block"),
+        (
+            {
+                "DSPARK_DRAFT_SAMPLING": "coupled",
+                "ENABLE_DSPARK": "0",
+                "ADAPTIVE_DSPARK": "0",
+            },
+            "needs ENABLE_DSPARK=1",
+        ),
+    ):
+        out = _v41_flash_h200_run(tmp_path, **env)
+        assert out.returncode != 0
+        assert message in out.stderr
+
+
 def test_h200_script_lets_graph_captures_reuse_cross_stream_blocks(tmp_path):
     out = _v41_flash_h200_run(tmp_path)
     assert out.returncode == 0, out.stderr

@@ -1068,6 +1068,22 @@ def _assert_drafter_run_writes_rows_and_drafts(adapter, windows, pool):
     )
     output_tokens = torch.arange(1, 2 + width, device="cuda:0", dtype=torch.int32)
     accept_lengths = torch.tensor([1, 4], device="cuda:0", dtype=torch.int32)
+    # Block verification's record: the extend request (slot 2) gets no
+    # drafted block this round, the decode request (slot 3) does.
+    from tokenspeed.runtime.sampling.block_verify import DSparkBlockVerifyState
+
+    local_vocab = int(adapter.model.markov_projection.num_embeddings_per_partition)
+    drafter.block_verify_state = DSparkBlockVerifyState(
+        pool=torch.zeros(4, width - 1, local_vocab, device="cuda:0"),
+        embedding=adapter.model.markov_head.embedding.weight,
+        projection=adapter.model.markov_projection.weight,
+        num_valid=local_vocab,
+        tp_size=1,
+        tp_group=None,
+        valid=torch.ones(4, dtype=torch.int32, device="cuda:0"),
+    )
+    drafter.block_verify_state.valid[3] = 0
+    ib.req_pool_indices_buf[:2].copy_(torch.tensor([2, 3]))
     windows.zero_()
     next_tokens = drafter.run(
         base_ctx=ctx,
@@ -1080,6 +1096,10 @@ def _assert_drafter_run_writes_rows_and_drafts(adapter, windows, pool):
     # The extend row proposes nothing beyond its bonus; the decode row does.
     assert (next_tokens[0] == output_tokens[0]).all()
     assert next_tokens[1, 0] == output_tokens[1 + 3]
+    # Its next verify sees the bonus repeated, not samples of a recorded q.
+    assert drafter.block_verify_state.valid.tolist() == [1, 1, 0, 1]
+    assert drafter.block_verify_state.pool[3].count_nonzero() > 0
+    assert drafter.block_verify_state.pool[2].count_nonzero() == 0
     assert seen["start_pos"].tolist() == [303]
     assert seen["requests"].tolist() == [1]
     assert seen["groups"] == {"v41.swa"}
@@ -1490,6 +1510,19 @@ def _assert_adaptive_inputs_and_state(adapter):
         vocab_size=128,
     )
     drafter.wire_target(adapter)
+    # Block verification's per-slot rows travel with the slot as well.
+    from tokenspeed.runtime.sampling.block_verify import DSparkBlockVerifyState
+
+    drafter.block_verify_state = DSparkBlockVerifyState(
+        pool=torch.randn(4, width - 1, 16, device=device),
+        embedding=torch.zeros(1, 1, device=device),
+        projection=torch.zeros(1, 1, device=device),
+        num_valid=16,
+        tp_size=1,
+        tp_group=None,
+        valid=torch.zeros(4, dtype=torch.int32, device=device),
+    )
+    drafter.block_verify_state.valid[1] = 1
     original = torch.arange(12, device=device, dtype=ib.input_ids_buf.dtype)
 
     def prepare(ids, slots):
@@ -1571,8 +1604,16 @@ def _assert_adaptive_inputs_and_state(adapter):
     torch.testing.assert_close(
         drafter.confidence_scores[2], drafter.confidence_scores[1]
     )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(
+        drafter.block_verify_state.pool[2], drafter.block_verify_state.pool[1]
+    )
+    assert int(drafter.block_verify_state.valid[2]) == 1
+    # A slot imaged under another admission has no block of its own to verify.
     drafter.export_slot_state(1, image, stream, admission_id=104)
     drafter.import_slot_state(0, image, stream, admission_id=104)
+    torch.cuda.synchronize()
+    assert int(drafter.block_verify_state.valid[0]) == 0
     assert torch.isposinf(drafter.confidence_scores[0]).all()
 
     ctx = prepare([103, 102], [1, 3])

@@ -604,6 +604,7 @@ class TritonSamplingBackend(SamplingBackend):
         return SpeculativeSamplingPools(
             temperature=self._temperature_pool,
             top_k=self._top_k_pool,
+            top_p=self._top_p_pool,
             seed=self._seed_pool,
         )
 

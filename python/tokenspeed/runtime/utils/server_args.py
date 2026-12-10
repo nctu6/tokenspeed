@@ -846,6 +846,14 @@ class ServerArgs:
     enable_dsv41_adaptive_dspark: bool = False
     dsv41_dspark_min_batch_size: int = 32
     dsv41_dspark_max_step_fraction: float | None = None
+    # V4.1 DSpark sampled proposals. Coupled draft: each block step is drawn
+    # with the verifier's own Gumbel noise instead of greedily, so a draft
+    # agrees with the target's sample far more often at temperature > 0; the
+    # output is still the target's sample (any proposal is lossless).
+    # Block verify (Sun et al.): verify the block jointly against the
+    # draft's own distribution; needs the coupled draft's sampled proposals.
+    dsv41_dspark_coupled_draft: bool = False
+    dsv41_dspark_block_verify: bool = False
     synthetic_acceptance_length: float | None = None
     # Standard (draft-prob) rejection sampling for the chain drafters: the
     # drafter samples each step from its own distribution q and records it,
@@ -1063,6 +1071,7 @@ class ServerArgs:
         self.resolve_disaggregation()
         self.validate_output_cumulative_probs()
         self.validate_dsv41_adaptive_dspark()
+        self.validate_dsv41_dspark_sampled_draft()
         self.validate_lora()
         self.validate()
 
@@ -1179,6 +1188,56 @@ class ServerArgs:
         ):
             raise ValueError(
                 "V4.1 adaptive verification requires plain greedy sampling, grammar none, and TP synchronization"
+            )
+
+    def validate_dsv41_dspark_sampled_draft(self):
+        if not (self.dsv41_dspark_coupled_draft or self.dsv41_dspark_block_verify):
+            return
+        if self.speculative_algorithm != "DSPARK":
+            raise ValueError(
+                "--dsv41-dspark-coupled-draft and --dsv41-dspark-block-verify "
+                "require --speculative-algorithm DSPARK"
+            )
+        if self.dsv41_dspark_block_verify and not self.dsv41_dspark_coupled_draft:
+            raise ValueError(
+                "--dsv41-dspark-block-verify verifies the coupled draft's sampled "
+                "proposals; add --dsv41-dspark-coupled-draft"
+            )
+        # The Gumbel pools the coupled draft keys its noise by exist only here.
+        allowed = (
+            ("triton_full",)
+            if self.dsv41_dspark_block_verify
+            else ("triton", "triton_full")
+        )
+        if self.sampling_backend not in allowed:
+            raise ValueError(
+                "--dsv41-dspark-coupled-draft needs --sampling-backend triton or "
+                "triton_full; --dsv41-dspark-block-verify needs triton_full "
+                f"(got {self.sampling_backend!r})"
+            )
+        # The coupled draft's noise pools live in the triton samplers, which
+        # adaptive DSpark's packed verify does not cover for every request
+        # (top-k rows select per vocabulary shard), so the two stay apart.
+        if self.enable_dsv41_adaptive_dspark:
+            raise ValueError(
+                "--dsv41-dspark-coupled-draft does not combine with "
+                "--enable-dsv41-adaptive-dspark"
+            )
+        if self.dsv41_dspark_block_verify and (
+            self.disaggregation_mode != "null" or self.mapping.has_attn_dp
+        ):
+            raise ValueError(
+                "--dsv41-dspark-block-verify keeps its draft logits per request "
+                "slot on one attention rank; it needs --disaggregation-mode null "
+                "and no attention DP"
+            )
+        if (
+            self.synthetic_acceptance_length is not None
+            or self.enable_speculative_sampling
+        ):
+            raise ValueError(
+                "the V4.1 DSpark sampled draft does not combine with "
+                "--synthetic-acceptance-length or --enable-speculative-sampling"
             )
 
     def validate_output_cumulative_probs(self):
@@ -5012,6 +5071,27 @@ class ServerArgs:
             "one token per step, so this cuts its inter-token latency at some "
             "cost in throughput; when no calibrated step fits, the cheapest one "
             "runs. Unset keeps the throughput-only choice.",
+        )
+        parser.add_argument(
+            "--dsv41-dspark-coupled-draft",
+            action="store_true",
+            default=ServerArgs.dsv41_dspark_coupled_draft,
+            help="Draw each DeepSeek V4.1 DSpark block step with the verifier's "
+            "own Gumbel noise (same seed and position) instead of greedily, so "
+            "drafts match the target's sample more often at temperature > 0. "
+            "The output is still the target's sample. Needs --sampling-backend "
+            "triton or triton_full.",
+        )
+        parser.add_argument(
+            "--dsv41-dspark-block-verify",
+            action="store_true",
+            default=ServerArgs.dsv41_dspark_block_verify,
+            help="Verify DeepSeek V4.1 DSpark blocks jointly (block "
+            "verification, as vLLM's rejection_sample_method block). Needs "
+            "--dsv41-dspark-coupled-draft and --sampling-backend triton_full; "
+            "not combinable with adaptive DSpark. Rows of requests with "
+            "temperature 0, top-k, top-p or min-p, and the first round after "
+            "a prefill, use the exact-match verify.",
         )
         parser.add_argument(
             "--draft-model-path-use-base",

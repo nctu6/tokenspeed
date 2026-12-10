@@ -33,6 +33,10 @@ class DSparkBlockVerifyState:
     tp_size: int
     tp_group: object
     vocab_start: int = 0  # first vocab id of this rank's shard
+    # [pool_slots] int32: 1 while the slot's pool row is the q of the block
+    # that produced its current candidates, 0 otherwise (verify those rows with
+    # the exact-match rule).
+    valid: torch.Tensor | None = None
 
 
 def draft_logits(
