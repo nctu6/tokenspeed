@@ -2933,7 +2933,11 @@ captures. The full triton sampler therefore joins adaptive DSpark only with
 the coupled draft (`--dsv41-dspark-coupled-draft`), and with block
 verification bound it declares two variants: `default` (every route, block
 verification for the rows that use it) and `triton_full_argmax` (every request
-greedy: argmax rows, no Gumbel draw, no block verification). The drafter's
+greedy: argmax rows, no Gumbel draw, no block verification), plus
+`triton_full_no_filter` (no top-k/top-p/min-p: the no-filter route), which is
+captured at the native width only and replaced by `default` at batch sizes
+with packed widths (`cuda_graph_native_width_variants`; the runner captures
+and replays it only where the drafter has a single query capacity). The drafter's
 per-batch width budget (`MAX_VERIFY_GRAPHS_PER_BATCH`) is shared by the
 captured variants, so two variants get half the widths each and the graph
 memory stays that of one (a full set of widths per variant left too little KV

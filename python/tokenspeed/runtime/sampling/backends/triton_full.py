@@ -91,6 +91,7 @@ if TYPE_CHECKING:
 CUDA_GRAPH_VARIANT_TRITON_FULL_MIN_P = "triton_full_min_p"
 CUDA_GRAPH_VARIANT_TRITON_FULL_TOP_K_TOP_P_MIN_P = "triton_full_top_k_top_p_min_p"
 CUDA_GRAPH_VARIANT_TRITON_FULL_ARGMAX = "triton_full_argmax"
+CUDA_GRAPH_VARIANT_TRITON_FULL_NO_FILTER = "triton_full_no_filter"
 
 
 class TritonFullSamplingBackend(TritonSamplingBackend):
@@ -193,6 +194,15 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
                 num_tokens_per_req=num_tokens_per_req,
             )
             return
+        if variant == CUDA_GRAPH_VARIANT_TRITON_FULL_NO_FILTER:
+            self._full_has_min_p = False
+            self._sample_route = _SAMPLE_ROUTE_GUMBEL_NO_FILTER
+            SamplingBackend.prepare_capture(
+                self,
+                bs=bs,
+                num_tokens_per_req=num_tokens_per_req,
+            )
+            return
         if variant == CUDA_GRAPH_VARIANT_TRITON_FULL_MIN_P:
             self._full_has_min_p = True
             self._sample_route = _SAMPLE_ROUTE_GUMBEL_NO_FILTER
@@ -225,13 +235,26 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             # one graph) and not at all in the all-greedy one. Adaptive DSpark
             # captures each of these once per verify width, so the route
             # specializations stay out of this configuration.
-            return (CUDA_GRAPH_VARIANT_TRITON_FULL_ARGMAX,)
+            return (
+                CUDA_GRAPH_VARIANT_TRITON_FULL_ARGMAX,
+                CUDA_GRAPH_VARIANT_TRITON_FULL_NO_FILTER,
+            )
         return (
             *super().cuda_graph_capture_variants(num_tokens_per_req),
             CUDA_GRAPH_VARIANT_TRITON_FULL_MIN_P,
             CUDA_GRAPH_VARIANT_TRITON_FULL_TOP_K_TOP_P_MIN_P,
             CUDA_GRAPH_VARIANT_TRITON_FULL_ARGMAX,
         )
+
+    def cuda_graph_native_width_variants(self) -> dict[str, str]:
+        # The no-filter route is captured at the native verify width only: a
+        # batch with packed (adaptive) widths replays the default variant,
+        # which has a graph at every width.
+        if self._block_verify_state is not None:
+            return {
+                CUDA_GRAPH_VARIANT_TRITON_FULL_NO_FILTER: CUDA_GRAPH_VARIANT_DEFAULT
+            }
+        return {}
 
     def cuda_graph_profile_variant(self) -> str:
         # With block verification bound the default variant also carries the
@@ -246,6 +269,11 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         if self._sample_route == _SAMPLE_ROUTE_ARGMAX:
             return CUDA_GRAPH_VARIANT_TRITON_FULL_ARGMAX
         if self._block_verify_state is not None:
+            if (
+                self._sample_route == _SAMPLE_ROUTE_GUMBEL_NO_FILTER
+                and not self._full_has_min_p
+            ):
+                return CUDA_GRAPH_VARIANT_TRITON_FULL_NO_FILTER
             return CUDA_GRAPH_VARIANT_DEFAULT
         if self._full_has_min_p:
             if self._sample_route == _SAMPLE_ROUTE_GUMBEL_NO_FILTER:

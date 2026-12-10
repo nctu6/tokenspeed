@@ -339,8 +339,13 @@ class DeepseekV41DSpark(BaseDrafter):
                 *sampling_backend.cuda_graph_capture_variants(self.spec_num_tokens),
             )
         )
+        # Native-width-only variants have no packed graphs: they do not take
+        # a share of the per-batch width budget.
+        packed_variants = set(variants) - set(
+            sampling_backend.cuda_graph_native_width_variants()
+        )
         self.verify_graphs_per_batch = max(
-            1, MAX_VERIFY_GRAPHS_PER_BATCH // len(variants)
+            1, MAX_VERIFY_GRAPHS_PER_BATCH // len(packed_variants)
         )
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:

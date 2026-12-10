@@ -55,10 +55,16 @@ the same token as the top-k = 1 Gumbel draw) and replays the graph variant
 `triton_full_argmax`, which holds neither the Gumbel draw nor the block
 verification. Every other batch replays the `default` variant, whose generic
 route serves any mix of requests and runs block verification for the rows
-that can use it. With block verification bound, these two are the only
-sampler variants captured (each with half of the adaptive verify widths), so
-the choice is made on the host per batch from the requests' sampling
-parameters, in eager and in graph execution alike.
+that can use it. A batch whose requests all sample without top-k, top-p or
+min-p replays `triton_full_no_filter` instead: the no-filter Gumbel route
+(0.16 ms against 0.60 ms for the generic route at 16 requests). That variant
+is captured at the native verify width only, for batch sizes with no packed
+(adaptive) widths; from the adaptive batch size on, the same batch replays
+`default`, which has a graph at every width
+(`SamplingBackend.cuda_graph_native_width_variants`). With block verification
+bound the argmax and `default` variants share the adaptive verify widths
+(half each), so the choice is made on the host per batch from the requests'
+sampling parameters, in eager and in graph execution alike.
 
 ## Adaptive DSpark
 

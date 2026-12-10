@@ -846,6 +846,9 @@ class TestCudaGraphSamplingVariants:
                     CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER,
                 )
 
+            def cuda_graph_native_width_variants(self):
+                return {}
+
             def cuda_graph_replay_variant(self, num_tokens_per_req):
                 self.replay_num_tokens_per_req = num_tokens_per_req
                 return self.variant
@@ -876,6 +879,51 @@ class TestCudaGraphSamplingVariants:
         backend.variant = "missing"
         with pytest.raises((RuntimeError), match=("was not captured")):
             wrapper._cuda_graph_key(8)
+
+    def test_native_width_variant_is_captured_and_replayed_without_packed_widths(
+        self,
+    ):
+        class FakeSamplingBackend:
+            variant = "native_only"
+
+            def cuda_graph_capture_variants(self, num_tokens_per_req):
+                return (CUDA_GRAPH_VARIANT_DEFAULT, "native_only")
+
+            def cuda_graph_native_width_variants(self):
+                return {"native_only": CUDA_GRAPH_VARIANT_DEFAULT}
+
+            def cuda_graph_replay_variant(self, num_tokens_per_req):
+                return self.variant
+
+        class FakeDrafter:
+            def decode_graph_query_capacities(self, bs):
+                # Packed widths from 32 requests on.
+                return (bs * 4,) if bs < 32 else (bs, bs * 2, bs * 4)
+
+        wrapper = object.__new__(ForwardStepRunner)
+        wrapper.drafter = FakeDrafter()
+        wrapper._decode_query_tokens = None
+        wrapper.sampling_backend = FakeSamplingBackend()
+        wrapper.max_tokens_per_req = 4
+        wrapper.graphs = {
+            (CUDA_GRAPH_VARIANT_DEFAULT, 8): object(),
+            ("native_only", 8): object(),
+            (CUDA_GRAPH_VARIANT_DEFAULT, 32): object(),
+            (f"{CUDA_GRAPH_VARIANT_DEFAULT}:query64", 32): object(),
+        }
+
+        assert wrapper._cuda_graph_capture_variants(8) == (
+            CUDA_GRAPH_VARIANT_DEFAULT,
+            "native_only",
+        )
+        # With packed widths only the replacement variant is captured.
+        assert set(wrapper._cuda_graph_capture_variants(32)) == {
+            CUDA_GRAPH_VARIANT_DEFAULT,
+            f"{CUDA_GRAPH_VARIANT_DEFAULT}:query32",
+            f"{CUDA_GRAPH_VARIANT_DEFAULT}:query64",
+        }
+        assert wrapper._cuda_graph_key(8) == ("native_only", 8)
+        assert wrapper._cuda_graph_key(32) == (CUDA_GRAPH_VARIANT_DEFAULT, 32)
 
 
 class TestFlashInferFullFlipExtended:

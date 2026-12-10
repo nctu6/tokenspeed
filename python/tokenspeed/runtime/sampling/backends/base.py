@@ -707,6 +707,15 @@ class SamplingBackend(ABC):
     def cuda_graph_replay_variant(self, num_tokens_per_req: int) -> str:
         return CUDA_GRAPH_VARIANT_DEFAULT
 
+    def cuda_graph_native_width_variants(self) -> dict[str, str]:
+        """Variants captured only for batch sizes without packed verify widths.
+
+        Maps each such variant to the variant replayed instead at a batch
+        size that has packed widths (adaptive DSpark): the replacement
+        carries a graph at every width, the native-width variant does not.
+        """
+        return {}
+
     def cuda_graph_profile_variant(self) -> str:
         """The captured variant adaptive DSpark's startup cost profile replays."""
         return CUDA_GRAPH_VARIANT_DEFAULT

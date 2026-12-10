@@ -255,8 +255,15 @@ def test_all_greedy_batch_takes_the_argmax_route_and_skips_block_verification():
     state = _state(gen)
     backend.bind_block_verify(state)
     assert backend.cuda_graph_replay_variant(N) == "triton_full_argmax"
-    # Block verification keeps the argmax graph and the default graph only.
-    assert backend.cuda_graph_capture_variants(N) == ("triton_full_argmax",)
+    # Block verification keeps the argmax graph, the native-width no-filter
+    # graph and the default graph only.
+    assert backend.cuda_graph_capture_variants(N) == (
+        "triton_full_argmax",
+        "triton_full_no_filter",
+    )
+    assert backend.cuda_graph_native_width_variants() == {
+        "triton_full_no_filter": "default"
+    }
     logits, candidates = _inputs(gen)
     info = _info(backend)
     # The argmax rows are the top-k = 1 Gumbel route's draw on the same logits.
@@ -307,6 +314,42 @@ def test_a_sampled_request_keeps_block_verification_in_the_default_variant():
     assert backend.cuda_graph_replay_variant(N) == "default"
 
 
+def test_unfiltered_sampled_batch_replays_the_native_width_no_filter_variant():
+    backend = _backend()
+    _prepare_params(backend, [SamplingParams(temperature=1.0) for _ in SLOTS])
+    backend.bind_block_verify(_state(torch.Generator(device="cuda").manual_seed(7)))
+    assert backend.cuda_graph_replay_variant(N) == "triton_full_no_filter"
+    # A filter on one request leaves it to the default variant.
+    backend = _backend()
+    backend.bind_block_verify(_state(torch.Generator(device="cuda").manual_seed(8)))
+    _prepare_params(
+        backend,
+        [SamplingParams(temperature=1.0)] * (len(SLOTS) - 1)
+        + [SamplingParams(temperature=1.0, top_p=0.9)],
+    )
+    assert backend.cuda_graph_replay_variant(N) == "default"
+    # Without block verification no variant is native-width only.
+    assert _backend().cuda_graph_native_width_variants() == {}
+
+
+def test_no_filter_variant_verifies_like_the_default_variant():
+    """The no-filter graph is the default graph's work for an unfiltered batch."""
+    gen = torch.Generator(device="cuda").manual_seed(15)
+    backend = _backend()
+    _prepare_params(backend, [SamplingParams(temperature=1.0) for _ in SLOTS])
+    backend.bind_block_verify(_state(gen))
+    logits, candidates = _inputs(gen)
+    info = _info(backend)
+    assert backend.cuda_graph_replay_variant(N) == "triton_full_no_filter"
+    torch.cuda.manual_seed(21)
+    no_filter = _verify(backend, logits, info, candidates)
+    backend.prepare_capture_variant(len(SLOTS), N, "default")
+    torch.cuda.manual_seed(21)
+    generic = _verify(backend, logits, info, candidates)
+    for a, b in zip(no_filter, generic):
+        assert torch.equal(a, b)
+
+
 def test_packed_exact_match_verify_is_the_native_verify_cut_at_the_computed_rows():
     gen = torch.Generator(device="cuda").manual_seed(8)
     backend = _backend()
@@ -330,7 +373,9 @@ def test_packed_exact_match_verify_is_the_native_verify_cut_at_the_computed_rows
 def test_packed_block_verify_never_runs_past_the_computed_rows():
     gen = torch.Generator(device="cuda").manual_seed(9)
     backend = _backend()
-    _prepare_params(backend, [SamplingParams(temperature=1.0) for _ in SLOTS])
+    _prepare_params(
+        backend, [SamplingParams(temperature=1.0, min_p=0.1) for _ in SLOTS]
+    )
     backend.bind_block_verify(_state(gen))
     assert backend.cuda_graph_replay_variant(N) == "default"
     logits, candidates = _inputs(gen)

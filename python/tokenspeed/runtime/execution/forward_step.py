@@ -668,6 +668,11 @@ class ForwardStepRunner:
             if drafter is None
             else drafter.decode_graph_query_capacities(bs)
         )
+        if len(capacities) > 1:
+            # Packed widths exist: the native-width-only variants have no
+            # graph here, their replacement variant carries every width.
+            native_only = self._native_width_variants()
+            variants = tuple(v for v in variants if v not in native_only)
         return tuple(
             self._query_variant(v, capacity, bs)
             for capacity in reversed(capacities)
@@ -699,9 +704,22 @@ class ForwardStepRunner:
             return CUDA_GRAPH_VARIANT_DEFAULT
         return self.sampling_backend.cuda_graph_replay_variant(self.max_tokens_per_req)
 
+    def _native_width_variants(self) -> dict[str, str]:
+        if self.sampling_backend is None:
+            return {}
+        return self.sampling_backend.cuda_graph_native_width_variants()
+
     def _cuda_graph_key(self, bs: int) -> tuple[str, int]:
+        replay = self._cuda_graph_replay_variant()
+        packed_replacement = self._native_width_variants().get(replay)
+        if (
+            packed_replacement is not None
+            and self.drafter is not None
+            and len(self.drafter.decode_graph_query_capacities(bs)) > 1
+        ):
+            replay = packed_replacement
         variant = self._query_variant(
-            self._cuda_graph_replay_variant(),
+            replay,
             self._decode_query_tokens or bs * self.max_tokens_per_req,
             bs,
         )
