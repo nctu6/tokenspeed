@@ -65,6 +65,9 @@ class DeepseekV41Config(SoftmaxAttnConfig):
     # (TOKENSPEED_DSV41_DECODE_INDEXER_TP); independent of prefill QCP.
     indexer_decode_rank: int = 0
     indexer_decode_group: tuple[int, ...] = ()
+    # Decode forwards of at least this many rows regroup heads over the
+    # attention TP group (decode_head_exchange); 0 = off.
+    decode_attention_exchange_min_tokens: int = 0
 
     @classmethod
     def generate(cls, server_args, model_config, is_draft: bool) -> AttnConfig:
@@ -194,6 +197,9 @@ class DeepseekV41Config(SoftmaxAttnConfig):
             indexer_query_group=query_group,
             indexer_decode_rank=attn.tp_rank,
             indexer_decode_group=tuple(attn.tp_group),
+            decode_attention_exchange_min_tokens=(
+                server_args.deepseek_v41_decode_attention_exchange_min_tokens
+            ),
             cache_layer_types=("sliding_attention",) * len(ratios),
             sliding_window_tokens=int(hf.sliding_window),
             compress_ratios=ratios,

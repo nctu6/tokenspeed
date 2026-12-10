@@ -68,6 +68,12 @@ from tokenspeed.runtime.layers.attention.dcp.placement import (
     CachePlacement,
     resolve_cache_slots,
 )
+from tokenspeed.runtime.layers.attention.decode_head_exchange import (
+    gather_decode_sink,
+    rank_rows,
+    selected_decode_with_head_exchange,
+    should_exchange_decode_heads,
+)
 from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_COMPRESSOR_TAIL_GROUP_ID,
     V41_GLOBAL_R1_GROUP_ID,
@@ -91,6 +97,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.deepseek_v41 import (
     DeepseekV41CachePool,
 )
 from tokenspeed.runtime.layers.attention.prefill_head_exchange import (
+    connect_row_exchange,
     selected_prefill_with_head_exchange,
     should_exchange_prefill_heads,
 )
@@ -389,6 +396,22 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._decode_schedules: dict[
             tuple[int, int], tuple[torch.Tensor, torch.Tensor | None, object]
         ] = {}
+        # Decode head exchange (spec.decode_attention_exchange_min_tokens):
+        # this rank's row slices of the length tensors, shared by the layers
+        # that share a native schedule (one forward), and the gathered sinks.
+        self._decode_exchange_rows: dict[
+            tuple[int, int, int], tuple[torch.Tensor, torch.Tensor | None, tuple]
+        ] = {}
+        self._decode_exchange_sinks: dict[int, torch.Tensor] = {}
+        if spec.decode_attention_exchange_min_tokens > 0:
+            if len(spec.indexer_decode_group) <= 1:
+                raise ValueError(
+                    "--deepseek-v41-decode-attention-exchange-min-tokens needs "
+                    "attention TP > 1"
+                )
+            # NCCL connects the exchange's peers on its first all-to-all, which
+            # must not fall inside a graph capture.
+            connect_row_exchange(spec.indexer_decode_group, self.device)
         self._prepared_selections: dict[tuple, tuple] = {}
         # Decode SWA rows a layer wrote before its forward_v41
         # (write_decode_swa), keyed like _prepared_selections: positions and
@@ -468,6 +491,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prefill_query_shard = None
         self._decode_schedule_keepalive.clear()
         self._decode_schedules.clear()
+        self._decode_exchange_rows.clear()
         self._local_decode_selections.clear()
         self._prepared_selections.clear()
         self._prepared_swa_writes.clear()
@@ -595,6 +619,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prepared_swa_writes.clear()
         self._index_geometry.clear()
         self._decode_schedules.clear()
+        self._decode_exchange_rows.clear()
         self._local_decode_selections.clear()
         if not forward_mode.is_decode_or_idle():
             raise ValueError("V4.1 refresh requires decode or idle mode")
@@ -796,6 +821,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prepared_swa_writes.clear()
         self._index_geometry.clear()
         self._decode_schedules.clear()
+        self._decode_exchange_rows.clear()
         self._local_decode_selections.clear()
         if not 0 <= num_extends <= bs:
             raise ValueError("V4.1 invalid extend/decode batch sizes")
@@ -2630,6 +2656,77 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 self._decode_schedule_keepalive.append(schedule)
         return schedule
 
+    def _decode_head_exchange(self, q: torch.Tensor) -> bool:
+        """Whether this decode forward regroups heads (see decode_head_exchange)."""
+        spec = self.spec
+        if not should_exchange_decode_heads(
+            num_rows=q.shape[0],
+            local_heads=spec.num_attention_heads // spec.attn_tp_size,
+            group_size=len(spec.indexer_decode_group),
+            min_rows=spec.decode_attention_exchange_min_tokens,
+        ):
+            return False
+        if self.kvp_size > 1:
+            raise ValueError("V4.1 decode head exchange needs KVP 1")
+        return True
+
+    def _decode_with_head_exchange(
+        self,
+        q,
+        layer_id,
+        cache,
+        swa_slots,
+        swa_lens,
+        global_cache,
+        global_slots,
+        global_lens,
+        attn_sink,
+        softmax_scale,
+    ):
+        spec = self.spec
+        group = tuple(spec.indexer_decode_group)
+        heads = spec.num_attention_heads // spec.attn_tp_size
+        rows = rank_rows(q.shape[0], len(group), spec.indexer_decode_rank)
+        # Layers that share the length tensors share the row slices, so they
+        # also share one native schedule (_decode_schedule keys on identity).
+        key = (id(swa_lens), id(global_lens), q.shape[0])
+        entry = self._decode_exchange_rows.get(key)
+        if entry is None or entry[0] is not swa_lens or entry[1] is not global_lens:
+            local_swa = swa_lens[rows]
+            local_global = None if global_lens is None else global_lens[rows]
+            entry = (
+                swa_lens,
+                global_lens,
+                (
+                    local_swa,
+                    local_global,
+                    self._decode_schedule(local_swa, local_global),
+                ),
+            )
+            self._decode_exchange_rows[key] = entry
+        local_swa, local_global, schedule = entry[2]
+        sink = self._decode_exchange_sinks.get(layer_id)
+        if sink is None:
+            sink = gather_decode_sink(attn_sink, group, heads)
+            # A sink first gathered inside a capture belongs to the graph's
+            # pool; keep only sinks gathered eagerly (warmup runs first).
+            if not torch.cuda.is_current_stream_capturing():
+                self._decode_exchange_sinks[layer_id] = sink
+        return selected_decode_with_head_exchange(
+            q,
+            cache,
+            swa_slots[rows],
+            local_swa,
+            global_cache,
+            None if global_slots is None else global_slots[rows],
+            local_global,
+            sink,
+            schedule,
+            softmax_scale=softmax_scale,
+            group=group,
+            heads=heads,
+        )
+
     @property
     def supports_fused_attention(self) -> bool:
         # FP8 output must follow the complete softmax, not a DCP partial.
@@ -2901,7 +2998,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 if canonical
                 else self.window_slots(V41_SWA_GROUP_ID, positions, request_indices)
             )
+            exchange = self._decode_head_exchange(q)
             if fused_decode_groups is not None:
+                if exchange:
+                    raise ValueError(
+                        "V4.1 decode head exchange does not serve the fused "
+                        "FP8 decode attention"
+                    )
                 return dsv41.selected_attention_fp8(
                     q,
                     cache,
@@ -2960,6 +3063,24 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 if out_rope_cache is not None:
                     dsv41.rope_inplace(out, positions, out_rope_cache, None)
                 return out
+            if exchange:
+                if out_rope_cache is not None:
+                    raise ValueError(
+                        "V4.1 decode head exchange does not serve the "
+                        "attention-fused output RoPE"
+                    )
+                return self._decode_with_head_exchange(
+                    q,
+                    layer_id,
+                    cache,
+                    swa_slots,
+                    swa_lens,
+                    global_cache,
+                    global_slots,
+                    global_lens,
+                    attn_sink,
+                    softmax_scale,
+                )
             if out_rope_cache is not None:
                 return dsv41.selected_attention_rope(
                     q,

@@ -802,6 +802,7 @@ class ServerArgs:
     deepseek_v41_attention_query_swa_min_tokens: int = 4096
     deepseek_v41_attention_query_min_tokens: int = 1024
     deepseek_v41_attention_query_parallel_size: int = 1
+    deepseek_v41_decode_attention_exchange_min_tokens: int = 0
     deepseek_v41_indexer_query_parallel_size: int = 1
     deepseek_v4_mega_moe_max_num_tokens: int = 0
     deepseek_v4_indexer_prefill_max_logits_mb: int = 512
@@ -1903,6 +1904,11 @@ class ServerArgs:
         if self.deepseek_v41_attention_query_min_tokens < 1:
             raise ValueError(
                 "--deepseek-v41-attention-query-min-tokens must be positive"
+            )
+        if self.deepseek_v41_decode_attention_exchange_min_tokens < 0:
+            raise ValueError(
+                "--deepseek-v41-decode-attention-exchange-min-tokens must be "
+                "non-negative"
             )
         if self.deepseek_v41_attention_query_parallel_size not in (1, attn_tp_size):
             raise ValueError(
@@ -5679,6 +5685,19 @@ class ServerArgs:
             "over attention TP. Set 1 to disable (default), or attention TP "
             "size to enable for eligible long requests with 64 total heads. "
             "KV storage and model projections remain unchanged.",
+        )
+        parser.add_argument(
+            "--deepseek-v41-decode-attention-exchange-min-tokens",
+            type=int,
+            default=ServerArgs.deepseek_v41_decode_attention_exchange_min_tokens,
+            help="V4.1 decode attention head exchange over attention TP: decode "
+            "forwards (CUDA graph shapes) of at least this many rows move the "
+            "queries so that every rank attends all 64 heads of 1/W of the "
+            "rows, instead of padding its 16 heads to 64, and move the outputs "
+            "back. 0 disables (default). Needs 64 heads in total, attention TP "
+            "> 1, KVP 1 and the BF16 decode path; rows are split evenly, so "
+            "the graph row count must be a multiple of the attention TP size. "
+            "Tune the threshold per deployment (it is not an auto-tuner).",
         )
         parser.add_argument(
             "--deepseek-v41-indexer-query-parallel-size",

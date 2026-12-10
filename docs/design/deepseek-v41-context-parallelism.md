@@ -84,6 +84,27 @@ Graph decisions use static capacity bounds, never the current verify width as
 a substitute for history length. Pointer-keyed selection and geometry caches
 are scoped to one forward and invalidated by metadata refresh.
 
+## Decode head exchange (replicated KV)
+Under attention TP every rank holds `64 / W` query heads of every decode row
+and the whole KV cache. FlashMLA's sparse decode kernel works on 64 heads per
+row, so a rank with 16 heads (TP=4) pads them to 64 and does four times the
+MMA work; on H200 at 1800 rows the kernel is compute bound on that padding
+(644 us at 16 live heads, 619 us at 64, 917 us at 128). With
+`--deepseek-v41-decode-attention-exchange-min-tokens N` (default 0 = off), a
+decode forward (a CUDA graph shape) of at least `N` rows and a multiple of the
+attention TP size regroups heads: one all-to-all hands every rank all 64 heads
+of `rows / W` rows, the kernel runs unpadded on those rows with their own slot
+and length slices and the gathered 64-head sink, and a second all-to-all
+returns every rank its head block of all rows. The exchange is pure data
+movement and heads are independent in attention, so the outputs equal the
+padded kernel's up to the split-KV schedule of the smaller batch. Requires 64
+heads in total, KVP 1 and the BF16 decode path (the fused FP8 decode and the
+attention-fused output RoPE raise instead of falling back). Rows below the
+threshold, or not divisible by the group, keep the padded kernel; the choice
+depends on the graph shape only. The exchange adds NCCL all-to-all nodes to
+every captured decode graph at or above the threshold (about 8-10 MB of graph
+memory each), which shrinks the KV arena; choose the threshold with that in
+mind.
 ## Configuration
 
 For TP8, enable either or both operator-level QCP paths with:
