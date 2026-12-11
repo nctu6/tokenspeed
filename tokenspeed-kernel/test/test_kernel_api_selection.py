@@ -317,6 +317,8 @@ def test_residual_family_exports_and_modes():
         "post_norm_residual_pre_norm",
         "post_norm_residual_pre_norm_bf16",
         "residual_gate_coefficients",
+        # Added by b845ab70a (Hopper MegaMHC for the shifted HC join).
+        "mhc_shifted_post_pre_norm_graph_safe",
         "try_mhc_shifted_post_pre_norm",
         "try_mhc_shifted_post_pre_norm_quantize_fp8",
     }
