@@ -47,6 +47,10 @@ from tokenspeed.runtime.configs.kimi_k3_config import (
 from tokenspeed.runtime.configs.kimi_k3_dspark_config import KimiK3DSparkConfig
 from tokenspeed.runtime.configs.kimi_k25_config import KimiK25Config
 from tokenspeed.runtime.configs.minimax_m3_config import MiniMaxM3Config
+from tokenspeed.runtime.configs.muse_glimmer_config import (
+    MuseGlimmerConfig,
+    MuseGlimmerTextConfig,
+)
 from tokenspeed.runtime.configs.muse_spark_config import MuseSparkConfig
 from tokenspeed.runtime.configs.qwen3_5_config import (
     Qwen3_5Config,
@@ -97,5 +101,7 @@ __all__ = [
     "InklingMMConfig",
     "InklingModelConfig",
     "InklingVisionConfig",
+    "MuseGlimmerConfig",
+    "MuseGlimmerTextConfig",
     "MuseSparkConfig",
 ]
