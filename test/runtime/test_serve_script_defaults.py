@@ -27,6 +27,7 @@ throwaway venv is replaced by one that prints its arguments.
 import json
 import os
 import pathlib
+import socket
 import stat
 import struct
 import subprocess
@@ -445,7 +446,8 @@ def _v41_flash_h200_run(
     for path, body in {
         venv
         / "bin"
-        / "tokenspeed": 'printf "%s\\n" "$@"\necho "${PYTORCH_ALLOC_CONF-unset}" > "$TMPDIR/alloc_conf"',
+        / "tokenspeed": 'printf "%s\\n" "$@"\necho "${PYTORCH_ALLOC_CONF-unset}" > "$TMPDIR/alloc_conf"\n'
+        'echo "${NCCL_NET_PLUGIN-unset}" > "$TMPDIR/nccl_net_plugin"',
         bin_dir / "nvidia-smi": f"echo {compute_cap}",
     }.items():
         path.write_text(f"#!/usr/bin/env bash\n{body}\n")
@@ -608,6 +610,39 @@ def test_h200_script_respects_overrides_and_extra_args(tmp_path):
     assert _flag(argv, "--max-model-len") == "32768"
     assert _flag(argv, "--moe-backend") == "triton"
     assert argv[-1] == "--allow-reload-forward"
+
+
+def test_h200_script_keeps_the_aws_nccl_plugin_out_unless_overridden(tmp_path):
+    out = _v41_flash_h200_run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    assert (tmp_path / "nccl_net_plugin").read_text().strip() == "none"
+    out = _v41_flash_h200_run(tmp_path, NCCL_NET_PLUGIN="ofi")
+    assert out.returncode == 0, out.stderr
+    assert (tmp_path / "nccl_net_plugin").read_text().strip() == "ofi"
+
+
+def test_h200_script_accepts_tp8_on_eight_devices(tmp_path):
+    out = _v41_flash_h200_run(
+        tmp_path, TENSOR_PARALLEL_SIZE="8", CUDA_DEVICES="0,1,2,3,4,5,6,7"
+    )
+    assert out.returncode == 0, out.stderr
+    assert _flag(out.stdout.splitlines(), "--tensor-parallel-size") == "8"
+
+
+def test_h200_script_refuses_a_used_port_and_a_missing_checkpoint(tmp_path):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = str(listener.getsockname()[1])
+        out = _v41_flash_h200_run(tmp_path, HOST_PORT=port)
+    assert out.returncode != 0
+    assert out.stdout == ""
+    assert f"port {port} is already in use" in out.stderr
+    missing = str(tmp_path / "no-such-checkpoint")
+    out = _v41_flash_h200_run(tmp_path, MODEL_PATH=missing)
+    assert out.returncode != 0
+    assert out.stdout == ""
+    assert f"MODEL_PATH='{missing}' is not a directory" in out.stderr
 
 
 def test_h200_script_decode_attention_exchange_needs_flashmla(tmp_path):

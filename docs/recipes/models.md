@@ -1524,6 +1524,74 @@ explicit FP32-accumulating PyTorch expression as the CPU reference. The fused
 path preserves the existing output dtype and is safe to capture and replay in
 the target CUDA Graph.
 
+### H200 (sm90) TP=4
+
+`scripts/deepseek-v4.1-flash-1017-h200.sh` serves
+`DeepSeek-V4.1-Flash-1017` on four GPUs of an 8x H200 node and exits unless
+the first GPU is sm90. Its defaults are the measured configuration. Set
+`MODEL_PATH` to your checkpoint (the default is one host's layout);
+`CUDA_DEVICES`, `HOST_PORT` (8977), `MOE_BACKEND` and `EXTRA_SERVE_ARGS` are
+also read from the environment, and the header lists the rest.
+
+```bash
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017 \
+  ./scripts/deepseek-v4.1-flash-1017-h200.sh
+```
+
+It runs TP=4 with plain tensor-parallel MoE on `--moe-backend deep_gemm_fp4`
+(MXFP4 experts stay packed, 68 GB per GPU, on DeepGEMM's SM90 FP8 x FP4
+grouped GEMM), BF16 dense projections, host-resident Engram tables
+(`--engram-host-table`, about 205 GB of host memory), same-checkpoint DSpark
+with block verification and adaptive widths, DeepGEMM 16-head sparse decode
+and prefill attention, short-prompt-first admission, and a prefill gate.
+Limits are 1024 sequences, 8192-token prefill chunks, 262144-token context,
+and CUDA graphs up to 512 rows. TP must be 4 or 8 and match the device count;
+TP=2 cannot hold the non-offloadable weights.
+
+Build requirements, all on the node that serves:
+
+- `tokenspeed-kernel` for sm90: run `scripts/install.sh`, or for a direct
+  kernel build set `FLASHINFER_CUDA_ARCH_LIST=9.0a`. The `setup.py` default
+  architectures are Blackwell only, so a plain `pip install` has no sm90 image
+  and kernels such as `mhc_big_fuse` fail with CUDA error 209.
+- DeepGEMM from the `DeepGEMM` submodule. Its build needs the
+  `elfutils/libdwfl.h` header (`libdw-dev`).
+- `tokenspeed-engine` and `tokenspeed-scheduler` built from this checkout. The
+  PyPI engine wheel can predate the repository's wire format and fails on the
+  first request.
+
+The script sets `NCCL_NET_PLUGIN=none`. On AWS images the OFI NCCL plugin
+(`libnccl-net.so`) is on the loader path and gets mapped next to torch's
+`libnccl.so.2`. deep_ep's import-time check aborts on two NCCL libraries
+("Duplicate NCCL runtime"). A single node needs no network plugin, so the
+variable keeps the check enabled instead of suppressing it. Override it only
+when you need a network plugin.
+
+Measured on four H200s: about 137 GB of each 141 GB GPU is in use once ready
+(weights 77 GB, CUDA graphs about 25 GB, the rest KV cache), and the server is
+ready in about 50 minutes. Most of that is decode-graph capture and the
+adaptive DSpark cost measurement, which is cached under
+`$XDG_CACHE_HOME/tokenspeed/adaptive-dspark` and shortens later starts to
+about 40 minutes. Pass `--engine-startup-timeout 7200` through
+`EXTRA_SERVE_ARGS` for the first start. GSM8K (1319 problems) scores 0.92.
+
+Against vLLM 0.34.0 on the same checkpoint with DSpark, 4x H200 each, both
+at `--max-num-seqs 1024` (RAG: unique prompts, three salts, ranges shown;
+agentX: one 900 s run per point; TokenSpeed at commit `58bd14b1e`):
+
+| Workload | C | tok/s TokenSpeed | tok/s vLLM | ITL p50 ms TokenSpeed | ITL p50 ms vLLM | TTFT p50 ms TokenSpeed | TTFT p50 ms vLLM |
+|---|---|---|---|---|---|---|---|
+| RAG | 16 | 1851-1894 | 1540-1558 | 7.4-7.5 | 9.1-9.3 | 79-81 | 131-133 |
+| RAG | 128 | 4255-4313 | 2905-3082 | 24.9-25.2 | 35.4-39.4 | 243-256 | 548-554 |
+| RAG | 512 | 6136-6360 | 5238-5315 | 53.9-54.5 | 56.4-57.5 | 3320-3373 | 5853-5908 |
+| agentX | 1 | 166.9-167.4 | 161.1-161.5 | 3.02 | 3.27-3.37 | 97-101 | 127-129 |
+| agentX | 64 | 1422 | 1356 | 7.79 | 8.21 | 119 | 152 |
+
+TokenSpeed has the better value in 48 of 50 cells (RAG C=1, 16, 32, 64, 128,
+256, 512 and agentX C=1, 16, 64; throughput, TTFT p50 and p99, ITL p50 and
+p99). One cell is a tie (RAG C=16 ITL p99) and one favors vLLM (RAG C=1 ITL
+p99, 6.2 vs 5.6 ms, one run).
+
 ### GB300 Slurm 1P1D CI
 
 [`deepseek-v4.1-flash-pd-1p1d-dspark-evalscope-gsm8k-gb300-slurm.yaml`](../../test/ci/eval/deepseek-v4.1-flash-pd-1p1d-dspark-evalscope-gsm8k-gb300-slurm.yaml)

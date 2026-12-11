@@ -66,7 +66,8 @@
 #
 # Env vars (defaults in parentheses):
 #   MODEL_PATH           (/workspace/models/deepseek-ai/DeepSeek-V4.1-Flash-1017)
-#                        must be an existing directory.
+#                        must be an existing directory. The default is the
+#                        layout of one host: set MODEL_PATH to your checkpoint.
 #   SERVED_MODEL_NAME    (DeepSeek-V4.1-Flash-1017) SPACE-separated for several names.
 #   HOST_PORT            (8977) the script exits if it is in use.
 #   CUDA_DEVICES         (0,1,2,3)
