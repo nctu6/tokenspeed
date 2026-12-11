@@ -71,6 +71,10 @@ class DeepseekV41Config(SoftmaxAttnConfig):
     # Sparse decode kernel: "flashmla" (heads padded to 64) or "h16" (DeepGEMM,
     # 16 unpadded heads; see ``deepseek_v41_decode_attention_kernel``).
     decode_attention_kernel: str = "flashmla"
+    # Sparse prefill kernel: "flashmla" (heads padded to 64) or "h16" (DeepGEMM,
+    # 16 unpadded heads, four query tokens per WGMMA; see
+    # ``deepseek_v41_prefill_attention_kernel``).
+    prefill_attention_kernel: str = "flashmla"
 
     @classmethod
     def generate(cls, server_args, model_config, is_draft: bool) -> AttnConfig:
@@ -204,6 +208,7 @@ class DeepseekV41Config(SoftmaxAttnConfig):
                 server_args.deepseek_v41_decode_attention_exchange_min_tokens
             ),
             decode_attention_kernel=server_args.deepseek_v41_decode_attention_kernel,
+            prefill_attention_kernel=server_args.deepseek_v41_prefill_attention_kernel,
             cache_layer_types=("sliding_attention",) * len(ratios),
             sliding_window_tokens=int(hf.sliding_window),
             compress_ratios=ratios,

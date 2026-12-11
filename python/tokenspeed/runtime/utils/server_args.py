@@ -804,6 +804,7 @@ class ServerArgs:
     deepseek_v41_attention_query_parallel_size: int = 1
     deepseek_v41_decode_attention_exchange_min_tokens: int = 0
     deepseek_v41_decode_attention_kernel: str = "flashmla"
+    deepseek_v41_prefill_attention_kernel: str = "flashmla"
     deepseek_v41_indexer_query_parallel_size: int = 1
     deepseek_v4_mega_moe_max_num_tokens: int = 0
     deepseek_v4_indexer_prefill_max_logits_mb: int = 512
@@ -1918,6 +1919,19 @@ class ServerArgs:
                 "--deepseek-v41-decode-attention-kernel h16 already attends the "
                 "16 local heads unpadded; it excludes "
                 "--deepseek-v41-decode-attention-exchange-min-tokens"
+            )
+        if self.deepseek_v41_prefill_attention_kernel not in ("flashmla", "h16"):
+            raise ValueError(
+                "--deepseek-v41-prefill-attention-kernel must be flashmla or h16"
+            )
+        if (
+            self.deepseek_v41_prefill_attention_kernel == "h16"
+            and self.deepseek_v41_attention_query_parallel_size > 1
+        ):
+            raise ValueError(
+                "--deepseek-v41-prefill-attention-kernel h16 attends the 16 local "
+                "heads unpadded; it excludes "
+                "--deepseek-v41-attention-query-parallel-size"
             )
         if self.deepseek_v41_decode_attention_exchange_min_tokens < 0:
             raise ValueError(
@@ -5699,6 +5713,20 @@ class ServerArgs:
             "over attention TP. Set 1 to disable (default), or attention TP "
             "size to enable for eligible long requests with 64 total heads. "
             "KV storage and model projections remain unchanged.",
+        )
+        parser.add_argument(
+            "--deepseek-v41-prefill-attention-kernel",
+            type=str,
+            choices=["flashmla", "h16"],
+            default=ServerArgs.deepseek_v41_prefill_attention_kernel,
+            help="V4.1 sparse prefill attention kernel. flashmla (default) pads "
+            "the local query heads to 64. h16 runs DeepGEMM's SM90 16-head "
+            "kernel on the unpadded queries of a 16-head attention-TP rank "
+            "(H200 with TP=4 on 64 heads): four query tokens share each "
+            "WGMMA, so the selected KV rows of neighbouring tokens are "
+            "gathered once. Needs SM90, exactly 16 local heads, the BF16 "
+            "workspace path (no fused FP8 output) and no query context "
+            "parallelism.",
         )
         parser.add_argument(
             "--deepseek-v41-decode-attention-kernel",

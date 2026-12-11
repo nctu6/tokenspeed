@@ -95,6 +95,13 @@
 #                        tok/s, and no KV arena cost). flashmla keeps the padded
 #                        FlashMLA kernel. See
 #                        docs/design/deepseek-v41-context-parallelism.md.
+#   PREFILL_ATTN_KERNEL  (h16) h16 runs DeepGEMM's SM90 16-head sparse prefill
+#                        kernel on the unpadded 16 local heads of each TP rank:
+#                        four query tokens share each WGMMA and the KV rows
+#                        their selections have in common are gathered once
+#                        (FlashMLA pads the heads to 64; on H200: 128 x 612-token
+#                        burst -12 %, RAG C=512 ITL p50 54.6 vs 57.3 ms). flashmla
+#                        keeps the padded FlashMLA kernel.
 #   DECODE_ATTN_EXCHANGE_MIN_TOKENS (0) with DECODE_ATTN_KERNEL=flashmla only:
 #                        decode graph shapes of at least this many rows regroup
 #                        attention heads over the TP group (about -1.6 % ITL p50
@@ -157,6 +164,7 @@ SHORT_PREFILL_FIRST="${SHORT_PREFILL_FIRST:-1}"
 PREFILL_GATE="${PREFILL_GATE:-1}"
 DECODE_ATTN_EXCHANGE_MIN_TOKENS="${DECODE_ATTN_EXCHANGE_MIN_TOKENS:-0}"
 DECODE_ATTN_KERNEL="${DECODE_ATTN_KERNEL:-h16}"
+PREFILL_ATTN_KERNEL="${PREFILL_ATTN_KERNEL:-h16}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ENABLE_KVSTORE="${ENABLE_KVSTORE:-0}"
 DTYPE="${DTYPE:-bfloat16}"
@@ -205,6 +213,13 @@ case "$DECODE_ATTN_KERNEL" in
     flashmla | h16) ;;
     *)
         echo "ERROR: DECODE_ATTN_KERNEL must be flashmla or h16." >&2
+        exit 1
+        ;;
+esac
+case "$PREFILL_ATTN_KERNEL" in
+    flashmla | h16) ;;
+    *)
+        echo "ERROR: PREFILL_ATTN_KERNEL must be flashmla or h16." >&2
         exit 1
         ;;
 esac
@@ -311,6 +326,7 @@ if [[ "$DECODE_ATTN_EXCHANGE_MIN_TOKENS" != "0" ]]; then
         "$DECODE_ATTN_EXCHANGE_MIN_TOKENS")
 fi
 cmd+=(--deepseek-v41-decode-attention-kernel "$DECODE_ATTN_KERNEL")
+cmd+=(--deepseek-v41-prefill-attention-kernel "$PREFILL_ATTN_KERNEL")
 if [[ "$SHORT_PREFILL_FIRST" == "1" ]]; then
     cmd+=(--enable-short-prefill-first)
 fi

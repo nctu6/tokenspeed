@@ -417,6 +417,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._decode_h16 = spec.decode_attention_kernel == "h16"
         if self._decode_h16:
             self._prepare_decode_h16(spec)
+        # DeepGEMM 16-head sparse prefill (spec.prefill_attention_kernel == "h16"):
+        # four query tokens share each WGMMA instead of padding 16 heads to 64.
+        self._prefill_h16 = spec.prefill_attention_kernel == "h16"
+        if self._prefill_h16:
+            self._prepare_prefill_h16(spec)
         self._prepared_selections: dict[tuple, tuple] = {}
         # Decode SWA rows a layer wrote before its forward_v41
         # (write_decode_swa), keyed like _prepared_selections: positions and
@@ -2680,6 +2685,37 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         )
         torch.cuda.synchronize(device)
 
+    def _prepare_prefill_h16(self, spec) -> None:
+        """Check the h16 prefill kernel's contract and compile it at startup."""
+        from tokenspeed_kernel.ops.attention import dsv41
+
+        heads = spec.num_attention_heads // spec.attn_tp_size
+        if heads != 16:
+            raise ValueError(
+                "--deepseek-v41-prefill-attention-kernel h16 needs exactly 16 "
+                f"local attention heads, got {heads}"
+            )
+        if len(spec.attention_query_group) > 1:
+            raise ValueError(
+                "--deepseek-v41-prefill-attention-kernel h16 needs no query "
+                "context parallelism"
+            )
+        if not dsv41.is_h16_prefill_available():
+            raise RuntimeError(
+                "--deepseek-v41-prefill-attention-kernel h16 needs SM90 and a "
+                "DeepGEMM build with sm90_sparse_mla_prefill_h16"
+            )
+        # JIT-compile now rather than inside the first prefill.
+        device = self.device
+        dsv41.selected_prefill_h16(
+            torch.zeros((4, 16, 512), dtype=torch.bfloat16, device=device),
+            torch.zeros((8, 1, 512), dtype=torch.bfloat16, device=device),
+            torch.zeros((4, 128), dtype=torch.int32, device=device),
+            None,
+            1.0,
+        )
+        torch.cuda.synchronize(device)
+
     def _decode_schedule(self, swa_lens, global_lens):
         from tokenspeed_kernel.ops.attention import dsv41
 
@@ -3381,6 +3417,16 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 )
                 if output is not None:
                     output.copy_(result)
+            elif self._prefill_h16:
+                # Unpadded 16-head kernel over the same workspace and indices.
+                result = dsv41.selected_prefill_h16(
+                    batch_q,
+                    workspace[:, None, :],
+                    indices,
+                    attn_sink,
+                    softmax_scale,
+                    output,
+                )
             else:
                 result = dsv41.selected_attention(
                     batch_q,

@@ -122,6 +122,21 @@ On H200 the attention kernel takes about 270 us per layer at 1800 rows against
 all-to-alls and copies), and 15-45 us against about 165 us for 8-256 rows.
 Against the exchange at RAG C=512 it gave ITL p50 58.3 / 57.9 ms (60.5 / 60.9),
 +4-5 % tok/s and, at agentX C=1, ITL p50 2.95-2.99 ms (3.13-3.16).
+## Prefill 16-head kernel (replicated KV)
+`--deepseek-v41-prefill-attention-kernel h16` does the same for the batched
+prefill workspace path: DeepGEMM's SM90 `sm90_sparse_mla_prefill_h16` (see the
+dsv41 kernel README) packs four query tokens into the 64 rows of each WGMMA
+instead of padding 16 heads to 64, and gathers a workspace row that several of
+those tokens select once. It reads the same workspace and `[SWA | history]`
+indices as the FlashMLA call, so the batch layout, history reuse and output
+rows are unchanged. It excludes query context parallelism
+(`--deepseek-v41-attention-query-parallel-size`), needs exactly 16 local heads
+and the BF16 output path (the fused FP8 prefill output is not served), and
+compiles its kernels when the backend is created. The default is `flashmla`;
+the H200 launcher (`PREFILL_ATTN_KERNEL`) defaults to `h16`. On H200 it cut a
+burst of 128 prompts of ~612 tokens from 1880-1893 to 1637-1683 ms, a 10.5k-token
+prefill from 220-224 to 204-206 ms, and RAG C=512 ITL p50 from 57.3 to 54.6 ms
+(+4-6 % tok/s); agentX C=1 and C=64 were neutral.
 
 ## Configuration
 

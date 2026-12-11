@@ -495,6 +495,7 @@ def test_h200_script_defaults_match_the_compared_vllm_limits(tmp_path):
         "--prefill-open-backlog-tokens": "4096",
         "--prefill-gate-min-decode-requests": "48",
         "--deepseek-v41-decode-attention-kernel": "h16",
+        "--deepseek-v41-prefill-attention-kernel": "h16",
     }
     assert {name: _flag(argv, name) for name in expected} == expected
     assert "--prefill-single-round" in argv
@@ -633,6 +634,13 @@ def test_h200_script_decode_attention_kernel_flashmla_opt_out(tmp_path):
     assert "--deepseek-v41-decode-attention-exchange-min-tokens" not in argv
 
 
+def test_h200_script_prefill_attention_kernel_flashmla_opt_out(tmp_path):
+    out = _v41_flash_h200_run(tmp_path, PREFILL_ATTN_KERNEL="flashmla")
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert _flag(argv, "--deepseek-v41-prefill-attention-kernel") == "flashmla"
+
+
 def test_h200_script_prefill_gate_opt_out(tmp_path):
     out = _v41_flash_h200_run(tmp_path, PREFILL_GATE="0")
     assert out.returncode == 0, out.stderr
@@ -676,6 +684,7 @@ def test_h200_script_adaptive_and_short_first_opt_out(tmp_path):
         ("9.0", {"PREFILL_GATE": "2"}),
         ("9.0", {"DECODE_ATTN_EXCHANGE_MIN_TOKENS": "-1"}),
         ("9.0", {"DECODE_ATTN_KERNEL": "triton"}),
+        ("9.0", {"PREFILL_ATTN_KERNEL": "triton"}),
         ("9.0", {"TENSOR_PARALLEL_SIZE": "2", "CUDA_DEVICES": "0,1"}),
         ("9.0", {"CUDA_DEVICES": "0,1"}),
     ],
@@ -686,6 +695,7 @@ def test_h200_script_adaptive_and_short_first_opt_out(tmp_path):
         "prefill-gate-not-0-or-1",
         "decode-exchange-not-a-count",
         "decode-kernel-unknown",
+        "prefill-kernel-unknown",
         "tp2",
         "device-count-mismatch",
     ],

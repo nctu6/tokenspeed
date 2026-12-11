@@ -86,6 +86,8 @@ __all__ = [
     "selected_attention_rope",
     "selected_attention_h16",
     "is_h16_decode_available",
+    "selected_prefill_h16",
+    "is_h16_prefill_available",
     "prefill_indices",
     "new_attention_schedule",
     "index_score",
@@ -658,6 +660,44 @@ def selected_attention_h16(
         softmax_scale,
         out,
     )
+
+
+def selected_prefill_h16(
+    q: torch.Tensor,
+    prefill_kv: torch.Tensor,
+    prefill_indices: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+    softmax_scale: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Sparse prefill ``selected_attention`` for exactly 16 query heads, unpadded.
+    ``q`` is BF16 [T, 16, 512], ``prefill_kv`` the BF16 workspace [rows, 1, 512]
+    and ``prefill_indices`` the integer [T, capacity] workspace rows of each
+    query (-1 = unused), as ``selected_attention`` takes them in prefill mode.
+    This op is selected explicitly (it is not a candidate of
+    ``selected_attention``) and raises ``NoKernelFoundError`` when no sm90 leaf
+    with the DeepGEMM kernel is available.
+    """
+    kernel = select_kernel(
+        "attention",
+        "dsv41_selected_prefill_h16",
+        format_signature(x=dense_tensor_format(q.dtype)),
+        features=None,
+        platform=None,
+        traits={},
+        solution=None,
+        override=None,
+    )
+    return kernel(q, prefill_kv, prefill_indices, attn_sink, softmax_scale, out)
+
+
+def is_h16_prefill_available() -> bool:
+    """Whether the 16-head sparse prefill kernel can run on this build and device."""
+    from tokenspeed_kernel.ops.attention.dsv41.deep_gemm_h16_prefill import (
+        is_h16_prefill_available as available,
+    )
+
+    return available()
 
 
 def is_h16_decode_available() -> bool:
@@ -1941,6 +1981,7 @@ import tokenspeed_kernel.ops.attention.dsv41.deep_select  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.flash_mla  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.deep_gemm_h16  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.dsv41.deep_gemm_h16_prefill  # noqa: E402,F401
 
 # isort: on
 

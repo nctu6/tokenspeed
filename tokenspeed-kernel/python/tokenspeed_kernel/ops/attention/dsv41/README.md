@@ -126,3 +126,37 @@ for the RoPE dims, online softmax, and split-KV partials merged by a second kern
 (`h16_num_splits`: about one CTA per SM, at most 8 splits per row, none from 128
 rows on). Tolerance against a float32 reference built from the cache bytes is
 0.2-0.5 % of the largest output value.
+
+# DeepSeek V4.1 16-head sparse prefill (SM90)
+`dsv41_selected_prefill_h16` (`deep_gemm_h16_prefill.py`, `dsv41.selected_prefill_h16`)
+runs DeepGEMM's `sm90_sparse_mla_prefill_h16` on the prefill workspace path of
+`selected_attention` for BF16 queries of exactly 16 heads. FlashMLA's sparse
+prefill pads the 16 heads of an attention-TP=4 rank to 64; here the 64 rows of
+each WGMMA are four consecutive query tokens times their 16 heads. Like the
+decode op it is separate and explicit (server flag
+`--deepseek-v41-prefill-attention-kernel h16`) and raises when the build or the
+arch (exactly sm90) cannot serve the call.
+Contract: `prefill_kv` is the BF16 workspace `[rows, 1, 512]` (or `[rows, 512]`,
+16-byte aligned rows), `prefill_indices` the integer `[T, capacity]` workspace
+rows of each query with -1 for unused entries, capacity at most 1024; the valid
+entries of one query must be distinct (the backend's SWA rows and selected
+history rows are). One softmax per query over its rows plus one zero-valued sink
+logit per head; output BF16 `[T, 16, 512]`; a query with no valid row returns
+zero; no LSE. Query rows may be strided. Row offsets are 64-bit.
+Kernel: a prepass (`sm90_sparse_mla_prefill_union_impl`, one CTA per group of
+four tokens) merges the four index lists into one deduplicated union with a
+4-bit token mask per row (shared-memory hash table, deterministic token-major
+first-occurrence order). The main kernel is persistent over groups with two
+consumer warpgroups and one gather warpgroup: Q `[64, 512]` and two 64-row K
+stages sit in 128-byte-swizzled shared memory; the gather warpgroup copies live
+union rows with 16-byte `cp.async` (full / empty mbarriers) and loads the next
+group's Q as soon as the consumers release it. Each consumer warpgroup computes
+S for 32 of the 64 keys (`wgmma m64n32k16`), masks the scores by the token bits,
+shares row maxima with the other warpgroup, writes BF16 P to shared memory and
+accumulates its 256 output dims with `wgmma m64n256k16` (V read as an MN-major
+operand of the same K tile). A row that several of the four tokens select is
+gathered and multiplied once for all of them, so the cost follows the union size
+rather than four list lengths. On H200 (`[T, 128 + 512]` lists, us, against
+padded FlashMLA): 1024 rows 49-63 vs 205; 4096 rows 267-474 vs 758; 8192 rows
+559-1217 vs 1490, from fully shared to independent selections. Tolerance against
+a float32 reference is 0.2-0.4 % of the largest output value.
