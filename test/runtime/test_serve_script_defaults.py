@@ -494,7 +494,7 @@ def test_h200_script_defaults_match_the_compared_vllm_limits(tmp_path):
         "--prefill-any-attempt-interval": "4",
         "--prefill-open-backlog-tokens": "4096",
         "--prefill-gate-min-decode-requests": "48",
-        "--deepseek-v41-decode-attention-exchange-min-tokens": "512",
+        "--deepseek-v41-decode-attention-kernel": "h16",
     }
     assert {name: _flag(argv, name) for name in expected} == expected
     assert "--prefill-single-round" in argv
@@ -502,6 +502,7 @@ def test_h200_script_defaults_match_the_compared_vllm_limits(tmp_path):
     assert "--engram-host-table" in argv
     assert "--enable-dsv41-adaptive-dspark" in argv
     assert "--enable-short-prefill-first" in argv
+    assert "--deepseek-v41-decode-attention-exchange-min-tokens" not in argv
 
 
 def test_h200_script_defaults_to_the_original_checkpoint_and_served_name(tmp_path):
@@ -608,17 +609,28 @@ def test_h200_script_respects_overrides_and_extra_args(tmp_path):
     assert argv[-1] == "--allow-reload-forward"
 
 
-def test_h200_script_decode_attention_exchange_opt_out(tmp_path):
-    out = _v41_flash_h200_run(tmp_path, DECODE_ATTN_EXCHANGE_MIN_TOKENS="0")
-    assert out.returncode == 0, out.stderr
-    assert (
-        "--deepseek-v41-decode-attention-exchange-min-tokens"
-        not in out.stdout.splitlines()
+def test_h200_script_decode_attention_exchange_needs_flashmla(tmp_path):
+    out = _v41_flash_h200_run(
+        tmp_path,
+        DECODE_ATTN_KERNEL="flashmla",
+        DECODE_ATTN_EXCHANGE_MIN_TOKENS="1024",
     )
-    out = _v41_flash_h200_run(tmp_path, DECODE_ATTN_EXCHANGE_MIN_TOKENS="1024")
     assert out.returncode == 0, out.stderr
     argv = out.stdout.splitlines()
     assert _flag(argv, "--deepseek-v41-decode-attention-exchange-min-tokens") == "1024"
+    assert _flag(argv, "--deepseek-v41-decode-attention-kernel") == "flashmla"
+    # The default h16 kernel excludes the exchange.
+    out = _v41_flash_h200_run(tmp_path, DECODE_ATTN_EXCHANGE_MIN_TOKENS="1024")
+    assert out.returncode != 0
+    assert "excludes" in out.stderr
+
+
+def test_h200_script_decode_attention_kernel_flashmla_opt_out(tmp_path):
+    out = _v41_flash_h200_run(tmp_path, DECODE_ATTN_KERNEL="flashmla")
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert _flag(argv, "--deepseek-v41-decode-attention-kernel") == "flashmla"
+    assert "--deepseek-v41-decode-attention-exchange-min-tokens" not in argv
 
 
 def test_h200_script_prefill_gate_opt_out(tmp_path):
@@ -663,6 +675,7 @@ def test_h200_script_adaptive_and_short_first_opt_out(tmp_path):
         ("9.0", {"ADAPTIVE_DSPARK": "2"}),
         ("9.0", {"PREFILL_GATE": "2"}),
         ("9.0", {"DECODE_ATTN_EXCHANGE_MIN_TOKENS": "-1"}),
+        ("9.0", {"DECODE_ATTN_KERNEL": "triton"}),
         ("9.0", {"TENSOR_PARALLEL_SIZE": "2", "CUDA_DEVICES": "0,1"}),
         ("9.0", {"CUDA_DEVICES": "0,1"}),
     ],
@@ -672,6 +685,7 @@ def test_h200_script_adaptive_and_short_first_opt_out(tmp_path):
         "adaptive-not-0-or-1",
         "prefill-gate-not-0-or-1",
         "decode-exchange-not-a-count",
+        "decode-kernel-unknown",
         "tp2",
         "device-count-mismatch",
     ],

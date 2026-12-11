@@ -84,6 +84,8 @@ __all__ = [
     "selected_attention_fp8",
     "prepare_fused_decode_weights",
     "selected_attention_rope",
+    "selected_attention_h16",
+    "is_h16_decode_available",
     "prefill_indices",
     "new_attention_schedule",
     "index_score",
@@ -612,6 +614,59 @@ def selected_attention_rope(
         positions,
         cos_sin_cache,
     )
+
+
+def selected_attention_h16(
+    q: torch.Tensor,
+    swa_cache: torch.Tensor,
+    swa_slots: torch.Tensor,
+    swa_lens: torch.Tensor,
+    global_cache: torch.Tensor | None,
+    global_slots: torch.Tensor | None,
+    global_lens: torch.Tensor | None,
+    attn_sink: torch.Tensor | None,
+    softmax_scale: float,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Paged decode ``selected_attention`` for exactly 16 query heads, unpadded.
+
+    Arguments follow ``selected_attention`` without the schedule, workspace and
+    LSE: ``q`` is BF16 [T, 16, 512], the caches are V4 rows (584 bytes), and no
+    native schedule is needed. This op is selected explicitly (it is not a
+    candidate of ``selected_attention``) and raises ``NoKernelFoundError`` when
+    no sm90 leaf with the DeepGEMM kernel is available.
+    """
+    kernel = select_kernel(
+        "attention",
+        "dsv41_selected_attention_h16",
+        format_signature(x=dense_tensor_format(q.dtype)),
+        features=None,
+        platform=None,
+        traits={},
+        solution=None,
+        override=None,
+    )
+    return kernel(
+        q,
+        swa_cache,
+        swa_slots,
+        swa_lens,
+        global_cache,
+        global_slots,
+        global_lens,
+        attn_sink,
+        softmax_scale,
+        out,
+    )
+
+
+def is_h16_decode_available() -> bool:
+    """Whether the 16-head sparse decode kernel can run on this build and device."""
+    from tokenspeed_kernel.ops.attention.dsv41.deep_gemm_h16 import (
+        is_h16_decode_available as available,
+    )
+
+    return available()
 
 
 def index_score(
@@ -1885,6 +1940,7 @@ import tokenspeed_kernel.ops.attention.dsv41.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.deep_select  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.flash_mla  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.dsv41.deep_gemm_h16  # noqa: E402,F401
 
 # isort: on
 

@@ -1077,6 +1077,11 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
         self.n_local_heads = config.num_attention_heads // mapping.attn.head_tp_size
         # FlashMLA decode takes 64 or 128 query heads.
         self.n_kernel_heads = 64 if self.n_local_heads <= 64 else 128
+        # The DeepGEMM 16-head decode kernel takes the live heads unpadded.
+        self.decode_h16 = (
+            global_server_args_dict.get("deepseek_v41_decode_attention_kernel") == "h16"
+            and self.n_local_heads == 16
+        )
         self.n_local_groups = config.o_groups // mapping.attn.head_tp_size
         self.o_lora_rank = config.o_lora_rank
         self.compress_ratio = config.compress_ratios[layer_id]
@@ -1568,6 +1573,7 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
             and mode.is_decode()
             and self.head_dim == 512
             and self.n_local_heads != self.n_kernel_heads
+            and not self.decode_h16
         ):
             q = rope_pad_query(q, positions, self.rotary_emb.cos_sin_cache, None)
         elif not fused_decode and q.shape[0]:

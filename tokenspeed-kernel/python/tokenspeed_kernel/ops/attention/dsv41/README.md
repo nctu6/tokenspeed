@@ -94,3 +94,32 @@ Reindex tile follows the candidate pool (at most 2048 blocks, 16384 columns),
 not the page table's history capacity, so a decode graph whose table spans the
 configured context scores its whole Reindex verify batch in one launch
 instead of one per 32 queries, and its full-history passes in 128-query tiles.
+
+# DeepSeek V4.1 16-head sparse decode (SM90)
+`dsv41_selected_attention_h16` (`deep_gemm_h16.py`, `dsv41.selected_attention_h16`)
+runs DeepGEMM's `sm90_sparse_mla_decode_h16` on BF16 queries of exactly 16 heads,
+the local head count of an attention-TP=4 rank of the 64-head model. FlashMLA's
+sparse decode works on 64 heads per tile and pads those 16 to 64; this kernel
+makes the 16 heads the M dimension of `mma.sync.m16n8k16`, so nothing is padded.
+It is a separate op: `selected_attention` never selects it, callers choose it
+explicitly (server flag `--deepseek-v41-decode-attention-kernel h16`), and it
+raises when the build, the arch (exactly sm90) or the cache format cannot serve
+the call.
+Contract: the SWA and global caches are V4 pages (`uint8 [pages, 64, 584]`: 64
+data rows of 576 bytes, 448 E4M3 values and 64 BF16 RoPE values, then 64 scale
+rows of 8 bytes with one UE8M0 exponent per 64 E4M3 values; page stride a
+multiple of 16 bytes, base 16-byte aligned); slots are `page * 64 + row` with
+-1 ignored and `lens` giving the live prefix; one softmax covers the SWA and the
+global selection, plus one zero-valued sink logit per head. Query rows may be
+strided (a 16-head view of padded queries) and must stay within the FP16 range
+because the E4M3 dims are multiplied in FP16. Outputs are BF16 `[T, 16, 512]`;
+all-invalid selections return zero; LSE is not returned (the DCP partial path
+keeps FlashMLA). Cache page offsets are 64-bit.
+Kernel: one CTA of four warps per query row and range of 64-token tiles of its
+`[SWA | global]` selection (warp w owns dims `[128 w, 128 w + 128)`), a bulk copy
+per live row into a two-stage shared ring, FP16 MMAs on the raw E4M3 codes with
+the per-(token, 64-dim group) scale applied to the FP32 scores and to P, BF16 MMAs
+for the RoPE dims, online softmax, and split-KV partials merged by a second kernel
+(`h16_num_splits`: about one CTA per SM, at most 8 splits per row, none from 128
+rows on). Tolerance against a float32 reference built from the cache bytes is
+0.2-0.5 % of the largest output value.

@@ -88,13 +88,17 @@
 #                        greedy.
 #   SHORT_PREFILL_FIRST  (1) 0 keeps prompt admission in arrival order.
 #   PREFILL_GATE         (1) 0 plans prefill on every round.
-#   DECODE_ATTN_EXCHANGE_MIN_TOKENS (512) decode graph shapes of at least this
-#                        many rows regroup attention heads over the TP group
-#                        (every rank attends all 64 heads of 1/4 of the rows
-#                        instead of padding its 16 heads to 64; about -1.6 %
-#                        ITL p50 / -3 % p99 at RAG C=512 on H200, 13 % fewer KV
-#                        blocks). 0 turns it off. See
+#   DECODE_ATTN_KERNEL   (h16) h16 runs DeepGEMM's SM90 16-head sparse decode
+#                        kernel on the unpadded 16 local heads of each TP rank
+#                        (FlashMLA pads them to 64 and does 4x the MMA work; at
+#                        RAG C=512 on H200: ITL p50 58 vs 60.5-61.8 ms, +4-5 %
+#                        tok/s, and no KV arena cost). flashmla keeps the padded
+#                        FlashMLA kernel. See
 #                        docs/design/deepseek-v41-context-parallelism.md.
+#   DECODE_ATTN_EXCHANGE_MIN_TOKENS (0) with DECODE_ATTN_KERNEL=flashmla only:
+#                        decode graph shapes of at least this many rows regroup
+#                        attention heads over the TP group (about -1.6 % ITL p50
+#                        at RAG C=512, 13 % fewer KV blocks; superseded by h16).
 #   ENABLE_PREFIX_CACHING (1) 0 passes --disable-prefix-caching.
 #   ENABLE_KVSTORE       (0) 0 passes --disable-kvstore.
 #   DTYPE                (bfloat16)
@@ -151,7 +155,8 @@ ADAPTIVE_DSPARK="${ADAPTIVE_DSPARK:-1}"
 DSPARK_DRAFT_SAMPLING="${DSPARK_DRAFT_SAMPLING:-block}"
 SHORT_PREFILL_FIRST="${SHORT_PREFILL_FIRST:-1}"
 PREFILL_GATE="${PREFILL_GATE:-1}"
-DECODE_ATTN_EXCHANGE_MIN_TOKENS="${DECODE_ATTN_EXCHANGE_MIN_TOKENS:-512}"
+DECODE_ATTN_EXCHANGE_MIN_TOKENS="${DECODE_ATTN_EXCHANGE_MIN_TOKENS:-0}"
+DECODE_ATTN_KERNEL="${DECODE_ATTN_KERNEL:-h16}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ENABLE_KVSTORE="${ENABLE_KVSTORE:-0}"
 DTYPE="${DTYPE:-bfloat16}"
@@ -194,6 +199,18 @@ for _flag in ENABLE_DSPARK ADAPTIVE_DSPARK SHORT_PREFILL_FIRST PREFILL_GATE ENAB
 done
 if [[ ! "$DECODE_ATTN_EXCHANGE_MIN_TOKENS" =~ ^[0-9]+$ ]]; then
     echo "ERROR: DECODE_ATTN_EXCHANGE_MIN_TOKENS must be a non-negative integer." >&2
+    exit 1
+fi
+case "$DECODE_ATTN_KERNEL" in
+    flashmla | h16) ;;
+    *)
+        echo "ERROR: DECODE_ATTN_KERNEL must be flashmla or h16." >&2
+        exit 1
+        ;;
+esac
+if [[ "$DECODE_ATTN_KERNEL" == "h16" && "$DECODE_ATTN_EXCHANGE_MIN_TOKENS" != "0" ]]; then
+    echo "ERROR: DECODE_ATTN_KERNEL=h16 excludes DECODE_ATTN_EXCHANGE_MIN_TOKENS" \
+        "(set DECODE_ATTN_KERNEL=flashmla to use the exchange)." >&2
     exit 1
 fi
 case "$DSPARK_DRAFT_SAMPLING" in
@@ -293,6 +310,7 @@ if [[ "$DECODE_ATTN_EXCHANGE_MIN_TOKENS" != "0" ]]; then
     cmd+=(--deepseek-v41-decode-attention-exchange-min-tokens
         "$DECODE_ATTN_EXCHANGE_MIN_TOKENS")
 fi
+cmd+=(--deepseek-v41-decode-attention-kernel "$DECODE_ATTN_KERNEL")
 if [[ "$SHORT_PREFILL_FIRST" == "1" ]]; then
     cmd+=(--enable-short-prefill-first)
 fi

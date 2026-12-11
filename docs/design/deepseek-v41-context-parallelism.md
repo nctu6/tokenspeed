@@ -90,7 +90,8 @@ and the whole KV cache. FlashMLA's sparse decode kernel works on 64 heads per
 row, so a rank with 16 heads (TP=4) pads them to 64 and does four times the
 MMA work; on H200 at 1800 rows the kernel is compute bound on that padding
 (644 us at 16 live heads, 619 us at 64, 917 us at 128). With
-`--deepseek-v41-decode-attention-exchange-min-tokens N` (default 0 = off), a
+`--deepseek-v41-decode-attention-exchange-min-tokens N` (default 0 = off; superseded
+by the 16-head kernel below, which is faster and needs no KV memory), a
 decode forward (a CUDA graph shape) of at least `N` rows and a multiple of the
 attention TP size regroups heads: one all-to-all hands every rank all 64 heads
 of `rows / W` rows, the kernel runs unpadded on those rows with their own slot
@@ -105,6 +106,23 @@ depends on the graph shape only. The exchange adds NCCL all-to-all nodes to
 every captured decode graph at or above the threshold (about 8-10 MB of graph
 memory each), which shrinks the KV arena; choose the threshold with that in
 mind.
+## Decode 16-head kernel (replicated KV)
+
+`--deepseek-v41-decode-attention-kernel h16` replaces the padding with a kernel
+that takes the 16 local heads as they are: DeepGEMM's SM90
+`sm90_sparse_mla_decode_h16` (see the dsv41 kernel README). It needs no schedule,
+no head exchange and no all-to-all graph nodes, so the KV arena keeps its size,
+and the model also skips `rope_pad_query`'s 4x padded query write. It excludes
+`--deepseek-v41-decode-attention-exchange-min-tokens`, needs exactly 16 local
+heads (64 heads at attention TP=4), KVP 1 and the BF16 decode path, and compiles
+its kernel when the backend is created so no capture compiles it. The default is
+`flashmla`; the H200 launcher (`DECODE_ATTN_KERNEL`) defaults to `h16`.
+On H200 the attention kernel takes about 290 us per layer at 1800 rows against
+610 us for padded FlashMLA (head exchange: 170 us plus about 290 us of
+all-to-alls and copies), and 15-50 us against about 165 us for 8-256 rows.
+Against the exchange at RAG C=512 it gave ITL p50 58.3 / 57.9 ms (60.5 / 60.9),
++4-5 % tok/s and, at agentX C=1, ITL p50 2.95-2.99 ms (3.13-3.16).
+
 ## Configuration
 
 For TP8, enable either or both operator-level QCP paths with:

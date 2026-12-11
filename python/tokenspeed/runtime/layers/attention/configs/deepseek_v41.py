@@ -68,6 +68,9 @@ class DeepseekV41Config(SoftmaxAttnConfig):
     # Decode forwards of at least this many rows regroup heads over the
     # attention TP group (decode_head_exchange); 0 = off.
     decode_attention_exchange_min_tokens: int = 0
+    # Sparse decode kernel: "flashmla" (heads padded to 64) or "h16" (DeepGEMM,
+    # 16 unpadded heads; see ``deepseek_v41_decode_attention_kernel``).
+    decode_attention_kernel: str = "flashmla"
 
     @classmethod
     def generate(cls, server_args, model_config, is_draft: bool) -> AttnConfig:
@@ -200,6 +203,7 @@ class DeepseekV41Config(SoftmaxAttnConfig):
             decode_attention_exchange_min_tokens=(
                 server_args.deepseek_v41_decode_attention_exchange_min_tokens
             ),
+            decode_attention_kernel=server_args.deepseek_v41_decode_attention_kernel,
             cache_layer_types=("sliding_attention",) * len(ratios),
             sliding_window_tokens=int(hf.sliding_window),
             compress_ratios=ratios,

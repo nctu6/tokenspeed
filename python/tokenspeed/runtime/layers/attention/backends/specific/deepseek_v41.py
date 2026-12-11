@@ -412,6 +412,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             # NCCL connects the exchange's peers on its first all-to-all, which
             # must not fall inside a graph capture.
             connect_row_exchange(spec.indexer_decode_group, self.device)
+        # DeepGEMM 16-head sparse decode (spec.decode_attention_kernel == "h16"):
+        # the local heads are attended unpadded, so no schedule and no exchange.
+        self._decode_h16 = spec.decode_attention_kernel == "h16"
+        if self._decode_h16:
+            self._prepare_decode_h16(spec)
         self._prepared_selections: dict[tuple, tuple] = {}
         # Decode SWA rows a layer wrote before its forward_v41
         # (write_decode_swa), keyed like _prepared_selections: positions and
@@ -2637,6 +2642,44 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._local_decode_selections[key] = entry
         return entry[3:]
 
+    def _prepare_decode_h16(self, spec) -> None:
+        """Check the h16 decode kernel's contract and compile it before any capture."""
+        from tokenspeed_kernel.ops.attention import dsv41
+
+        heads = spec.num_attention_heads // spec.attn_tp_size
+        if heads != 16:
+            raise ValueError(
+                "--deepseek-v41-decode-attention-kernel h16 needs exactly 16 "
+                f"local attention heads, got {heads}"
+            )
+        if self.kvp_size > 1 or spec.decode_attention_exchange_min_tokens > 0:
+            raise ValueError(
+                "--deepseek-v41-decode-attention-kernel h16 needs KVP 1 and no "
+                "decode head exchange"
+            )
+        if not dsv41.is_h16_decode_available():
+            raise RuntimeError(
+                "--deepseek-v41-decode-attention-kernel h16 needs SM90 and a "
+                "DeepGEMM build with sm90_sparse_mla_decode_h16"
+            )
+        # JIT-compile now: a first call inside a graph capture would compile there.
+        device = self.device
+        cache = torch.zeros((2, 64, 584), dtype=torch.uint8, device=device)
+        slots = torch.zeros((1, 128), dtype=torch.int32, device=device)
+        lens = torch.ones((1,), dtype=torch.int32, device=device)
+        dsv41.selected_attention_h16(
+            torch.zeros((1, 16, 512), dtype=torch.bfloat16, device=device),
+            cache,
+            slots,
+            lens,
+            cache,
+            slots,
+            lens,
+            None,
+            1.0,
+        )
+        torch.cuda.synchronize(device)
+
     def _decode_schedule(self, swa_lens, global_lens):
         from tokenspeed_kernel.ops.attention import dsv41
 
@@ -3021,6 +3064,22 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     None,
                     None,
                 )
+            if self._decode_h16:
+                heads = self.spec.num_attention_heads // self.spec.attn_tp_size
+                out = dsv41.selected_attention_h16(
+                    q[:, :heads],
+                    cache,
+                    swa_slots,
+                    swa_lens,
+                    global_cache,
+                    global_slots,
+                    global_lens,
+                    attn_sink,
+                    softmax_scale,
+                )
+                if out_rope_cache is not None:
+                    dsv41.rope_inplace(out, positions, out_rope_cache, None)
+                return out
             if self.kvp_size > 1 and owner >= 0:
                 # Indexer selections remain global; only KV reads are owner-local.
                 local_slots, local_counts, local_swa_lens = (
