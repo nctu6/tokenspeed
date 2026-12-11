@@ -105,6 +105,12 @@ def test_public_argument_defaults():
             if name == "index_topk" and parameter.name in ("index_metadata", "slots"):
                 assert parameter.default is None
                 continue
+            if name in ("selected_attention_h16", "selected_prefill_h16") and (
+                parameter.name == "out"
+            ):
+                # The 16-head Hopper ops write into a caller buffer when given one.
+                assert parameter.default is None
+                continue
             assert (
                 parameter.default is inspect.Parameter.empty
             ), f"{name}.{parameter.name} must be explicit"
