@@ -74,6 +74,7 @@ def test_cli_flag_round_trips():
 
 
 def test_spec_field_defaults_to_flashmla():
-    assert DeepseekV41Config.__dataclass_fields__[
-        "decode_attention_kernel"
-    ].default == "flashmla"
+    assert (
+        DeepseekV41Config.__dataclass_fields__["decode_attention_kernel"].default
+        == "flashmla"
+    )

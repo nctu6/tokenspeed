@@ -74,7 +74,9 @@ def _dequant(cache):
     data = flat[:, : PAGE * DATA].reshape(pages * PAGE, DATA)
     scales = flat[:, PAGE * DATA :].reshape(pages * PAGE, 8)
     codes = data[:, :448].contiguous().view(torch.float8_e4m3fn).float()
-    nope = codes.reshape(-1, 7, 64) * torch.exp2(scales[:, :7].float() - 127.0)[..., None]
+    nope = (
+        codes.reshape(-1, 7, 64) * torch.exp2(scales[:, :7].float() - 127.0)[..., None]
+    )
     rope = data[:, 448:].contiguous().view(torch.bfloat16).float()
     return torch.cat([nope.reshape(-1, 448), rope], dim=1)
 
@@ -111,8 +113,12 @@ def _inputs(rows, pages, seed, swa_cap=128, glb_cap=512, with_global=True, short
     n = pages * PAGE
 
     def selection(cap):
-        slots = torch.randint(0, n, (rows, cap), generator=gen, device="cuda", dtype=torch.int32)
-        lens = torch.randint(0, cap + 1, (rows,), generator=gen, device="cuda", dtype=torch.int32)
+        slots = torch.randint(
+            0, n, (rows, cap), generator=gen, device="cuda", dtype=torch.int32
+        )
+        lens = torch.randint(
+            0, cap + 1, (rows,), generator=gen, device="cuda", dtype=torch.int32
+        )
         if not short:
             lens[: rows // 2] = cap
         slots[torch.rand(rows, cap, generator=gen, device="cuda") < 0.05] = -1
@@ -122,7 +128,9 @@ def _inputs(rows, pages, seed, swa_cap=128, glb_cap=512, with_global=True, short
     glb_slots = glb_lens = None
     if with_global:
         glb_slots, glb_lens = selection(glb_cap)
-    q = (torch.randn(rows, 16, 512, generator=gen, device="cuda") * 0.5).to(torch.bfloat16)
+    q = (torch.randn(rows, 16, 512, generator=gen, device="cuda") * 0.5).to(
+        torch.bfloat16
+    )
     sink = torch.randn(16, generator=gen, device="cuda")
     return q, swa, swa_slots, swa_lens, glb, glb_slots, glb_lens, sink
 
@@ -172,7 +180,9 @@ def test_explicit_splits_agree_with_unsplit():
         if splits > 1:
             po = torch.empty(24, splits, 16, 512, dtype=torch.float32, device="cuda")
             pm = torch.empty(24, splits, 16, 2, dtype=torch.float32, device="cuda")
-        deep_gemm.sm90_sparse_mla_decode_h16(q, out, swa, ss, sl, glb, gs, gl, sink, SCALE, po, pm, splits)
+        deep_gemm.sm90_sparse_mla_decode_h16(
+            q, out, swa, ss, sl, glb, gs, gl, sink, SCALE, po, pm, splits
+        )
         runs.append(out.float())
     for other in runs[1:]:
         assert (other - runs[0]).abs().amax() <= 0.01 * runs[0].abs().amax()
@@ -198,7 +208,9 @@ def test_strided_padded_query_view():
     padded[:, :16] = q
     sink64 = torch.cat([sink, torch.full((48,), -float("inf"), device="cuda")])
     ref = dsv41.selected_attention_h16(q, swa, ss, sl, glb, gs, gl, sink, SCALE)
-    out = dsv41.selected_attention_h16(padded[:, :16], swa, ss, sl, glb, gs, gl, sink64, SCALE)
+    out = dsv41.selected_attention_h16(
+        padded[:, :16], swa, ss, sl, glb, gs, gl, sink64, SCALE
+    )
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
@@ -206,14 +218,20 @@ def test_page_bases_beyond_int32_bytes():
     # Pages at the far end of pools larger than 2**31 bytes: base offsets overflow int32.
     q, swa, ss, sl, glb, gs, gl, sink = _inputs(16, 32, 13)
     (far_swa, far_glb), _ = move_pages_past_int32(
-        (swa.as_strided((32, PAGE * ROW), (swa.stride(0), 1)),
-         glb.as_strided((32, PAGE * ROW), (glb.stride(0), 1))),
+        (
+            swa.as_strided((32, PAGE * ROW), (swa.stride(0), 1)),
+            glb.as_strided((32, PAGE * ROW), (glb.stride(0), 1)),
+        ),
         torch.zeros(1, dtype=torch.int32, device="cuda"),
     )
     first = far_swa.shape[0] - 32
     assert first * far_swa.stride(0) > 2**31
-    far_swa = far_swa.view(-1).as_strided((far_swa.shape[0], PAGE, ROW), (far_swa.stride(0), ROW, 1))
-    far_glb = far_glb.view(-1).as_strided((far_glb.shape[0], PAGE, ROW), (far_glb.stride(0), ROW, 1))
+    far_swa = far_swa.view(-1).as_strided(
+        (far_swa.shape[0], PAGE, ROW), (far_swa.stride(0), ROW, 1)
+    )
+    far_glb = far_glb.view(-1).as_strided(
+        (far_glb.shape[0], PAGE, ROW), (far_glb.stride(0), ROW, 1)
+    )
     shift = first * PAGE
     near = dsv41.selected_attention_h16(q, swa, ss, sl, glb, gs, gl, sink, SCALE)
     far = dsv41.selected_attention_h16(
@@ -232,7 +250,9 @@ def test_page_bases_beyond_int32_bytes():
 
 
 def _jit_entries():
-    root = (os.environ.get("JIT_CACHE_DIR") or os.path.expanduser("~/.dj")).split(":")[0]
+    root = (os.environ.get("JIT_CACHE_DIR") or os.path.expanduser("~/.dj")).split(":")[
+        0
+    ]
     if not os.path.isdir(root):
         return set()
     return {
@@ -246,12 +266,22 @@ def _jit_entries():
 def test_no_compile_across_batch_sizes():
     sizes = [1, 3, 8, 64, 130, 257, 1000]
     q, swa, ss, sl, glb, gs, gl, sink = _inputs(max(sizes), 32, 17)
-    dsv41.selected_attention_h16(q[:1], swa, ss[:1], sl[:1], glb, gs[:1], gl[:1], sink, SCALE)
+    dsv41.selected_attention_h16(
+        q[:1], swa, ss[:1], sl[:1], glb, gs[:1], gl[:1], sink, SCALE
+    )
     before = _jit_entries()
     with assert_no_cute_compile():
         for rows in sizes:
             dsv41.selected_attention_h16(
-                q[:rows], swa, ss[:rows], sl[:rows], glb, gs[:rows], gl[:rows], sink, SCALE
+                q[:rows],
+                swa,
+                ss[:rows],
+                sl[:rows],
+                glb,
+                gs[:rows],
+                gl[:rows],
+                sink,
+                SCALE,
             )
     torch.cuda.synchronize()
     assert _jit_entries() == before
@@ -273,6 +303,8 @@ def test_rejects_wrong_contract():
             torch.cat([q, q], dim=1), swa, ss, sl, glb, gs, gl, sink, SCALE
         )
     with pytest.raises(ValueError):
-        dsv41.selected_attention_h16(q, swa[..., :528], ss, sl, glb, gs, gl, sink, SCALE)
+        dsv41.selected_attention_h16(
+            q, swa[..., :528], ss, sl, glb, gs, gl, sink, SCALE
+        )
     with pytest.raises(ValueError):
         dsv41.selected_attention_h16(q, swa, ss, sl, glb, None, None, sink, SCALE)

@@ -117,9 +117,9 @@ and the model also skips `rope_pad_query`'s 4x padded query write. It excludes
 heads (64 heads at attention TP=4), KVP 1 and the BF16 decode path, and compiles
 its kernel when the backend is created so no capture compiles it. The default is
 `flashmla`; the H200 launcher (`DECODE_ATTN_KERNEL`) defaults to `h16`.
-On H200 the attention kernel takes about 290 us per layer at 1800 rows against
+On H200 the attention kernel takes about 270 us per layer at 1800 rows against
 610 us for padded FlashMLA (head exchange: 170 us plus about 290 us of
-all-to-alls and copies), and 15-50 us against about 165 us for 8-256 rows.
+all-to-alls and copies), and 15-45 us against about 165 us for 8-256 rows.
 Against the exchange at RAG C=512 it gave ITL p50 58.3 / 57.9 ms (60.5 / 60.9),
 +4-5 % tok/s and, at agentX C=1, ITL p50 2.95-2.99 ms (3.13-3.16).
 

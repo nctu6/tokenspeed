@@ -115,9 +115,12 @@ strided (a 16-head view of padded queries) and must stay within the FP16 range
 because the E4M3 dims are multiplied in FP16. Outputs are BF16 `[T, 16, 512]`;
 all-invalid selections return zero; LSE is not returned (the DCP partial path
 keeps FlashMLA). Cache page offsets are 64-bit.
-Kernel: one CTA of four warps per query row and range of 64-token tiles of its
-`[SWA | global]` selection (warp w owns dims `[128 w, 128 w + 128)`), a bulk copy
-per live row into a two-stage shared ring, FP16 MMAs on the raw E4M3 codes with
+Kernel: one CTA per query row and range of 64-token tiles of its `[SWA | global]`
+selection, with four compute warps and one gather warp. The gather warp issues one
+bulk copy per live row into a two-stage shared ring (full / empty mbarriers per
+stage, slot indices read one tile ahead). For `Q K^T` compute warp w takes tokens
+`[16 w, 16 w + 16)` over all 512 dims, and for `P V` it owns dims
+`[128 w, 128 w + 128)` of O. The kernel uses FP16 MMAs on the raw E4M3 codes with
 the per-(token, 64-dim group) scale applied to the FP32 scores and to P, BF16 MMAs
 for the RoPE dims, online softmax, and split-KV partials merged by a second kernel
 (`h16_num_splits`: about one CTA per SM, at most 8 splits per row, none from 128
