@@ -18,7 +18,11 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Shifted MegaMHC arithmetic, fallback contracts and graph input refresh."""
+"""Shifted MegaMHC arithmetic, fallback contracts and graph input refresh.
+
+Hopper runs the BF16-output variant (two plain launches, graph safe); the SM100
+family also runs the FP8-quantizing variant (persistent split barriers).
+"""
 
 from types import SimpleNamespace
 
@@ -34,8 +38,20 @@ from tokenspeed_kernel.platform import current_platform
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or not current_platform().is_nvidia
+    or current_platform().arch_version.major not in (9, 10),
+    reason="requires a Hopper or SM100-family GPU",
+)
+requires_sm100 = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not current_platform().is_nvidia
     or current_platform().arch_version.major != 10,
     reason="requires an SM100-family GPU",
+)
+requires_sm90 = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not current_platform().is_nvidia
+    or current_platform().arch_version.major != 9,
+    reason="requires a Hopper GPU",
 )
 
 
@@ -96,8 +112,10 @@ def _reference(a):
         (16, 5120, 20),
         (17, 5120, 20),
         (64, 1024, 3),
+        (65, 7168, 4),
         (257, 5120, 20),
         (2048, 5120, 20),
+        (4097, 5120, 20),
     ],
 )
 def test_shifted_mhc_matches_reference(tokens, hidden, iters):
@@ -122,6 +140,7 @@ def _group32_reference(y):
     return exponent, codes
 
 
+@requires_sm100
 @pytest.mark.parametrize(
     "tokens,hidden", [(1, 1024), (17, 5120), (257, 5120), (2048, 5120)]
 )
@@ -205,11 +224,44 @@ def test_shifted_mhc_unsupported_returns_none(monkeypatch, case):
     elif case == "iterations":
         args["sinkhorn_iters"] = 0
     elif case == "dependency":
-        monkeypatch.setattr(native, "is_mega_mhc_available", lambda: False)
+        monkeypatch.setattr(native, "is_mega_mhc_available", lambda major: False)
     elif case == "architecture":
         monkeypatch.setattr(
             impl,
             "platform",
-            SimpleNamespace(is_nvidia=True, arch_version=SimpleNamespace(major=9)),
+            SimpleNamespace(is_nvidia=True, arch_version=SimpleNamespace(major=8)),
         )
     assert try_mhc_shifted_post_pre_norm(**args) is None
+
+
+@requires_sm90
+def test_hopper_has_no_fp8_variant_and_reports_graph_safety():
+    from tokenspeed_kernel.ops.residual import mhc_shifted_post_pre_norm_graph_safe
+
+    args = _inputs(17, 1024, 20)
+    assert try_mhc_shifted_post_pre_norm(**args) is not None
+    # The quantizing variant is SM100-only: no silent BF16 substitute.
+    assert try_mhc_shifted_post_pre_norm_quantize_fp8(**args) is None
+    assert mhc_shifted_post_pre_norm_graph_safe()
+
+
+@requires_sm90
+@pytest.mark.parametrize("tokens", [3, 64, 777, 4097])
+def test_hopper_shifted_mhc_graph_replay(tokens):
+    """The Hopper kernel keeps no cross-launch state: replay it with fresh inputs."""
+    args = _inputs(tokens, 5120, 20)
+    try_mhc_shifted_post_pre_norm(**args)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = try_mhc_shifted_post_pre_norm(**args)
+    for step in range(200):
+        args["x"].normal_()
+        args["residual"].normal_()
+        args["pre"].uniform_()
+        graph.replay()
+        if step % 20 == 0:
+            for got, ref in zip(captured, _reference(args), strict=True):
+                torch.testing.assert_close(got, ref, atol=0.02, rtol=0.01)
+    torch.cuda.synchronize()

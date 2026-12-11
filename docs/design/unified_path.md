@@ -976,7 +976,9 @@ same uniform padded decode counts as their target batches.
 V4.1 completes deferred HC posts and reductions before stage handoffs or
 Engram updates. The fixed graph input state contains only completed residuals.
 Prefill warmup runs on the eventual capture stream because MegaMHC initializes
-per-stream barriers. Allocation observers wrap capture alone, leaving eager
+per-stream barriers. The SM100 MegaMHC is therefore never captured; the Hopper
+MegaMHC (two plain launches, no persistent state) is, and also joins attention
+and FFN in captured prefill segments. Allocation observers wrap capture alone, leaving eager
 warmup allocations in utilization headroom. Fused HC all-reduce admission
 respects both deterministic and batch-invariant collective settings. Empty
 consumer rows carry no deferred post. Cache-only narrowing completes the incoming

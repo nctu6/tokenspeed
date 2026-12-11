@@ -47,12 +47,28 @@ _DEEP_GEMM_MHC_MAX_ARCH = None if deepgemm_supports_sm120() else ArchVersion(10,
 
 
 def mega_mhc_eligible(
-    x, residual, pre, post, comb, weight, scale, base, sinkhorn_iters, norm_weight
+    x,
+    residual,
+    pre,
+    post,
+    comb,
+    weight,
+    scale,
+    base,
+    sinkhorn_iters,
+    norm_weight,
+    *,
+    quantize_fp8=False,
 ):
-    """Check the native shifted kernel contract without launching GPU work."""
+    """Check the native shifted kernel contract without launching GPU work.
+
+    SM100-family GPUs run every variant. Hopper runs the BF16-output variant
+    only, and only when the installed DeepGEMM reports a Hopper kernel.
+    """
+    major = platform.arch_version.major
     if not (
         platform.is_nvidia
-        and platform.arch_version.major == 10
+        and (major == 10 or (major == 9 and not quantize_fp8))
         and x.is_cuda
         and x.ndim == 2
         and 0 < x.shape[0] <= 1 << 20
@@ -83,7 +99,14 @@ def mega_mhc_eligible(
         return False
     from tokenspeed_kernel.thirdparty.cuda.mega_mhc import is_mega_mhc_available
 
-    return is_mega_mhc_available()
+    return is_mega_mhc_available(major)
+
+
+def mega_mhc_graph_safe():
+    """Whether the selected shifted MegaMHC kernel may run in a captured graph."""
+    from tokenspeed_kernel.thirdparty.cuda.mega_mhc import is_mega_mhc_graph_safe
+
+    return platform.is_nvidia and is_mega_mhc_graph_safe(platform.arch_version.major)
 
 
 @register_kernel(
@@ -92,7 +115,7 @@ def mega_mhc_eligible(
     name="deep_gemm_mhc_shifted_post_pre_norm",
     solution="deep_gemm",
     capability=CapabilityRequirement(
-        min_arch_version=ArchVersion(10, 0),
+        min_arch_version=ArchVersion(9, 0),
         max_arch_version=ArchVersion(10, 9),
         vendors=frozenset({"nvidia"}),
     ),

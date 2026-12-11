@@ -812,10 +812,11 @@ def try_mhc_shifted_post_pre_norm(
         New BF16 residual [T,4,H], BF16 normalized input [T,H], and FP32 next
         pre/post/comb [T,4], [T,4], [T,4,4]; or None for unsupported inputs.
         The input uses ``pre``, not the newly generated pre-mix. All tensors
-        must be contiguous and colocated on an SM100-family GPU, with H a
-        positive multiple of 1024 and 0<T<=2**20. Inputs are never mutated.
-        Not safe under CUDA graph replay: split barriers can read the previous
-        replay's partials.
+        must be contiguous and colocated on an SM90 or SM100-family GPU, with H
+        a positive multiple of 1024 and 0<T<=2**20. Inputs are never mutated.
+        SM100 is not safe under CUDA graph replay (split barriers can read the
+        previous replay's partials); see ``mhc_shifted_post_pre_norm_graph_safe``.
+        SM90 needs a DeepGEMM that reports a Hopper kernel, else None.
     """
     from tokenspeed_kernel.ops.residual.deep_gemm import mega_mhc_eligible
 
@@ -849,6 +850,18 @@ def try_mhc_shifted_post_pre_norm(
         norm_weight,
         norm_eps,
     )
+
+
+def mhc_shifted_post_pre_norm_graph_safe() -> bool:
+    """Whether ``try_mhc_shifted_post_pre_norm`` may be captured in a CUDA graph.
+
+    True on Hopper with a DeepGEMM that reports its stateless two-launch
+    kernel. False on SM100, whose persistent split barriers race across
+    replays, and wherever the native kernel is unavailable.
+    """
+    from tokenspeed_kernel.ops.residual.deep_gemm import mega_mhc_graph_safe
+
+    return mega_mhc_graph_safe()
 
 
 def try_mhc_shifted_post_pre_norm_quantize_fp8(
@@ -889,7 +902,17 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     from tokenspeed_kernel.ops.residual.deep_gemm import mega_mhc_eligible
 
     if not mega_mhc_eligible(
-        x, residual, pre, post, comb, weight, scale, base, sinkhorn_iters, norm_weight
+        x,
+        residual,
+        pre,
+        post,
+        comb,
+        weight,
+        scale,
+        base,
+        sinkhorn_iters,
+        norm_weight,
+        quantize_fp8=True,
     ):
         return None
     try:
@@ -1252,6 +1275,7 @@ __all__ = [
     "post_norm_residual_pre_norm",
     "post_norm_residual_pre_norm_bf16",
     "residual_gate_coefficients",
+    "mhc_shifted_post_pre_norm_graph_safe",
     "try_mhc_shifted_post_pre_norm",
     "try_mhc_shifted_post_pre_norm_quantize_fp8",
 ]

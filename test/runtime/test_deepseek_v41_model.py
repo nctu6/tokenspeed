@@ -1512,8 +1512,8 @@ def test_shifted_mhc_consumes_reduced_rows_and_reuses_ffn_mixes(
 @pytest.mark.skipif(
     not torch.cuda.is_available()
     or not current_platform().is_nvidia
-    or current_platform().arch_version.major != 10,
-    reason="requires an SM100-family GPU",
+    or current_platform().arch_version.major not in (9, 10),
+    reason="requires a Hopper or SM100-family GPU",
 )
 @pytest.mark.parametrize(
     "tokens,kept",
@@ -1680,7 +1680,13 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
             active_forward,
         )
 
-        monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", shifted)
+        captured_joins = []
+
+        def counting(*join_args):
+            captured_joins.append(1)
+            return shifted(*join_args)
+
+        monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", counting)
         cap = BreakableCapture()
         with active_forward(ctx):
             cap.stream.wait_stream(torch.cuda.current_stream())
@@ -1689,11 +1695,15 @@ def test_shifted_mhc_gpu_layer_matches_fallback(
                     _complete_layer(*args)
             cap.stream.synchronize()
             scopes.clear()
+            captured_joins.clear()
             with cap:
                 captured = _complete_layer(*args)
             # Attention cannot fork across the eager break, and the FFN fork
-            # is also kept out of captured segments: MegaMHC is never captured.
+            # is also kept out of captured segments. SM100 MegaMHC is never
+            # captured (its split barriers race across replays); the stateless
+            # Hopper kernel is, and then also serves the attention join.
             assert scopes == [False, False]
+            assert bool(captured_joins) == v41.mhc_shifted_post_pre_norm_graph_safe()
             for _ in range(3):
                 residual.normal_()
                 pre.uniform_()

@@ -110,6 +110,7 @@ from tokenspeed_kernel.ops.quantization import (
 )
 from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
+    mhc_shifted_post_pre_norm_graph_safe,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
@@ -2230,9 +2231,12 @@ def _v41_hc_post_pre(
             pending.reduce_group,
         )
         return residual, x, None, None
-    # DeepGEMM mega_mhc split barriers race under CUDA graph replay: a replay can
+    # The SM100 mega_mhc split barriers race under CUDA graph replay: a replay can
     # read the previous replay's partials, so keep it out of captured segments.
-    if not prefer_overlap and not is_breakable_capture_active():
+    # The Hopper kernel keeps no state across launches and may be captured.
+    if not prefer_overlap and (
+        not is_breakable_capture_active() or mhc_shifted_post_pre_norm_graph_safe()
+    ):
         join = (
             try_mhc_shifted_post_pre_norm_quantize_fp8
             if quantize_fp8

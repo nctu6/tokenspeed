@@ -30,3 +30,13 @@ Token counts are runtime scalars of the kernels.
 Source count, hidden width, query count, and normalization policy are model properties.
 CPU tests cover equations, boundary transitions, and rounding against an FP64 host reference.
 Shared GPU tests compare the kernels with the CPU equations.
+
+# Shifted MegaMHC
+
+`mhc_shifted_post_pre_norm` fuses the previous sublayer's HC post (`post * x + comb^T * residual`, rounded to BF16), the shifted input `sum(pre * new residual)` with its RMSNorm, and the next layer's pre/post/comb coefficients (TF32 projection with `fn`, RMS scale, sigmoids, Sinkhorn) into DeepGEMM's `mega_mhc`.
+`try_mhc_shifted_post_pre_norm` returns `None` for an unsupported contract so that callers keep the unfused sequence; it never substitutes another kernel for an unavailable native one.
+NVIDIA SM100 family: the persistent kernel, with `mhc_shifted_post_pre_norm_quantize_fp8` (E4M3 codes and packed UE8M0 scales of the normalized input) as the second leaf.
+Its split barriers can read the previous replay's partials, so it must not be captured in a CUDA graph.
+NVIDIA SM90: the BF16-output leaf only, when the installed DeepGEMM reports a Hopper kernel (`mega_mhc_supports_arch(9)`; there is no FP8 variant, Hopper consumers take BF16).
+It is two plain launches (post and TF32 projection with TMA stores, then mixes and RMSNorm per token) over per-call scratch, so `mhc_shifted_post_pre_norm_graph_safe()` is true there and the model runs it inside captured prefill segments.
+Hidden width must be a multiple of 1024 and the token count at most 2**20 on both architectures.

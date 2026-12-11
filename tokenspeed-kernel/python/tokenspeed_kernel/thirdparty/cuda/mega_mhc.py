@@ -36,13 +36,32 @@ def _api():
     return deep_gemm
 
 
-@lru_cache(maxsize=1)
-def is_mega_mhc_available() -> bool:
+@lru_cache(maxsize=None)
+def is_mega_mhc_available(arch_major: int = 10) -> bool:
+    """Whether the installed DeepGEMM has a ``mega_mhc`` kernel for this arch.
+
+    SM100-family kernels predate the capability query, so a build with
+    ``mega_mhc`` and no ``mega_mhc_supports_arch`` serves arch 10 only. Hopper
+    needs the query to say so: there is no fallback to another arch's kernel.
+    """
     try:
-        _api()
+        api = _api()
     except (ImportError, OSError):
         return False
-    return True
+    query = getattr(api, "mega_mhc_supports_arch", None)
+    if not callable(query):
+        return arch_major == 10
+    return bool(query(arch_major))
+
+
+def is_mega_mhc_graph_safe(arch_major: int) -> bool:
+    """Whether ``mega_mhc`` can be captured in a CUDA graph and replayed.
+
+    The SM100 kernel keeps persistent split barriers across launches, so a
+    replay can read the previous replay's partials. The Hopper kernel is two
+    plain launches over per-call scratch and has no such state.
+    """
+    return arch_major == 9 and is_mega_mhc_available(arch_major)
 
 
 def _launch(
@@ -123,9 +142,9 @@ def shifted_post_pre_norm(
 ):
     """Return new residual, normalized input and next pre/post/comb coefficients.
 
-    Inputs follow ``try_mhc_shifted_post_pre_norm``. Do not capture or replay
-    this call in a CUDA graph: DeepGEMM split barriers can read the previous
-    replay's partials.
+    Inputs follow ``try_mhc_shifted_post_pre_norm``. On SM100 do not capture or
+    replay this call in a CUDA graph (``is_mega_mhc_graph_safe``): its split
+    barriers can read the previous replay's partials.
     No input is mutated, and no output is retained outside this invocation.
     """
     return _launch(
