@@ -89,9 +89,15 @@
 #                        greedy.
 #   SHORT_PREFILL_FIRST  (1) 0 keeps prompt admission in arrival order.
 #   PREFILL_GATE         (1) 0 plans prefill on every round.
-#   PREFILL_BACKLOG_DECODE_ROUNDS (0) K > 0 adds --prefill-backlog-decode-rounds K:
-#                        while a backlog bypasses the gate, every prefill round is
-#                        followed by K decode-only rounds. Needs PREFILL_GATE=1.
+#   PREFILL_BACKLOG_DECODE_ROUNDS (3; 0 when PREFILL_GATE=0) passes
+#                        --prefill-backlog-decode-rounds K: a long prompt that is
+#                        draining chunk by chunk (resident backlog >= 4096 tokens)
+#                        yields K decode-only rounds after each chunk while requests
+#                        decode; queued short prompts still drain at full speed. At
+#                        1M / 512 on H200 it cuts the no-delay agentX C=64 ITL p99
+#                        from 149-239 to 56-79 ms (vLLM 0.35.0: 82) and costs
+#                        nothing on RAG or full agentX. 0 disables. Needs
+#                        PREFILL_GATE=1.
 #   DECODE_ATTN_KERNEL   (h16) h16 runs DeepGEMM's SM90 16-head sparse decode
 #                        kernel on the unpadded 16 local heads of each TP rank
 #                        (FlashMLA pads them to 64 and does 4x the MMA work; at
@@ -166,7 +172,11 @@ ADAPTIVE_DSPARK="${ADAPTIVE_DSPARK:-1}"
 DSPARK_DRAFT_SAMPLING="${DSPARK_DRAFT_SAMPLING:-block}"
 SHORT_PREFILL_FIRST="${SHORT_PREFILL_FIRST:-1}"
 PREFILL_GATE="${PREFILL_GATE:-1}"
-PREFILL_BACKLOG_DECODE_ROUNDS="${PREFILL_BACKLOG_DECODE_ROUNDS:-0}"
+if [[ "$PREFILL_GATE" == "1" ]]; then
+    PREFILL_BACKLOG_DECODE_ROUNDS="${PREFILL_BACKLOG_DECODE_ROUNDS:-3}"
+else
+    PREFILL_BACKLOG_DECODE_ROUNDS="${PREFILL_BACKLOG_DECODE_ROUNDS:-0}"
+fi
 DECODE_ATTN_EXCHANGE_MIN_TOKENS="${DECODE_ATTN_EXCHANGE_MIN_TOKENS:-0}"
 DECODE_ATTN_KERNEL="${DECODE_ATTN_KERNEL:-h16}"
 PREFILL_ATTN_KERNEL="${PREFILL_ATTN_KERNEL:-h16}"
