@@ -266,8 +266,14 @@ class MuseGlimmerDecoderLayer(nn.Module):
             quant_config,
             add_prefix("self_attn", prefix),
         )
-        self.mlp = MuseGlimmerMLP(config, mapping, quant_config, add_prefix("mlp", prefix))
-        size, eps, post_eps = config.hidden_size, config.rms_norm_eps, config.post_norm_eps
+        self.mlp = MuseGlimmerMLP(
+            config, mapping, quant_config, add_prefix("mlp", prefix)
+        )
+        size, eps, post_eps = (
+            config.hidden_size,
+            config.rms_norm_eps,
+            config.post_norm_eps,
+        )
         self.input_layernorm = GemmaRMSNorm(size, eps=eps)
         self.post_attention_layernorm = GemmaRMSNorm(size, eps=post_eps)
         self.pre_feedforward_layernorm = GemmaRMSNorm(size, eps=eps)
@@ -291,7 +297,9 @@ class MuseGlimmerDecoderLayer(nn.Module):
         if self.mapping.attn.tp_size > 1:
             hidden_states = all_reduce(hidden_states, self.mapping.attn.tp_group)
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states, residual = self.pre_feedforward_layernorm(hidden_states, residual)
+        hidden_states, residual = self.pre_feedforward_layernorm(
+            hidden_states, residual
+        )
         hidden_states = self.mlp(hidden_states)
         if self.mapping.dense.tp_size > 1:
             hidden_states = all_reduce(hidden_states, self.mapping.dense.tp_group)
@@ -362,7 +370,9 @@ class MuseGlimmerModel(nn.Module):
         # Paged attention takes its write locations from ctx.
         del out_cache_loc, kwargs
         hidden_states = (
-            self.get_input_embeddings(input_ids) if input_embeds is None else input_embeds
+            self.get_input_embeddings(input_ids)
+            if input_embeds is None
+            else input_embeds
         )
         residual: torch.Tensor | None = None
         for layer in self.layers:

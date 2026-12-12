@@ -68,10 +68,19 @@ def _config(**text_overrides) -> MuseGlimmerConfig:
         ({"layer_rope_theta": [5e5] * 3}, "layer_rope_theta must cover"),
         ({"hidden_activation": "gelu"}, "SwiGLU"),
         (
-            {"rope_parameters": {"rope_type": "linear", "factor": 2.0, "rope_theta": 5e5}},
+            {
+                "rope_parameters": {
+                    "rope_type": "linear",
+                    "factor": 2.0,
+                    "rope_theta": 5e5,
+                }
+            },
             "unscaled RoPE",
         ),
-        ({"layer_types": ["chunked_attention"] * 3 + ["full_attention"]}, "full or sliding"),
+        (
+            {"layer_types": ["chunked_attention"] * 3 + ["full_attention"]},
+            "full or sliding",
+        ),
         ({"post_norm_eps": None}, "post_norm_eps"),
     ],
 )
@@ -104,28 +113,39 @@ def _model(monkeypatch):
 def _checkpoint() -> dict[str, torch.Tensor]:
     """The checkpoint's names, each tensor filled with a distinct value."""
     h, inter, heads, kv, d = 64, 96, 4, 2, 32
-    shapes = {"model.language_model.embed_tokens.weight": (128, h),
-              "model.language_model.norm.weight": (h,), "lm_head.weight": (128, h),
-              "model.vision_tower.ln_pre.weight": (32,),
-              "model.vision_adapter.fc1.weight": (8, 8),
-              "model.vision_projection.weight": (h, 8)}
+    shapes = {
+        "model.language_model.embed_tokens.weight": (128, h),
+        "model.language_model.norm.weight": (h,),
+        "lm_head.weight": (128, h),
+        "model.vision_tower.ln_pre.weight": (32,),
+        "model.vision_adapter.fc1.weight": (8, 8),
+        "model.vision_projection.weight": (h, 8),
+    }
     for i in range(LAYERS):
         p = f"model.language_model.layers.{i}."
-        shapes.update({
-            p + "self_attn.q_proj.weight": (heads * d, h),
-            p + "self_attn.k_proj.weight": (kv * d, h),
-            p + "self_attn.v_proj.weight": (kv * d, h),
-            p + "self_attn.gate_proj.weight": (heads * d, h),
-            p + "self_attn.o_proj.weight": (h, heads * d),
-            p + "mlp.gate_proj.weight": (inter, h),
-            p + "mlp.up_proj.weight": (inter, h),
-            p + "mlp.down_proj.weight": (h, inter),
-        })
-        for norm in ("input_layernorm", "post_attention_layernorm",
-                     "pre_feedforward_layernorm", "post_feedforward_layernorm"):
+        shapes.update(
+            {
+                p + "self_attn.q_proj.weight": (heads * d, h),
+                p + "self_attn.k_proj.weight": (kv * d, h),
+                p + "self_attn.v_proj.weight": (kv * d, h),
+                p + "self_attn.gate_proj.weight": (heads * d, h),
+                p + "self_attn.o_proj.weight": (h, heads * d),
+                p + "mlp.gate_proj.weight": (inter, h),
+                p + "mlp.up_proj.weight": (inter, h),
+                p + "mlp.down_proj.weight": (h, inter),
+            }
+        )
+        for norm in (
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+        ):
             shapes[p + norm + ".weight"] = (h,)
-    return {name: torch.full(shape, float(n + 1) / 64, dtype=torch.bfloat16)
-            for n, (name, shape) in enumerate(sorted(shapes.items()))}
+    return {
+        name: torch.full(shape, float(n + 1) / 64, dtype=torch.bfloat16)
+        for n, (name, shape) in enumerate(sorted(shapes.items()))
+    }
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="builds the model on a GPU")
@@ -149,7 +169,9 @@ def test_checkpoint_names_land_on_their_parameters(monkeypatch):
     gate, up = layer.mlp.gate_up_proj.weight.split([96, 96])
     assert same(gate, p + "mlp.gate_proj.weight")
     assert same(up, p + "mlp.up_proj.weight")
-    assert same(layer.post_attention_layernorm.weight, p + "post_attention_layernorm.weight")
+    assert same(
+        layer.post_attention_layernorm.weight, p + "post_attention_layernorm.weight"
+    )
     assert same(model.lm_head.weight, "lm_head.weight")
     # Full layers have no RoPE; sliding ones do.
     assert model.model.layers[3].self_attn.attn.rotary_emb is None

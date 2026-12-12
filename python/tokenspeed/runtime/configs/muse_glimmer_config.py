@@ -45,11 +45,23 @@ class MuseGlimmerTextConfig(PretrainedConfig):
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         required = (
-            "hidden_size", "intermediate_size", "num_hidden_layers",
-            "num_attention_heads", "num_key_value_heads", "head_dim", "vocab_size",
-            "rms_norm_eps", "post_norm_eps", "qk_scale_factor", "output_multiplier",
-            "final_logit_softcapping", "sliding_window", "layer_types",
-            "layer_rope_theta", "max_position_embeddings", "hidden_activation",
+            "hidden_size",
+            "intermediate_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "head_dim",
+            "vocab_size",
+            "rms_norm_eps",
+            "post_norm_eps",
+            "qk_scale_factor",
+            "output_multiplier",
+            "final_logit_softcapping",
+            "sliding_window",
+            "layer_types",
+            "layer_rope_theta",
+            "max_position_embeddings",
+            "hidden_activation",
         )
         missing = [name for name in required if getattr(self, name, None) is None]
         if missing:
@@ -63,7 +75,9 @@ class MuseGlimmerTextConfig(PretrainedConfig):
         if set(self.layer_types) - {FULL_ATTENTION, SLIDING_ATTENTION}:
             raise ValueError("Muse Glimmer attends over full or sliding windows")
         for layer_id, layer_type in enumerate(self.layer_types):
-            if (self.layer_rope_theta[layer_id] == 0.0) != (layer_type == FULL_ATTENTION):
+            if (self.layer_rope_theta[layer_id] == 0.0) != (
+                layer_type == FULL_ATTENTION
+            ):
                 raise ValueError(
                     f"layer {layer_id} is {layer_type} but carries RoPE base "
                     f"{self.layer_rope_theta[layer_id]}"
