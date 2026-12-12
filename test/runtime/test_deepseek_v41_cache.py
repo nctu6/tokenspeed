@@ -1411,6 +1411,48 @@ def test_workspace_reserves_full_paged_decode_scores(chunk, overlap_depth):
     assert recipe.workspace_bytes() >= 2 * score_bytes
 
 
+def test_paged_index_scores_are_one_bf16_matrix_off_hopper():
+    rows, columns = 4608, 1 << 20
+    assert dsv41.paged_index_score_bytes(68, rows, columns) == rows * columns * 2
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform().is_hopper,
+    reason="needs a Hopper GPU with DeepGEMM",
+)
+def test_hopper_decode_scores_are_one_tile_at_512_slots_of_1m_context():
+    """512 slots x 1M context must not reserve the whole batch's score matrix.
+
+    The decode batch holds 512 * 9 rows over a 1M-token table; its BF16 logits
+    alone are 9.7 GB, and the workspace reserved three of them before the
+    scorer's tiling was priced.
+    """
+    max_bs, verify_width, context = 512, 9, 1 << 20
+    recipe = _recipe("cuda")
+    config = recipe.attn_config
+    spec = config.component(DeepseekV41Config)
+    recipe.attn_config = replace(
+        config,
+        context_len=context,
+        max_bs=max_bs,
+        max_resident_requests=max_bs,
+        speculative_num_draft_tokens=verify_width,
+        components=(replace(spec, max_query_tokens=8192),),
+    )
+    recipe.decode_input_tokens = verify_width
+    recipe.overlap_schedule_depth = 1
+    columns = v41_table_widths(context, 2 * verify_width)[R1] * 64
+    whole_batch = max_bs * verify_width * columns * 2
+    tile = dsv41.paged_index_score_bytes(
+        spec.row_layout().index_row_bytes, max_bs * verify_width, columns
+    )
+    assert tile <= 128 << 20 < whole_batch
+    assert recipe.workspace_bytes() < whole_batch
+    # The capacity search the scheduler runs still admits a token.
+    layout = _layout(recipe)
+    assert recipe.parents_needed(layout, 1) >= max_bs
+
+
 def test_workspace_reserves_windowless_paged_prefill_scores():
     recipe = _recipe("cpu")
     context = 1 << 20

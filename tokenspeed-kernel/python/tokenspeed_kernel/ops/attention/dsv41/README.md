@@ -94,6 +94,9 @@ Reindex tile follows the candidate pool (at most 2048 blocks, 16384 columns),
 not the page table's history capacity, so a decode graph whose table spans the
 configured context scores its whole Reindex verify batch in one launch
 instead of one per 32 queries, and its full-history passes in 128-query tiles.
+`paged_index_score_bytes` reports that one tile's logits bytes to the cache
+recipe, which reserves scratch from it; off Hopper a paged call holds the
+whole `[rows, capacity]` BF16 matrix and the function reports that.
 
 # DeepSeek V4.1 16-head sparse decode (SM90)
 `dsv41_selected_attention_h16` (`deep_gemm_h16.py`, `dsv41.selected_attention_h16`)

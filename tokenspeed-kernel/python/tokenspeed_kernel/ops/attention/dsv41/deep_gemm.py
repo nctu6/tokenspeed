@@ -1253,6 +1253,26 @@ def hopper_index_tile(
     return min(query_chunk_size, max(1, budget // (max(1, width) * 4)))
 
 
+def hopper_paged_score_bytes(rows: int, columns: int) -> int | None:
+    """FP32 logits bytes one Hopper paged ``index_topk`` call holds at once.
+
+    The call scores ``rows`` query rows against ``columns`` key columns in
+    tiles (``hopper_index_tile``), so its logits never exceed the tile budget
+    however many rows the batch has or how long its table is.
+
+    Args:
+        rows: Query rows scored by the call (a decode batch's verify rows).
+        columns: Key columns of the page table (capacity).
+
+    Returns:
+        The tile's logits bytes, or None where Hopper's scorer does not run.
+    """
+    if not (platform.is_hopper and has_optional_package("deep_gemm")):
+        return None
+    tile = hopper_index_tile(rows, columns, dense=False, pool_columns=None)
+    return tile * max(1, columns) * 4
+
+
 @_register_sm120(
     "dsv41_index_topk",
     "deep_gemm_sm120_dsv41_index_topk",

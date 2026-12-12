@@ -95,6 +95,7 @@ __all__ = [
     "prepare_index_topk",
     "new_index_metadata",
     "index_logit_rows",
+    "paged_index_score_bytes",
     "index_select_all",
     "local_index_supported",
     "index_candidates",
@@ -787,6 +788,33 @@ def prefill_paged_index_columns(index_row_bytes: int) -> int:
     )
 
     return hopper_paged_prefill_columns()
+
+
+def paged_index_score_bytes(index_row_bytes: int, rows: int, columns: int) -> int:
+    """Return the logits bytes one paged ``index_topk`` call holds at once.
+
+    Hopper scores a batch in fixed-budget tiles, so its scratch does not grow
+    with the batch or the table width. Every other platform scores all rows in
+    one BF16 matrix.
+
+    Args:
+        index_row_bytes: Index-cache row size; 132 denotes FP8 ``index_v4`` rows.
+        rows: Query rows of the call (decode rows including verify width).
+        columns: Key columns of the page table (capacity).
+
+    Returns:
+        Bytes of the live logits matrix (cleaned copy and selection scratch
+        excluded).
+    """
+    if index_row_bytes == 132 and torch.cuda.is_available():
+        from tokenspeed_kernel.ops.attention.dsv41.deep_gemm import (
+            hopper_paged_score_bytes,
+        )
+
+        tiled = hopper_paged_score_bytes(rows, columns)
+        if tiled is not None:
+            return tiled
+    return rows * columns * 2
 
 
 def index_topk(

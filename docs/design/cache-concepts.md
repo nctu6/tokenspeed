@@ -1996,6 +1996,13 @@ on the largest required working set, not the smallest memory-derived limit;
 zero-budget geometry probes keep their existing demand-sized behavior. Final
 rebind repeats resident sizing under the graph-adjusted budget.
 
+A recipe's `workspace_bytes` prices the peak a forward actually holds, never
+max_bs x max_model_len of scratch the kernels do not allocate. A scorer that
+tiles its work reports the tile (V4.1 decode index scores on Hopper:
+`dsv41.paged_index_score_bytes`, at most 128 MiB, where the whole
+512-request batch over a 1M-token table would be 9 GiB). Every byte reserved
+here is a byte the KV pool loses.
+
 Backends report recipe-reserved workspace through `fixed_workspace_bytes()`.
 Stateless leaves report zero. Composites sum their children and any owned allocations.
 

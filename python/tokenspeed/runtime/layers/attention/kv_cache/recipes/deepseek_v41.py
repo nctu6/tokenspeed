@@ -314,6 +314,7 @@ class DeepseekV41Recipe(CacheRecipe):
         """
         from tokenspeed_kernel.ops.attention.dsv41 import (
             index_logit_rows,
+            paged_index_score_bytes,
             prefill_indexer_batching_supported,
         )
 
@@ -398,18 +399,24 @@ class DeepseekV41Recipe(CacheRecipe):
             if has_reindex
             else 0
         )
-        # Paged scoring produces [rows, capacity] BF16 logits and the cleaned
-        # copy beside them, whatever the caller's tile is; a window-less prefill
+        # Paged scoring produces [rows, capacity] logits and the cleaned copy
+        # beside them, whatever the caller's tile is; a window-less prefill
         # takes that path with the 256-row prefill tile and decode scores its
-        # whole batch. One such buffer at a 1M-token context is 512 MiB. Hopper
-        # tiles FP32 logits within 128 MiB for broadcast prefill and 32 MiB for
-        # paged rows. `3 *` below covers the logits, the cleaned copy and the
-        # selection scratch.
+        # whole batch. Hopper scores in fixed-budget tiles, so a decode batch
+        # holds one tile (paged_index_score_bytes), not rows x capacity: at 512
+        # requests of a 1M-token context the whole batch is 9.7 GB of BF16.
+        # `3 *` below covers the logits, the cleaned copy and the selection
+        # scratch.
         paged_scores = max(
             (min(128 << 20, min(queries, 1024) * score_columns * 4) if prefills else 0),
             min(queries, 256) * score_columns * 2 if prefills else 0,
-            min(32 << 20, decode_rows * decode_columns * 4) if decodes else 0,
-            decode_rows * decode_columns * 2 if decodes else 0,
+            (
+                paged_index_score_bytes(
+                    rows.index_row_bytes, decode_rows, decode_columns
+                )
+                if decodes
+                else 0
+            ),
         )
         block_k = max(32, 1 << (min(2048, max(1, score_columns // 8)) - 1).bit_length())
         # Sixteen portable partitions plus bounded TopK merge temporaries.
