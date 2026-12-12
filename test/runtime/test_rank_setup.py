@@ -263,7 +263,7 @@ def test_server_args_refuse_a_prefill_decode_interval_it_cannot_honor(flags, err
         (["--prefill-decode-interval", "64"], None, 64),
         (
             ["--prefill-attempt-interval", "4", "--prefill-any-attempt-interval", "64"],
-            (4, 64, False, None, None),
+            (4, 64, False, None, None, None),
             0,
         ),
         (
@@ -274,7 +274,7 @@ def test_server_args_refuse_a_prefill_decode_interval_it_cannot_honor(flags, err
                 "64",
                 "--prefill-single-round",
             ],
-            (4, 64, True, None, None),
+            (4, 64, True, None, None, None),
             0,
         ),
         (
@@ -287,7 +287,7 @@ def test_server_args_refuse_a_prefill_decode_interval_it_cannot_honor(flags, err
                 "--prefill-open-backlog-tokens",
                 "8192",
             ],
-            (3, 6, True, 8192, None),
+            (3, 6, True, 8192, None, None),
             0,
         ),
         (
@@ -302,7 +302,24 @@ def test_server_args_refuse_a_prefill_decode_interval_it_cannot_honor(flags, err
                 "--prefill-gate-min-decode-requests",
                 "32",
             ],
-            (2, 4, True, 4096, 32),
+            (2, 4, True, 4096, 32, None),
+            0,
+        ),
+        (
+            [
+                "--prefill-attempt-interval",
+                "2",
+                "--prefill-any-attempt-interval",
+                "4",
+                "--prefill-single-round",
+                "--prefill-open-backlog-tokens",
+                "4096",
+                "--prefill-gate-min-decode-requests",
+                "32",
+                "--prefill-backlog-decode-rounds",
+                "3",
+            ],
+            (2, 4, True, 4096, 32, 3),
             0,
         ),
     ],
@@ -377,6 +394,44 @@ def test_prefill_open_backlog_tokens_must_be_positive():
                 "0",
             ]
         )
+
+
+@pytest.mark.parametrize(
+    "flags,message",
+    [
+        (
+            ["--prefill-backlog-decode-rounds", "2"],
+            "--prefill-backlog-decode-rounds requires --prefill-attempt-interval",
+        ),
+        (
+            [
+                "--prefill-attempt-interval",
+                "2",
+                "--prefill-any-attempt-interval",
+                "4",
+                "--prefill-backlog-decode-rounds",
+                "2",
+            ],
+            "--prefill-backlog-decode-rounds requires --prefill-open-backlog-tokens",
+        ),
+        (
+            [
+                "--prefill-attempt-interval",
+                "2",
+                "--prefill-any-attempt-interval",
+                "4",
+                "--prefill-open-backlog-tokens",
+                "4096",
+                "--prefill-backlog-decode-rounds",
+                "0",
+            ],
+            "--prefill-backlog-decode-rounds must be >= 1",
+        ),
+    ],
+)
+def test_prefill_backlog_decode_rounds_needs_the_backlog_bypass(flags, message):
+    with pytest.raises(ValueError, match=message):
+        prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
 
 
 def test_prefill_gate_min_decode_requests_requires_the_gate():

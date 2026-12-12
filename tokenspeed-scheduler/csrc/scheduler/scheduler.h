@@ -145,6 +145,10 @@ public:
         // (their cache hits are not known before admission) and the
         // unscheduled rest of resident chunks. Not limited by the watermark.
         std::int64_t backlog_tokens;
+        // The part of backlog_tokens that belongs to resident chunks: prompts
+        // whose first chunk has run and whose rest waits for later rounds.
+        // A large value means a long prompt is draining chunk by chunk.
+        std::int64_t resident_backlog_tokens;
         // Requests this rank would decode: first decodes and decoding
         // requests. The control plane keeps the gate open while every rank
         // has few of them, since a prefill round then stalls few requests.

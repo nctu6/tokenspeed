@@ -2313,6 +2313,7 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
                         single_round,
                         open_backlog_tokens: None,
                         min_decode_requests: None,
+                        backlog_decode_rounds: None,
                     }),
                     ..Setup::default()
                 },
@@ -2348,6 +2349,7 @@ async fn a_small_decode_batch_does_not_wait_for_a_prefill_window() {
                     single_round: true,
                     open_backlog_tokens: None,
                     min_decode_requests,
+                    backlog_decode_rounds: None,
                 }),
                 ..Setup::default()
             },
@@ -2370,6 +2372,55 @@ async fn a_small_decode_batch_does_not_wait_for_a_prefill_window() {
             .unwrap();
         let first = tokio::time::timeout(Duration::from_millis(1500), late.next()).await;
         assert_eq!(first.is_ok(), admitted, "floor {min_decode_requests:?}");
+    }
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_prompt_yields_decode_rounds_between_its_chunks_when_asked() {
+    // The windows are effectively never reached (one round per 10^9) and a
+    // waiting prompt opens the backlog bypass. A 300-token prompt arriving
+    // beside a decoding request runs its first 256-token chunk, and drains the
+    // other 44 tokens (a resident chunk above the 32-token threshold) only if
+    // the bypass is not told to hand the GPU back to the decode for the next
+    // rounds.
+    for (backlog_decode_rounds, admitted) in [(Some(1_000_000_000), false), (None, true)] {
+        let engine = start_ranks_with(
+            Layout::Single,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                prefill_delay: Some(PrefillDelay {
+                    attempt_interval: 1_000_000_000,
+                    any_interval: 1_000_000_000,
+                    single_round: true,
+                    open_backlog_tokens: Some(32),
+                    min_decode_requests: None,
+                    backlog_decode_rounds,
+                }),
+                ..Setup::default()
+            },
+        )
+        .await;
+        let mut running = engine
+            .client
+            .generate(request("running", 3, budget(100_000)))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(10), running.next())
+            .await
+            .unwrap();
+        assert!(first.unwrap().is_ok());
+        // `running` is not polled again, so its decode stays resident.
+        let mut late = engine
+            .client
+            .generate(request("late", 300, budget(2)))
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_millis(1500), late.next()).await;
+        assert_eq!(
+            first.is_ok(),
+            admitted,
+            "decode rounds {backlog_decode_rounds:?}"
+        );
     }
 }
 

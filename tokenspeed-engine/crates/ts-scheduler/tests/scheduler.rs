@@ -184,6 +184,12 @@ fn delayed_prefill_drains_its_reservation_and_holds_new_admissions() {
             i64::from(52 - prefix) + 2,
             "prefix {prefix}"
         );
+        // Only a prompt whose first chunk has run is a resident chunk.
+        assert_eq!(
+            probe.resident_backlog_tokens,
+            if prefix == 0 { 0 } else { i64::from(52 - prefix) },
+            "prefix {prefix}"
+        );
         let plan = scheduler.next_execution_plan(probe.wants_prefill, true);
         let batches = plan.forward_batches();
         assert_eq!(batches.len(), 1);

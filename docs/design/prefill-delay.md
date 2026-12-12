@@ -53,6 +53,19 @@ prefill, whatever `rounds` says. A burst or a long prompt then drains at full
 chunk size, as it does without a gate, and only a backlog below `N`, a trickle
 of small arrivals, waits for the windows. It needs both intervals.
 
+`--prefill-backlog-decode-rounds K` bounds the backlog bypass: while it is
+open, some rank decodes and some rank's resident chunks hold at least
+`N` tokens (`PrefillGateProbe::resident_backlog_tokens`: a long prompt whose
+first chunk has run and whose rest is still waiting), every prefill round is
+followed by `K` decode-only rounds (`rounds_since_prefill < K` closes the
+gate). Without it a long cold prompt (a hundred thousand tokens is a dozen
+8192-token chunks) keeps every decoding request off the GPU until it has
+drained. A chunk still runs at full size; only the number of chunks per decode
+step changes, so the cost is TTFT of the long prompt and the benefit is the
+decoding requests' inter-token latency. A queue of short prompts does not
+trigger it: each finishes in one chunk, and holding them back would only add to
+their TTFT (a 512-prompt burst drained 50 % slower with `K = 3` and a rule on
+the whole backlog). It needs `--prefill-open-backlog-tokens`.
 `--prefill-gate-min-decode-requests N` adds a second bypass: while every
 rank decodes fewer than `N` requests (`PrefillGateProbe::decode_requests`: first
 decodes and decoding requests, gathered with the other probe fields), the gate

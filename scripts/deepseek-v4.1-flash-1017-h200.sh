@@ -89,6 +89,9 @@
 #                        greedy.
 #   SHORT_PREFILL_FIRST  (1) 0 keeps prompt admission in arrival order.
 #   PREFILL_GATE         (1) 0 plans prefill on every round.
+#   PREFILL_BACKLOG_DECODE_ROUNDS (0) K > 0 adds --prefill-backlog-decode-rounds K:
+#                        while a backlog bypasses the gate, every prefill round is
+#                        followed by K decode-only rounds. Needs PREFILL_GATE=1.
 #   DECODE_ATTN_KERNEL   (h16) h16 runs DeepGEMM's SM90 16-head sparse decode
 #                        kernel on the unpadded 16 local heads of each TP rank
 #                        (FlashMLA pads them to 64 and does 4x the MMA work; at
@@ -163,6 +166,7 @@ ADAPTIVE_DSPARK="${ADAPTIVE_DSPARK:-1}"
 DSPARK_DRAFT_SAMPLING="${DSPARK_DRAFT_SAMPLING:-block}"
 SHORT_PREFILL_FIRST="${SHORT_PREFILL_FIRST:-1}"
 PREFILL_GATE="${PREFILL_GATE:-1}"
+PREFILL_BACKLOG_DECODE_ROUNDS="${PREFILL_BACKLOG_DECODE_ROUNDS:-0}"
 DECODE_ATTN_EXCHANGE_MIN_TOKENS="${DECODE_ATTN_EXCHANGE_MIN_TOKENS:-0}"
 DECODE_ATTN_KERNEL="${DECODE_ATTN_KERNEL:-h16}"
 PREFILL_ATTN_KERNEL="${PREFILL_ATTN_KERNEL:-h16}"
@@ -206,6 +210,14 @@ for _flag in ENABLE_DSPARK ADAPTIVE_DSPARK SHORT_PREFILL_FIRST PREFILL_GATE ENAB
         exit 1
     fi
 done
+if [[ ! "$PREFILL_BACKLOG_DECODE_ROUNDS" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: PREFILL_BACKLOG_DECODE_ROUNDS must be a non-negative integer." >&2
+    exit 1
+fi
+if [[ "$PREFILL_BACKLOG_DECODE_ROUNDS" != "0" && "$PREFILL_GATE" != "1" ]]; then
+    echo "ERROR: PREFILL_BACKLOG_DECODE_ROUNDS needs PREFILL_GATE=1." >&2
+    exit 1
+fi
 if [[ ! "$DECODE_ATTN_EXCHANGE_MIN_TOKENS" =~ ^[0-9]+$ ]]; then
     echo "ERROR: DECODE_ATTN_EXCHANGE_MIN_TOKENS must be a non-negative integer." >&2
     exit 1
@@ -335,6 +347,9 @@ if [[ "$PREFILL_GATE" == "1" ]]; then
     cmd+=(--prefill-attempt-interval 2 --prefill-any-attempt-interval 4
         --prefill-single-round --prefill-open-backlog-tokens 4096
         --prefill-gate-min-decode-requests 48)
+    if [[ "$PREFILL_BACKLOG_DECODE_ROUNDS" != "0" ]]; then
+        cmd+=(--prefill-backlog-decode-rounds "$PREFILL_BACKLOG_DECODE_ROUNDS")
+    fi
 fi
 if [[ -n "$GPU_MEMORY_UTILIZATION" ]]; then
     cmd+=(--gpu-memory-utilization "$GPU_MEMORY_UTILIZATION")

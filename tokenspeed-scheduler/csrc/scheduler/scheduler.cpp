@@ -648,7 +648,11 @@ std::vector<std::int64_t> Scheduler::AdmissionCapacityCurve(std::int32_t token_s
 }
 
 Scheduler::PrefillGateProbe Scheduler::ProbePrefillGate() const {
-    PrefillGateProbe probe{.wants_prefill = false, .has_decode_work = false, .backlog_tokens = 0, .decode_requests = 0};
+    PrefillGateProbe probe{.wants_prefill = false,
+                           .has_decode_work = false,
+                           .backlog_tokens = 0,
+                           .resident_backlog_tokens = 0,
+                           .decode_requests = 0};
     if (config_.role != Role::kFused) {
         // Only the fused role has both kinds of work to choose between: a P
         // node is all prefill and a D node's prompts are its peer's.
@@ -662,6 +666,7 @@ Scheduler::PrefillGateProbe Scheduler::ProbePrefillGate() const {
         if (request->Is<fsm::Prefilling>()) {
             resident_prefill = true;
             probe.backlog_tokens += request->UnscheduledPrefillSize();
+            probe.resident_backlog_tokens += request->UnscheduledPrefillSize();
         } else if (request->IsAnyOf<fsm::Submitted, fsm::Prefetching>()) {
             pending_prefill = true;
             probe.backlog_tokens += request->PrefillSize();

@@ -133,6 +133,7 @@ TEST_F(PrefillGateSuite, ClosedGateHoldsAResidentChunkToo) {
 
 TEST_F(PrefillGateSuite, ProbeCountsTheTokensStillWaitingForPrefill) {
     EXPECT_EQ(scheduler_->ProbePrefillGate().backlog_tokens, 0);
+    EXPECT_EQ(scheduler_->ProbePrefillGate().resident_backlog_tokens, 0);
     // A queued prompt counts in full.
     Submit(MakeRequestSpec("long", /*num_pages=*/6, /*start=*/1));
     const std::int64_t queued = scheduler_->ProbePrefillGate().backlog_tokens;
@@ -140,9 +141,12 @@ TEST_F(PrefillGateSuite, ProbeCountsTheTokensStillWaitingForPrefill) {
     // Its first chunk takes the token budget (8); the rest stays a backlog.
     Plan(true);
     EXPECT_EQ(scheduler_->ProbePrefillGate().backlog_tokens, queued - 8);
-    // Another queued prompt adds its own tokens on top.
+    // Only the part held by a resident chunk is the resident backlog.
+    EXPECT_EQ(scheduler_->ProbePrefillGate().resident_backlog_tokens, queued - 8);
+    // Another queued prompt adds its own tokens on top, but it is not resident.
     Submit(MakeRequestSpec("next", /*num_pages=*/2, /*start=*/100));
     EXPECT_GT(scheduler_->ProbePrefillGate().backlog_tokens, queued - 8);
+    EXPECT_EQ(scheduler_->ProbePrefillGate().resident_backlog_tokens, queued - 8);
 }
 TEST_F(PrefillGateSuite, ProbeCountsTheRequestsItWouldDecode) {
     EXPECT_EQ(scheduler_->ProbePrefillGate().decode_requests, 0);
