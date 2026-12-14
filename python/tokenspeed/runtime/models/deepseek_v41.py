@@ -70,7 +70,7 @@ import logging
 import os
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import copy
 from dataclasses import dataclass, replace
 from weakref import WeakValueDictionary
@@ -2933,14 +2933,23 @@ class DeepseekV41Model(nn.Module):
         # Decode builds the index sources' geometry on the auxiliary stream,
         # off the index layers' chains, and joins the builds at the end.
         geometry_builds = [] if ctx.forward_mode.is_decode() else None
+        after_embedding = None
         if geometry_builds is not None:
-            geometry_builds.append(
-                self._index_geometry_branch(
-                    lambda: backend.prepare_decode_index_geometry(
-                        ctx.forward_mode, index_heads=self.config.index_n_heads
+            # Forked behind the embedding, not at the forward's start: in a
+            # decode graph a branch forked before the first captured node is a
+            # root of the graph, and on H200 such a root waits for the eager
+            # step prep about 360 us late in half the replays (round 33,
+            # tmp/r33_seg4.py), stalling layer 1 that reads the selection
+            # tables. A branch behind a captured node starts on time.
+            def after_embedding():
+                geometry_builds.append(
+                    self._index_geometry_branch(
+                        lambda: backend.prepare_decode_index_geometry(
+                            ctx.forward_mode, index_heads=self.config.index_n_heads
+                        )
                     )
                 )
-            )
+
         state = self.encoder_forward(
             input_ids,
             positions,
@@ -2950,6 +2959,7 @@ class DeepseekV41Model(nn.Module):
             engram_hash_ids=engram_hash_ids,
             engram_token_mask=engram_token_mask,
             image_mask=image_mask,
+            after_embedding=after_embedding,
         )
         state = self.narrowing_forward(state, ctx)
         if geometry_builds is not None:
@@ -3051,8 +3061,15 @@ class DeepseekV41Model(nn.Module):
         engram_hash_ids: torch.Tensor | None,
         engram_token_mask: torch.Tensor | None,
         image_mask: torch.Tensor | None,
+        after_embedding: Callable[[], None] | None,
     ) -> V41RowState:
-        """Embed and run the layers below the candidate source, one row per token."""
+        """Embed and run the layers below the candidate source, one row per token.
+
+        ``after_embedding`` runs once the HC residual stream is initialized,
+        before layer 0: work it forks then follows a node of the forward on
+        the current stream (``forward`` forks the decode index geometry
+        there). None runs nothing.
+        """
         ctx.attn_backend.begin_indexer_stage()
         if pp_inbound is not None:
             raise NotImplementedError("V4.1 baseline does not accept pipeline state")
@@ -3095,6 +3112,8 @@ class DeepseekV41Model(nn.Module):
             h = h.unsqueeze(1).repeat(1, self.config.hc_mult, 1)
             pre_mix = torch.zeros(h.shape[:2], dtype=torch.float32, device=h.device)
             pre_mix[:, 0] = 1
+        if after_embedding is not None:
+            after_embedding()
         state = V41RowState(
             h, pre_mix, positions, image_mask, hashes, engram_token_mask, []
         )

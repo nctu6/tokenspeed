@@ -298,7 +298,13 @@ class NarrowingPrefillModel(Protocol):
     max_decoder_rows_per_request: int
 
     def encoder_forward(
-        self, input_ids: torch.Tensor, positions: torch.Tensor, ctx, **model_kwargs
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        ctx,
+        *,
+        after_embedding: Callable[[], None] | None,
+        **model_kwargs,
     ) -> NarrowedRowState: ...
 
     def narrowing_forward(self, state: NarrowedRowState, ctx) -> NarrowedRowState: ...
@@ -1127,7 +1133,7 @@ class PrefillGraph:
         :meth:`_run_inner` for the padding contract it inherits)."""
         input_ids, positions, model_kwargs = self._inner_inputs(num_tokens)
         return self._narrowing.encoder_forward(
-            input_ids, positions, self._ctx, **model_kwargs
+            input_ids, positions, self._ctx, after_embedding=None, **model_kwargs
         )
 
     def _run_inner(self, num_tokens: int):

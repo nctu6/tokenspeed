@@ -1214,7 +1214,10 @@ class TestNarrowingPrefillGraphTest:
         class Model:
             max_decoder_rows_per_request = 128
 
-            def encoder_forward(self, input_ids, positions, ctx, **model_kwargs):
+            def encoder_forward(
+                self, input_ids, positions, ctx, *, after_embedding, **model_kwargs
+            ):
+                assert after_embedding is None
                 return State(input_ids.shape[0])
 
             def narrowing_forward(self, state, ctx):

@@ -893,6 +893,16 @@ that never replay concurrently may share those storage slots across token bucket
 Tensor inputs keep their weak storage aliases and context arguments are rebound
 to the live forward context, independently of the output structure.
 
+### Side-stream branches fork behind a captured node
+
+A forward captured into a decode graph forks auxiliary-stream work only after
+it has captured a node on its own stream. A branch forked before the first
+node becomes a root of the graph, and the replay's dependency on the eager
+step prep, queued ahead of it on the launch stream, reaches such a root late:
+on H200 about 360 us late in half the replays (round 33 measurement), which
+stalls the first consumer of the branch. The V4.1 forward forks its decode
+index-geometry build behind the embedding (`encoder_forward(after_embedding=)`).
+
 ### One output layout per forward
 
 Every ForwardContext and grammar completion carries a required, immutable

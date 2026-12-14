@@ -1998,7 +1998,7 @@ def test_cross_layer_chain_preserves_engram_taps_and_stage_handoffs(
     monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", shifted)
     mixes = Mock(wraps=v41.v41_hc_mixes)
     monkeypatch.setattr(v41, "v41_hc_mixes", mixes)
-    encoded = model.encoder_forward(*args, **kwargs)
+    encoded = model.encoder_forward(*args, **kwargs, after_embedding=None)
     narrowed = model.narrowing_forward(encoded, ctx)
     # The fixed graph input remains compatible; no optional coefficient cache
     # leaks through an encoder/narrowing/decoder handoff.
@@ -2205,8 +2205,9 @@ def test_index_source_decode_writes_swa_rows_inside_its_fork(layer_id):
 
 @pytest.mark.parametrize("mode", [ForwardMode.EXTEND, ForwardMode.DECODE])
 def test_decode_forward_builds_index_geometry_ahead_of_its_layers(monkeypatch, mode):
-    """A decode forward builds the Full sources' geometry before its first
-    layer and the Reindex sources' right after the candidate source; a
+    """A decode forward builds the Full sources' geometry behind the embedding,
+    before its first layer, and the Reindex sources' right after the
+    candidate source; a
     backend that builds nothing ahead yields the same outputs."""
     monkeypatch.setattr(v41, "DeepseekV41MoE", _DenseFFN)
     monkeypatch.setattr(v41, "try_mhc_shifted_post_pre_norm", lambda *args: None)
@@ -2228,11 +2229,17 @@ def test_decode_forward_builds_index_geometry_ahead_of_its_layers(monkeypatch, m
             return None
 
         def prepare_decode_index_geometry(self, forward_mode, *, index_heads):
-            # Layers whose attention ran before the build.
-            self.builds.append(("full", len(self.calls), forward_mode, index_heads))
+            # Layers whose attention ran before the build, and embeddings:
+            # a decode graph's build must fork behind a captured node, never
+            # as a root of the graph.
+            self.builds.append(
+                ("full", len(self.calls), len(embedded), forward_mode, index_heads)
+            )
 
         def prepare_reindex_index_geometry(self, forward_mode, *, index_heads):
-            self.builds.append(("reindex", len(self.calls), forward_mode, index_heads))
+            self.builds.append(
+                ("reindex", len(self.calls), len(embedded), forward_mode, index_heads)
+            )
 
     class PlainBackend(Backend):
         def prepare_decode_index_geometry(self, forward_mode, *, index_heads):
@@ -2241,7 +2248,13 @@ def test_decode_forward_builds_index_geometry_ahead_of_its_layers(monkeypatch, m
         def prepare_reindex_index_geometry(self, forward_mode, *, index_heads):
             pass
 
+    embedded = []
+    model.embed_tokens.register_forward_hook(
+        lambda module, args, output: embedded.append(output)
+    )
+
     def run(backend_type):
+        embedded.clear()
         backend = backend_type(positions, torch.zeros_like(positions))
         hidden, _ = model(
             torch.tensor([0, 3, 4, 6, 3, 4]),
@@ -2260,7 +2273,7 @@ def test_decode_forward_builds_index_geometry_ahead_of_its_layers(monkeypatch, m
     assert not plain.builds
     heads = config.index_n_heads
     assert early.builds == (
-        [("full", 0, mode, heads), ("reindex", 21, mode, heads)]
+        [("full", 0, 1, mode, heads), ("reindex", 21, 1, mode, heads)]
         if mode.is_decode()
         else []
     )
@@ -2539,6 +2552,7 @@ def test_staged_forward_pads_like_the_prefill_graph(monkeypatch):
         engram_hash_ids=model.engram_hash(ids, previous, mask),
         engram_token_mask=mask,
         image_mask=None,
+        after_embedding=None,
     )
     # The layer-19 tap is taken below the candidate source, on every row.
     assert stage_refresh.call_count == 1
@@ -2633,6 +2647,7 @@ def test_staged_forward_pads_like_the_prefill_graph(monkeypatch):
         engram_hash_ids=None,
         engram_token_mask=None,
         image_mask=None,
+        after_embedding=None,
     )
     assert stack.narrowing_forward(state, ctx) is state
     hidden, captured = stack.decoder_forward(state, ctx)
@@ -3620,6 +3635,7 @@ def _assert_split_prefill_graph_matches_eager(adapter, backend, tables):
             engram_hash_ids=hashes_buf,
             engram_token_mask=mask_buf,
             image_mask=None,
+            after_embedding=None,
         )
 
     # Encoder capture: one completing request over the whole bucket.
@@ -3667,6 +3683,7 @@ def _assert_split_prefill_graph_matches_eager(adapter, backend, tables):
             engram_hash_ids=hashes_buf[:decoder_bucket],
             engram_token_mask=mask_buf[:decoder_bucket],
             image_mask=None,
+            after_embedding=None,
         )
 
         def rearm():
