@@ -389,6 +389,22 @@ def test_index_topk_matches_on_empty_inputs():
     _run_both(q, w, cache, table[:1].expand(4, -1), visible, empty_pool, 512, 0, 1024)
 
 
+def _bytewise_gather(cache, slots):
+    """Independent reference: copy each slot's bytes out of its page-planar page."""
+    pages = impl._index_pages(cache).cpu()
+    n = slots.numel()
+    values = torch.zeros(n, 128, dtype=torch.uint8)
+    scales = torch.zeros(n, 4, dtype=torch.uint8)
+    for i, slot in enumerate(slots.tolist()):
+        if 0 <= slot < cache.shape[0] * 64:
+            page, row = divmod(slot, 64)
+            values[i] = pages[page, row * 128 : (row + 1) * 128]
+            scales[i] = pages[page, 64 * 128 + row * 4 : 64 * 128 + (row + 1) * 4]
+    return values.to(DEVICE).view(torch.float8_e4m3fn), (
+        scales.contiguous().view(torch.float32).reshape(n).to(DEVICE)
+    )
+
+
 @pytest.mark.parametrize("width", [1, 3, 17, 80])
 def test_gather_index_fp8_matches_advanced_indexing(width):
     pages = 40
@@ -404,10 +420,9 @@ def test_gather_index_fp8_matches_advanced_indexing(width):
         generator=generator,
     )[:1, ::2]  # fmt: skip
     capacity = width * 64
-    values, scales = kernels.gather_index_fp8(cache, table[0], capacity)
-    want_values, want_scales = _reference_gather(
-        cache, _reference_slots(table, capacity, pages)
-    )
+    slots = _reference_slots(table, capacity, pages)
+    values, scales = impl._gather_index_fp8(cache, slots)
+    want_values, want_scales = _bytewise_gather(cache, slots)
     assert values.dtype == torch.float8_e4m3fn and scales.dtype == torch.float32
     assert torch.equal(values.view(torch.uint8), want_values.view(torch.uint8))
     assert torch.equal(scales.view(torch.int32), want_scales.view(torch.int32))
@@ -415,21 +430,21 @@ def test_gather_index_fp8_matches_advanced_indexing(width):
 
 def test_fused_length_outputs():
     lengths = torch.tensor([-4, 0, 1, 63, 64, 900], dtype=torch.int64, device=DEVICE)
-    widths, visible = kernels.pool_lengths(lengths, 640, 1024)
-    assert widths.tolist() == [1024] * 6
-    assert visible.tolist() == [0, 0, 1, 63, 64, 640]
     table = torch.tensor([[0, -1, 9, 3]] * 6, dtype=torch.int32, device=DEVICE)
-    context = torch.empty(6, dtype=torch.int32, device=DEVICE)
-    safe, clamped = kernels.safe_metadata(table, lengths, 4, 256, 64, context=context)
+    safe, clamped = kernels.safe_metadata(table, lengths, 4, 256, 64)
     assert safe.tolist() == [[0, 0, 0, 3]] * 6
     assert clamped.tolist() == [0, 0, 1, 63, 64, 256]
-    assert context.tolist() == [1, 1, 1, 63, 64, 256]
+    starts, ends = kernels.dense_ranges(lengths, 640)
+    assert starts.tolist() == [0] * 6
+    assert ends.tolist() == [0, 0, 1, 63, 64, 640]
     logits = torch.randn(6, 40, device=DEVICE)
     cands = torch.tensor([[0, -1, 4]] * 6, dtype=torch.int32, device=DEVICE)
-    ends = torch.full((6,), -1, dtype=torch.int32, device=DEVICE)
-    scores = kernels.candidate_scores(logits, cands, ends)
-    assert torch.equal(scores, kernels.candidate_scores(logits, cands))
-    assert ends.tolist() == [24] * 6
+    scores = kernels.candidate_scores(logits, cands)
+    assert scores.shape == (6, 24)
+    assert torch.equal(scores[:, :8], logits[:, :8])
+    assert torch.isneginf(scores[:, 8:16]).all()
+    # Block 4 starts at row 32: rows 32..39 are live.
+    assert torch.equal(scores[:, 16:], logits[:, 32:40])
 
 
 def test_fused_glue_kernels_do_not_recompile_per_batch():
@@ -439,23 +454,19 @@ def test_fused_glue_kernels_do_not_recompile_per_batch():
         cache = torch.zeros((pages, 2, 64, 132), dtype=torch.uint8, device=DEVICE)
         cache = cache[:, 1] if pad else cache[:, 0]
         table = torch.arange(width * stride, dtype=torch.int32, device=DEVICE)
-        kernels.gather_index_fp8(cache, table[::stride] % pages, width * 64)
+        impl._gather_index_fp8(cache, table[::stride].to(torch.int64) % pages * 64)
         lengths = torch.arange(n + pad, dtype=torch.int32, device=DEVICE)[pad:]
-        kernels.pool_lengths(lengths, width * 64, width * 8 + pad)
         rows = torch.randint(0, pages, (n, width * stride), device=DEVICE)
-        context = torch.empty(n, dtype=torch.int32, device=DEVICE)
-        kernels.safe_metadata(
-            rows[:, ::stride], lengths, pages, width * 64, 64, context
-        )
+        kernels.safe_metadata(rows[:, ::stride], lengths, pages, width * 64, 64)
+        kernels.dense_ranges(lengths, width * 64)
         logits = torch.randn(n, width * 64 + pad, device=DEVICE)[:, pad:]
         cands = torch.randint(-1, width * 8, (n, width + pad), device=DEVICE)
-        kernels.candidate_scores(logits, cands[:, pad:].to(torch.int32), context)
+        kernels.candidate_scores(logits, cands[:, pad:].to(torch.int32))
 
     run(16, 16, 32, 1, 0)
     run(17, 17, 33, 2, 1)
     run(1, 1, 1, 1, 0)
     with assert_no_triton_compile(
-        kernels._gather_index_fp8_kernel,
         kernels._dense_ranges,
         kernels._safe_metadata,
         kernels._candidate_scores_kernel,
