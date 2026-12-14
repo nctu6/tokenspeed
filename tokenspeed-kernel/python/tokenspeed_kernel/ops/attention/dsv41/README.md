@@ -97,6 +97,15 @@ instead of one per 32 queries, and its full-history passes in 128-query tiles.
 `paged_index_score_bytes` reports that one tile's logits bytes to the cache
 recipe, which reserves scratch from it; off Hopper a paged call holds the
 whole `[rows, capacity]` BF16 matrix and the function reports that.
+Hopper's dense (one-history prefill) Full and Reindex passes write no cleaned
+copy of the `[tile, capacity]` logits. Full sets invalid pages inside
+`[0, visible)` to -inf in DeepGEMM's rows (`mask_invalid_table_pages`) and
+DeepSelect reads them in place when their stride and storage meet its
+contract; otherwise the copy stays. Reindex gathers its candidate columns from
+the raw rows with `masked_candidate_scores`, which applies the cleaner's mask
+(past `visible`, past capacity, invalid page) during the gather and is
+bit-identical to `candidate_scores(clean_logits(...))`. After a 128K cached
+prefix this removes about 4 ms per 8K-token chunk (61 copies of 75 us).
 
 # DeepSeek V4.1 16-head sparse decode (SM90)
 `dsv41_selected_attention_h16` (`deep_gemm_h16.py`, `dsv41.selected_attention_h16`)

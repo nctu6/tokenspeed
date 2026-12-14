@@ -66,6 +66,7 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     finish_write_selection,
     mask_invalid_pages,
     mask_invalid_table_pages,
+    masked_candidate_scores,
     pack_index_inputs,
     quantize_index_queries,
     safe_metadata,
@@ -860,9 +861,43 @@ def _gather_index_fp8(cache, slots):
     return gathered.view(torch.float8_e4m3fn).contiguous(), row_scales.contiguous()
 
 
+def _selectable_in_place(logits):
+    """DeepSelect can read these FP32 rows directly (its stride/base contract)."""
+    alignment = row_select.SCORE_ALIGNMENT
+    rows, width = logits.shape
+    padded = (width + alignment - 1) // alignment * alignment
+    needed = logits.storage_offset() + (rows - 1) * logits.stride(0) + padded
+    return (
+        logits.dtype == torch.float32
+        and logits.stride(1) == 1
+        and logits.stride(0) % alignment == 0
+        and logits.stride(0) >= width
+        and logits.data_ptr() % (alignment * 4) == 0
+        and needed * 4 <= logits.untyped_storage().nbytes()
+    )
+
+
 def _hopper_dense_scores(
-    queries, keys, weights, lengths, table, pages, capacity, *, clean
+    queries,
+    keys,
+    weights,
+    lengths,
+    table,
+    pages,
+    capacity,
+    *,
+    clean,
+    in_place=False,
+    candidates=None,
 ):
+    """FP32 logits of one request's history, cleaned for their consumer.
+
+    ``in_place`` masks invalid pages in the DeepGEMM rows instead of copying
+    them, for a consumer that reads only [0, end) of each row. ``candidates``
+    gathers the candidate-block columns straight from the raw logits, masked
+    as ``clean_logits`` would mask them, and returns that compact
+    [rows, blocks * 8] score matrix: no cleaned copy is written either way.
+    """
     starts, ends = dense_ranges(lengths, capacity)
     logits = _hopper_api(queries[0]).fp8_fp4_mqa_logits(
         q=(queries[0], None),
@@ -872,7 +907,17 @@ def _hopper_dense_scores(
         cu_seq_len_k_end=ends,
         max_seqlen_k=capacity,
     )
-    return clean_logits(logits, ends, table, pages, capacity, 64) if clean else logits
+    if not clean:
+        return logits
+    if candidates is not None:
+        return masked_candidate_scores(
+            logits, candidates, ends, table, pages, capacity, 64
+        )
+    if in_place and _selectable_in_place(logits):
+        # The caller selects within [0, ends) only (DeepSelect never reads a
+        # row's tail), so only invalid pages inside that range need -inf.
+        return mask_invalid_table_pages(logits, ends, table, pages, 64)
+    return clean_logits(logits, ends, table, pages, capacity, 64)
 
 
 def _hopper_paged_scores(
@@ -1423,6 +1468,29 @@ def hopper_index_topk(
         # its fully initialized scores; only bounded selectors consume the
         # partially initialized output of the fused cleaner.
         bounded = bool(candidate_topk) and candidate_blocks is None
+        if dense and candidate_blocks is not None and not candidate_topk:
+            # A Reindex pass reads only its candidate columns of the history:
+            # gather and mask them from the raw logits, with no cleaned copy.
+            _native_select(
+                None,
+                visible,
+                candidate_blocks[begin:end],
+                topk,
+                candidate_topk,
+                tuple(tensor[begin:end] for tensor in out),
+                _hopper_dense_scores(
+                    packed,
+                    keys,
+                    folded[begin:end],
+                    visible,
+                    page_table[begin:end],
+                    index_cache.shape[0],
+                    capacity,
+                    clean=True,
+                    candidates=candidate_blocks[begin:end],
+                ),
+            )
+            continue
         if dense:
             logits = _hopper_dense_scores(
                 packed,
@@ -1433,6 +1501,9 @@ def hopper_index_topk(
                 index_cache.shape[0],
                 capacity,
                 clean=not bounded,
+                # Only the plain row selector consumes these logits, and it
+                # stops at each row's end: no cleaned copy is needed.
+                in_place=candidate_blocks is None and not candidate_topk,
             )
         else:
             logits = _hopper_paged_scores(

@@ -3231,6 +3231,86 @@ def _candidate_scores_kernel(
     tl.store(Out + token * O0 + col, score, keep)
 
 
+@triton.jit(
+    do_not_specialize=["L0", "C0", "C1", "O0", "T0", "T1", "TC", "NP", "CAP"],
+)
+def _masked_candidate_scores_kernel(
+    Logits,
+    Cands,
+    Ends,
+    Table,
+    Out,
+    COLUMNS,
+    L0,
+    C0,
+    C1,
+    O0,
+    T0,
+    T1,
+    TC,
+    NP,
+    CAP,
+    P: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # _candidate_scores_kernel over raw logits: a row scores -inf unless it is
+    # before its query's end and on a valid page, which is exactly what
+    # _clean_logits would have written before the gather.
+    token = tl.program_id(0).to(tl.int64)
+    col = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+    keep = col < COLUMNS
+    block = tl.load(Cands + token * C0 + (col // 8) * C1, keep, other=-1).to(tl.int64)
+    row = block * 8 + col % 8
+    end = tl.minimum(tl.maximum(tl.load(Ends + token).to(tl.int64), 0), CAP)
+    live = keep & (block >= 0) & (row < end)
+    pos = row // P
+    page = tl.load(Table + token * T0 + pos * T1, live & (pos < TC), other=-1).to(
+        tl.int64
+    )
+    live &= (page >= 0) & (page < NP) & (pos < TC)
+    score = tl.load(Logits + token * L0 + row, live, other=-float("inf"))
+    tl.store(Out + token * O0 + col, score, keep)
+
+
+def masked_candidate_scores(
+    logits, candidates, ends, table, pages, capacity, page_size
+):
+    """candidate_scores of ``clean_logits(logits, ends, table, ...)``, without the copy.
+
+    ``logits`` are raw FP32 [tokens, >= capacity] scores with unit column
+    stride. Rows at or past a query's ``ends`` entry, past ``capacity`` or on a
+    page outside ``[0, pages)`` score -inf, so the output equals gathering the
+    cleaned copy bit for bit.
+    """
+    tokens = logits.shape[0]
+    columns = candidates.shape[1] * 8
+    if logits.stride(1) != 1 or logits.shape[1] < capacity:
+        raise RuntimeError("DeepGEMM returned incompatible score geometry")
+    out = torch.empty((tokens, columns), dtype=logits.dtype, device=logits.device)
+    if tokens and columns:
+        _masked_candidate_scores_kernel[(tokens, triton.cdiv(columns, 512))](
+            logits,
+            candidates,
+            ends,
+            table,
+            out,
+            columns,
+            logits.stride(0),
+            candidates.stride(0),
+            candidates.stride(1),
+            out.stride(0),
+            table.stride(0),
+            table.stride(1),
+            table.shape[1],
+            pages,
+            capacity,
+            page_size,
+            512,
+            num_warps=4,
+        )
+    return out
+
+
 def candidate_scores(logits, candidates):
     """Gather each query's candidate-block scores into one compact row.
 

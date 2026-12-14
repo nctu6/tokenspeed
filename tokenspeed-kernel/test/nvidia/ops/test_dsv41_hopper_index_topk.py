@@ -506,3 +506,58 @@ def test_index_topk_graph_replay_follows_device_lengths(mode):
         )
         for actual, expected in zip(out, want, strict=True):
             assert torch.equal(actual, expected)
+
+
+def _masked_case(n, pages, width, stride_pad, seed):
+    cache, q, w, table, visible, generator = _case(n, pages, width, seed, dense=True)
+    capacity = width * 64
+    raw = torch.randn((n, capacity + stride_pad), device=DEVICE, generator=generator)[
+        :, :capacity
+    ]
+    cands = _candidates(n, 40, width * 8, generator)
+    return raw, cands, visible, table, pages, capacity
+
+
+@pytest.mark.parametrize("n,width,pad", [(37, 80, 0), (5, 9, 3)])
+def test_masked_candidate_scores_equal_clean_then_gather(n, width, pad):
+    """Masking inside the gather is bit-identical to clean_logits then gather."""
+    raw, cands, visible, table, pages, capacity = _masked_case(n, 96, width, pad, 7)
+    _, ends = kernels.dense_ranges(visible, capacity)
+    want = kernels.candidate_scores(
+        kernels.clean_logits(raw, ends, table, pages, capacity, 64), cands
+    )
+    got = kernels.masked_candidate_scores(raw, cands, ends, table, pages, capacity, 64)
+    assert torch.isfinite(got).any() and torch.isneginf(got).any()
+    assert torch.equal(got, want)
+
+
+def test_masked_candidate_scores_do_not_recompile_per_batch():
+    def run(n, width, pad):
+        raw, cands, visible, table, pages, capacity = _masked_case(n, 96, width, pad, n)
+        _, ends = kernels.dense_ranges(visible, capacity)
+        kernels.masked_candidate_scores(raw, cands, ends, table, pages, capacity, 64)
+
+    run(16, 16, 0)
+    with assert_no_triton_compile(kernels._masked_candidate_scores_kernel):
+        for case in ((5, 9, 3), (96, 60, 0), (482, 33, 1)):
+            run(*case)
+
+
+@pytest.mark.parametrize("mode", ["full", "reindex"])
+def test_dense_prefill_passes_write_no_cleaned_copy(mode, monkeypatch):
+    """Full and Reindex dense passes select without the cleaned logits copy."""
+    n = 37
+    cache, q, w, table, visible, generator = _case(n, 96, 80, 13, dense=True)
+    cands = _candidates(n, 128, 80 * 8, generator) if mode == "reindex" else None
+    want, _ = _reference_index_topk(q, w, cache, table, visible, cands, 512, 0, 64)
+
+    def no_copy(*args, **kwargs):
+        raise AssertionError("dense pass wrote a cleaned logits copy")
+
+    monkeypatch.setattr(impl, "clean_logits", no_copy)
+    got = dsv41.index_topk(
+        q, w, cache, table, visible, cands, 512, 0, 8, 64, 256, None, None,
+        "deep_gemm",
+    )  # fmt: skip
+    for actual, expected in zip(got, want, strict=True):
+        assert torch.equal(actual, expected)
