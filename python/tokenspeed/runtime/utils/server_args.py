@@ -550,6 +550,7 @@ class ServerArgs:
     # (docs/design/scheduler.md §3.3).
     mixed_prefill_token_budget: int = 0
     enable_short_prefill_first: bool = False
+    defer_partial_prefill_after_complete: bool = False
     # The fused engine's prefill-delay gate (docs/design/prefill-delay.md):
     # prefill work is held for a window of decode rounds and then batched, so
     # a scattered prompt does not interrupt every rank's decode. Unset keeps
@@ -3983,6 +3984,15 @@ class ServerArgs:
             help="Prefer new local prefill requests with less uncached work, with "
             "oldest-request starvation protection. Off by default; resident "
             "chunks retain priority. Applies to fused and prefill roles.",
+        )
+        parser.add_argument(
+            "--defer-partial-prefill-after-complete",
+            action="store_true",
+            default=ServerArgs.defer_partial_prefill_after_complete,
+            help="With --enable-short-prefill-first: once a round completes a "
+            "prefill, a new prompt that cannot finish in the rest of the round's "
+            "budget waits for the next round instead of adding a partial chunk "
+            "that delays the prompts completing now. Off by default.",
         )
         parser.add_argument(
             "--enable-mixed-batch",

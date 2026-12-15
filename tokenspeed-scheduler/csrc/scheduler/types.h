@@ -131,6 +131,12 @@ struct SchedulerConfig {
     // eight, it gains selection priority. Off preserves submission order.
     // See docs/design/scheduler.md section 1.1.
     bool enable_short_prefill_first{false};
+    // With enable_short_prefill_first: once a round holds a prefill that completes, a
+    // new prompt whose uncached work exceeds the rest of the round's budget waits for
+    // the next round instead of joining as a partial chunk. The chunk adds its tokens
+    // to the round every completing prompt waits for and gives its own prompt no first
+    // token. Off keeps the partial chunk.
+    bool defer_partial_prefill_after_complete{false};
 
     // The P and D roles ARE the cache-transfer PD protocol: there is no
     // disaggregated deployment without it, so everything PD-specific

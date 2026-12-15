@@ -139,6 +139,7 @@ def make_config(
     cache_groups: Sequence[CacheGroupConfig] | None = None,
     enable_mixed_prefill_decode: bool = False,
     enable_short_prefill_first: bool = False,
+    defer_partial_prefill_after_complete: bool = False,
     prefix_replay_tokens: int = 0,
     state_checkpoint_in_forward: bool = False,
     demote_superseded_state_checkpoints: bool = False,
@@ -155,6 +156,9 @@ def make_config(
         max_scheduled_tokens: Per-step prefill token budget.
         enable_short_prefill_first: Opt in to remaining-work ordering with
             oldest-request protection; False preserves submission order.
+        defer_partial_prefill_after_complete: With short-prefill-first, a new prompt that
+            cannot finish in the rest of a round that already completes a prefill waits
+            for the next round.
         max_batch_size: Per-rank batch slots -- the most requests this rank
             runs at once (``--max-num-seqs`` over the attention-DP ranks).
         max_resident_requests: Per-rank requests that may own a request slot,
@@ -336,6 +340,8 @@ def make_config(
     if enable_short_prefill_first:
         # Older scheduler wheels retain FIFO and reject an explicit opt-in.
         cfg.enable_short_prefill_first = True
+    if defer_partial_prefill_after_complete:
+        cfg.defer_partial_prefill_after_complete = True
     if cache_groups:
         cfg.cache_groups = list(cache_groups)
     return cfg

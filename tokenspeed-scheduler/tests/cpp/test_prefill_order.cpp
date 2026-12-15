@@ -103,6 +103,14 @@ protected:
     }
 };
 
+class DeferPartialPrefillTest : public ShortPrefillOrderTest {
+protected:
+    SchedulerConfig MakeConfig() override {
+        auto config = ShortPrefillOrderTest::MakeConfig();
+        config.defer_partial_prefill_after_complete = true;
+        return config;
+    }
+};
 class ShortPrefillYieldOrderTest : public ShortPrefillOrderTest {
 protected:
     SchedulerConfig MakeConfig() override {
@@ -116,6 +124,7 @@ INSTANTIATE_TEST_SUITE_P(PrefillRole, ShortPrefillYieldOrderTest, ::testing::Val
 
 INSTANTIATE_TEST_SUITE_P(LocalRoles, PrefillOrderTest, ::testing::Values(Role::kP, Role::kFused));
 INSTANTIATE_TEST_SUITE_P(LocalRoles, ShortPrefillOrderTest, ::testing::Values(Role::kP, Role::kFused));
+INSTANTIATE_TEST_SUITE_P(LocalRoles, DeferPartialPrefillTest, ::testing::Values(Role::kP, Role::kFused));
 
 TEST_P(PrefillOrderTest, DefaultKeepsSubmissionOrderDespiteCachedWork) {
     Seed(RequestSpec{.request_id = "seed", .tokens = MakeTokens(64), .max_new_tokens = 1});
@@ -222,6 +231,40 @@ TEST_P(ShortPrefillOrderTest, ReplayWorkRanksAfterASmallerColdPrompt) {
     EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{9}));
 }
 
+TEST_P(ShortPrefillOrderTest, AnOversizedPromptJoinsAsAPartialChunkByDefault) {
+    Start({RequestSpec{.request_id = "a", .tokens = MakeTokens(30, 101), .max_new_tokens = 1},
+           RequestSpec{.request_id = "b", .tokens = MakeTokens(20, 201), .max_new_tokens = 1},
+           RequestSpec{.request_id = "c", .tokens = MakeTokens(40, 301), .max_new_tokens = 1}});
+    const auto plan = PlanOnce();
+    const auto* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"b", "a", "c"}));
+    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{20, 30, 14}));
+}
+TEST_P(DeferPartialPrefillTest, AnOversizedPromptWaitsForTheNextRoundBehindCompletingOnes) {
+    Start({RequestSpec{.request_id = "a", .tokens = MakeTokens(30, 101), .max_new_tokens = 1},
+           RequestSpec{.request_id = "b", .tokens = MakeTokens(20, 201), .max_new_tokens = 1},
+           RequestSpec{.request_id = "c", .tokens = MakeTokens(40, 301), .max_new_tokens = 1}});
+    const auto first = PlanOnce();
+    const auto* batch = FindForwardBatch(first);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"b", "a"}));
+    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{20, 30}));
+    Land(first);
+    const auto next = PlanOnce();
+    batch = FindForwardBatch(next);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"c"}));
+    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{40}));
+}
+TEST_P(DeferPartialPrefillTest, ALoneOversizedPromptStillRunsAsAChunk) {
+    Start({RequestSpec{.request_id = "big", .tokens = MakeTokens(100, 101), .max_new_tokens = 1}});
+    const auto plan = PlanOnce();
+    const auto* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"big"}));
+    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{64}));
+}
 TEST_P(ShortPrefillOrderTest, EqualWorkPreservesSubmissionOrder) {
     Start({RequestSpec{.request_id = "first", .tokens = MakeTokens(8, 101), .max_new_tokens = 1},
            RequestSpec{.request_id = "second", .tokens = MakeTokens(8, 201), .max_new_tokens = 1}});

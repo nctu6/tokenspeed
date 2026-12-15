@@ -1930,7 +1930,7 @@ struct PendingPrefill {
     std::int32_t remaining_tokens;
 };
 
-Request* popShortPrefill(std::vector<PendingPrefill>& pending) {
+Request* popShortPrefill(std::vector<PendingPrefill>& pending, std::int32_t* remaining_tokens = nullptr) {
     if (pending.empty()) {
         return nullptr;
     }
@@ -1946,6 +1946,9 @@ Request* popShortPrefill(std::vector<PendingPrefill>& pending) {
             return !aged_a && a.remaining_tokens < b.remaining_tokens;
         });
     Request* request = selected->request;
+    if (remaining_tokens != nullptr) {
+        *remaining_tokens = selected->remaining_tokens;
+    }
     pending.erase(selected);
     return request;
 }
@@ -2294,9 +2297,10 @@ void Scheduler::scheduleLocalPrefillWork(AdmissionFeedback& feedback, PlanBuild&
             }
         }
         auto fifo = candidates;
+        std::int32_t ranked_remaining = 0;
         const auto next_request = [&]() -> Request* {
             if (short_work_first) {
-                return popShortPrefill(pending);
+                return popShortPrefill(pending, &ranked_remaining);
             }
             if (fifo.empty()) {
                 return nullptr;
@@ -2321,6 +2325,13 @@ void Scheduler::scheduleLocalPrefillWork(AdmissionFeedback& feedback, PlanBuild&
             if (!prefillAllowed(*request, build)) {
                 // Recheck after every admission: a resident's final chunk or
                 // an earlier newcomer may have crossed the watermark.
+                return;
+            }
+            // The round already completes a prompt and this one cannot finish in what is
+            // left: its partial chunk would lengthen the round for the prompts that do
+            // complete. Ranked by remaining work, so every later prompt needs more.
+            if (short_work_first && config_.defer_partial_prefill_after_complete && build.pushed_prefill &&
+                ranked_remaining > build.token_budget) {
                 return;
             }
             // Whether this chunk may hold the head of line: a resident's rest
