@@ -85,7 +85,12 @@ pub struct BatchLogger {
     num_generated_tokens: i64,
     num_decode_steps: i64,
     last_decode_line: Instant,
+    /// When the Host L2 counters line was last written.
+    last_host_stats_line: Instant,
 }
+
+/// Seconds between two Host L2 counter lines.
+const HOST_STATS_INTERVAL_SECS: u64 = 30;
 
 impl BatchLogger {
     /// A logger with `config`.
@@ -97,7 +102,47 @@ impl BatchLogger {
             num_generated_tokens: 0,
             num_decode_steps: 0,
             last_decode_line: Instant::now(),
+            last_host_stats_line: Instant::now(),
         }
+    }
+
+    /// Write the Host L2 store outcomes at most every
+    /// `HOST_STATS_INTERVAL_SECS`, once any store was attempted. `stats` is
+    /// read only when a line is due.
+    pub fn maybe_log_host_stats(
+        &mut self,
+        stats: impl FnOnce() -> ts_scheduler::HostStoreStatsView,
+    ) {
+        if !self.config.enabled
+            || self.last_host_stats_line.elapsed().as_secs() < HOST_STATS_INTERVAL_SECS
+        {
+            return;
+        }
+        self.last_host_stats_line = Instant::now();
+        let s = stats();
+        if s == ts_scheduler::HostStoreStatsView::default() {
+            return;
+        }
+        let cause = |name: &str, o: &ts_scheduler::HostStoreOutcomeView| {
+            format!(
+                "{name}(ops/stored/host_cached/in_flight/evicted_before_drain/no_placement)=\
+                 {}/{}/{}/{}/{}/{}",
+                o.ops, o.stored, o.host_cached, o.in_flight, o.evicted_before_drain, o.no_placement
+            )
+        };
+        tracing::info!(
+            "Host L2 stats. #dp-rank: {}, {}, {}, {}, {}, prefix_load_blocks={}, \
+             device_admission_evictions(total/host_resident)={}/{}, host_lru_evictions={}",
+            self.config.dp_rank,
+            cause("publication_stores", &s.publication),
+            cause("finish_stores", &s.finish),
+            cause("retraction_stores", &s.retraction),
+            cause("eviction_stores", &s.eviction),
+            s.prefix_load_blocks,
+            s.device_admission_evictions,
+            s.device_admission_host_resident,
+            s.host_lru_evictions
+        );
     }
 
     fn queue_suffix(&self, stats: &RoundStats) -> String {

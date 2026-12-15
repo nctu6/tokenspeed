@@ -380,6 +380,39 @@ PrefixHitView prefix_hit_stats(const tokenspeed::Scheduler& scheduler) {
     };
 }
 
+namespace {
+HostStoreOutcomeView store_outcome_view(const tokenspeed::TierTransferManager::WriteBackStats& s) {
+    std::uint64_t stored = 0;
+    for (const std::uint64_t blocks : s.blocks) {
+        stored += blocks;
+    }
+    return HostStoreOutcomeView{
+        .ops = s.ops,
+        .stored = stored,
+        .host_cached = s.host_cached,
+        .in_flight = s.in_flight,
+        .evicted_before_drain = s.evicted_before_drain,
+        .no_placement = s.no_placement,
+    };
+}
+}  // namespace
+HostStoreStatsView host_store_stats(const tokenspeed::Scheduler& scheduler) {
+    const tokenspeed::HostCacheStats stats = scheduler.GetHostCacheStats();
+    std::uint64_t load_blocks = 0;
+    for (const std::uint64_t blocks : stats.prefix_loads.blocks) {
+        load_blocks += blocks;
+    }
+    return HostStoreStatsView{
+        .publication = store_outcome_view(stats.publication_stores),
+        .finish = store_outcome_view(stats.finish_stores),
+        .retraction = store_outcome_view(stats.retraction_stores),
+        .eviction = store_outcome_view(stats.eviction_stores),
+        .prefix_load_blocks = load_blocks,
+        .device_admission_evictions = stats.device_evictions.admission.blocks,
+        .device_admission_host_resident = stats.device_evictions.admission.host_resident,
+        .host_lru_evictions = stats.host_evictions.lru.blocks,
+    };
+}
 bool clear_cache(tokenspeed::Scheduler& scheduler) { return scheduler.ClearCache(); }
 
 bool clear_l1_cache(tokenspeed::Scheduler& scheduler) { return scheduler.ClearL1Cache(); }

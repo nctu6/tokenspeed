@@ -2788,6 +2788,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// The batch line of a dispatched forward, from the scheduler's counts
     /// as the round planned (`planned_sizes`, if the round took them).
     fn log_dispatch(&mut self, batch: &ForwardBatchView, planned_sizes: Option<&SchedulerSizes>) {
+        let scheduler = &self.scheduler;
+        self.batch_logger
+            .maybe_log_host_stats(|| scheduler.host_store_stats());
         let (outputs, scheduler) = (&self.outputs, &self.scheduler);
         let idle = outputs.num_running() == 0;
         let active_pages = &mut self.active_pages;

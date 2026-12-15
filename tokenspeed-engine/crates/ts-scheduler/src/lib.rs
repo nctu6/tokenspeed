@@ -355,6 +355,40 @@ mod ffi {
         l3_hit_tokens: u64,
     }
 
+    /// Outcome counters of the Host L2 store path for one cause, cumulative
+    /// (`TierTransferManager::WriteBackStats`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    struct HostStoreOutcomeView {
+        /// Store operations queued.
+        ops: u64,
+        /// Blocks stored, summed over cache groups.
+        stored: u64,
+        /// Candidates dropped: already a Host entry.
+        host_cached: u64,
+        /// Candidates dropped: already on an unacknowledged store.
+        in_flight: u64,
+        /// Candidates dropped: left the Device index before the drain.
+        evicted_before_drain: u64,
+        /// Candidates dropped: no Host block in their group and bucket.
+        no_placement: u64,
+    }
+    /// Host L2 store outcomes by cause and the Device evictions they are read
+    /// against, cumulative since start (`HostCacheStats`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    struct HostStoreStatsView {
+        publication: HostStoreOutcomeView,
+        finish: HostStoreOutcomeView,
+        retraction: HostStoreOutcomeView,
+        eviction: HostStoreOutcomeView,
+        /// Blocks loaded Host to Device for prefix hits.
+        prefix_load_blocks: u64,
+        /// Device blocks evicted by admissions.
+        device_admission_evictions: u64,
+        /// Of those, blocks that already had a Host copy.
+        device_admission_host_resident: u64,
+        /// Host blocks evicted by LRU.
+        host_lru_evictions: u64,
+    }
     #[derive(Debug, Clone, PartialEq)]
     /// Snapshot in physical allocator units. The curve is a conservative
     /// fresh-request bound from the scheduler's own multi-group capacity model.
@@ -519,6 +553,7 @@ mod ffi {
         fn storage_pending(scheduler: &Scheduler) -> bool;
         fn storage_stats(scheduler: &Scheduler) -> StorageStatsView;
         fn prefix_hit_stats(scheduler: &Scheduler) -> PrefixHitView;
+        fn host_store_stats(scheduler: &Scheduler) -> HostStoreStatsView;
         fn clear_cache(scheduler: Pin<&mut Scheduler>) -> bool;
         fn clear_l1_cache(scheduler: Pin<&mut Scheduler>) -> bool;
         fn can_clear_cache(scheduler: &Scheduler) -> bool;
@@ -548,7 +583,8 @@ mod ffi {
 
 pub use ffi::{
     BlockTableView, CacheEvent, CacheEventKind, CacheGroupPages, CacheOpKind, CacheOpView,
-    ForwardBatchView, ForwardEvent, ForwardEventKind, KvEventView, PrefillGateProbe, PrefixHitView,
+    ForwardBatchView, ForwardEvent, ForwardEventKind, HostStoreOutcomeView, HostStoreStatsView,
+    KvEventView, PrefillGateProbe, PrefixHitView,
     RequestSpec, SchedulerAbortView, SchedulerSizes, StorageCancellationView, StorageDoneView,
     StorageKeyView, StorageOpKind, StorageOpView, StorageStatsView, StorageTickView,
     TransferBatchView,
@@ -805,6 +841,10 @@ impl Scheduler {
         ffi::prefix_hit_stats(self.get())
     }
 
+    /// Cumulative Host L2 store outcomes by cause.
+    pub fn host_store_stats(&self) -> HostStoreStatsView {
+        ffi::host_store_stats(self.get())
+    }
     /// The prefix-cache mutations since the last drain, in order; empty
     /// unless the scheduler was configured to record them.
     pub fn drain_kv_events(&mut self) -> KvEventBatch {
