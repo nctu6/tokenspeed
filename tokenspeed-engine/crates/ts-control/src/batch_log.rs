@@ -394,4 +394,44 @@ mod tests {
         // A decode line goes out every third round.
         assert_eq!(reads, 2);
     }
+
+    fn host_stats_logger(enabled: bool) -> BatchLogger {
+        BatchLogger::new(BatchLogConfig {
+            enabled,
+            decode_log_interval: 40,
+            num_total_pages: 100,
+            spec_num_steps: 0,
+            dp_rank: 0,
+            disaggregated: false,
+            cache_state_group_ids: Vec::new(),
+            log_spec_accept_lengths: false,
+        })
+    }
+
+    #[test]
+    fn host_stats_are_read_only_when_a_line_is_due() {
+        let due = Instant::now() - std::time::Duration::from_secs(HOST_STATS_INTERVAL_SECS + 1);
+        let mut reads = 0;
+        let read = |reads: &mut i32| {
+            *reads += 1;
+            ts_scheduler::HostStoreStatsView::default()
+        };
+
+        // Just created: the interval has not passed.
+        let mut logger = host_stats_logger(true);
+        logger.maybe_log_host_stats(|| read(&mut reads));
+        assert_eq!(reads, 0);
+
+        // Due once, then not again until the interval passes anew.
+        logger.last_host_stats_line = due;
+        logger.maybe_log_host_stats(|| read(&mut reads));
+        logger.maybe_log_host_stats(|| read(&mut reads));
+        assert_eq!(reads, 1);
+
+        // A disabled logger never reads them.
+        let mut off = host_stats_logger(false);
+        off.last_host_stats_line = due;
+        off.maybe_log_host_stats(|| read(&mut reads));
+        assert_eq!(reads, 1);
+    }
 }
