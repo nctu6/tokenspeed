@@ -732,7 +732,9 @@ class ServerArgs:
     # identical across it (CacheRecipe.kv_identical_across_attn_tp).
     kvstore_share_host_across_attn_tp: bool = False
     # When Device prefix-cache pages are copied to Host L2 (--kvstore-write-policy).
-    kvstore_write_policy: str = "write_through"
+    # None resolves at validation: write_back wherever it is supported and a
+    # Host L2 exists, else write_through (see _resolve_kvstore_write_policy).
+    kvstore_write_policy: str | None = None
     # Optional L3 storage beneath the compact Host cache.
     kvstore_storage_backend: str | None = None
     kvstore_storage_backend_extra_config: str | None = None
@@ -3018,6 +3020,29 @@ class ServerArgs:
                 )
             self.enable_prefix_caching = False
 
+    def _resolve_kvstore_write_policy(self) -> None:
+        """Pick the default ``--kvstore-write-policy`` when none was given.
+
+        ``write_through`` streams a page to Host L2 only after a second Device
+        hit (scheduler ``TOKENSPEED_KVSTORE_WRITE_POLICY=reuse``), so once the
+        concurrent working set exceeds the Device cache the pages are evicted
+        first and never reach Host. ``write_back`` copies exactly the pages the
+        Device evicts. It is therefore the default whenever a Host L2 exists
+        and the server's role and parallelism support it; otherwise the old
+        ``write_through`` default stays. An explicit flag always wins.
+        """
+        if self.kvstore_write_policy is not None:
+            return
+        write_back_supported = (
+            self.enable_kvstore
+            and self.disaggregation_mode != "decode"
+            and self.kvstore_storage_backend is None
+            and self.query_context_parallel_size <= 1
+            and not self.mapping.has_pp
+        )
+        self.kvstore_write_policy = (
+            "write_back" if write_back_supported else "write_through"
+        )
     def _handle_kvstore(self):
         if self.disaggregation_mode == "encode":
             self.enable_kvstore = False
@@ -3077,6 +3102,7 @@ class ServerArgs:
                     "--enable-state-checkpoint-in-forward writes a checkpoint only "
                     "the prefix cache can reuse; it requires prefix caching"
                 )
+        self._resolve_kvstore_write_policy()
         _require_choice(
             "--kvstore-write-policy",
             self.kvstore_write_policy,
@@ -4136,8 +4162,11 @@ class ServerArgs:
             choices=["write_through", "write_back"],
             default=ServerArgs.kvstore_write_policy,
             help="What feeds Host L2 (the KVStore) from the GPU prefix cache. "
-            "'write_through' (the default) copies every page the fused or "
-            "prefill role caches. "
+            "Default: 'write_back' when a Host L2 exists and the server's role "
+            "and parallelism support it, else 'write_through'. "
+            "'write_through' copies every page the fused or "
+            "prefill role caches (by default only after a second Device hit; "
+            "env TOKENSPEED_KVSTORE_WRITE_POLICY=eager|reuse|reuse_pressure). "
             "'write_back' copies only the pages the GPU evicts, in the "
             "scheduling step that evicts them (that step's forward waits for "
             "the copy), so the two tiers hold mostly different pages. "

@@ -52,6 +52,43 @@ LOG_SPEC_ACCEPT_LENGTHS = envs.TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS.get()
 MAX_SEEN_PREFILL_IDS = 100_000
 
 
+# One "Host L2 stats" line per this many decode lines (40 rounds each by default).
+HOST_STATS_EVERY_DECODE_LINES = 10
+
+
+def format_host_cache_stats(stats) -> str:
+    """One line of Host L2 counters from ``Scheduler.host_cache_stats()``.
+
+    Cumulative since start. Store outcomes are per cause (publication, finish,
+    retraction, eviction) as ``stored/host_cached/in_flight/evicted_before_drain
+    /no_placement``, where ``stored`` sums the per-group block counts.
+    """
+    parts = []
+    for name in ("publication", "finish", "retraction", "eviction"):
+        s = getattr(stats, f"{name}_stores")
+        parts.append(
+            f"{name}_stores(ops/stored/host_cached/in_flight/evicted_before_drain/"
+            f"no_placement)={s.ops}/{sum(s.blocks)}/{s.host_cached}/{s.in_flight}/"
+            f"{s.evicted_before_drain}/{s.no_placement}"
+        )
+    hits = stats.prefix_hits
+    dev = stats.device_evictions
+    parts.append(
+        f"prefix_hits(prompt/device/host)={hits.prompt_tokens}/"
+        f"{hits.device_hit_tokens}/{hits.host_hit_tokens}"
+    )
+    parts.append(
+        f"prefix_loads(ops/blocks)={stats.prefix_loads.ops}/"
+        f"{sum(stats.prefix_loads.blocks)}"
+    )
+    parts.append(
+        f"device_evictions(admission/host_resident)={dev.admission.blocks}/"
+        f"{dev.admission.host_resident}"
+    )
+    parts.append(f"host_lru_evictions={stats.host_evictions.lru.blocks}")
+    return "; ".join(parts)
+
+
 class BatchLogger:
     """Per-round batch logging for one rank's event loop.
 
@@ -93,6 +130,7 @@ class BatchLogger:
         context_length: Callable[[str], int],
         cache_state_group_ids=(),
         cache_group_pages=None,
+        host_cache_stats=None,
     ) -> None:
         self._enabled = enabled
         self._decode_log_interval = decode_log_interval
@@ -101,6 +139,8 @@ class BatchLogger:
         self._spec_num_tokens = spec_num_tokens
         self._cache_state_group_ids = tuple(cache_state_group_ids)
         self._cache_group_pages = cache_group_pages
+        self._host_cache_stats = host_cache_stats
+        self._decode_lines = 0
         self._dp_rank = dp_rank
         self._pd_lifecycle = pd_lifecycle
         self._context_length = context_length
@@ -208,9 +248,22 @@ class BatchLogger:
                 f"{gen_throughput:.2f}{self._queue_suffix(stats)!s}",
             )
         self._log_cache_state_group_pages()
+        self._log_host_cache_stats()
         self._num_generated_tokens = 0
         self._num_decode_steps = 0
         self._last_decode_tic = now
+
+    def _log_host_cache_stats(self) -> None:
+        """Log the Host L2 store/hit counters every few decode lines."""
+        if self._host_cache_stats is None:
+            return
+        self._decode_lines += 1
+        if self._decode_lines % HOST_STATS_EVERY_DECODE_LINES != 0:
+            return
+        logger.info(
+            f"Host L2 stats. #dp-rank: {self._dp_rank!s}, "
+            f"{format_host_cache_stats(self._host_cache_stats())}"
+        )
 
     def _log_cache_state_group_pages(self) -> None:
         """Append per-group page usage for state groups, at DEBUG.

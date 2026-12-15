@@ -497,6 +497,11 @@ class EventLoop:
             spec_num_tokens=specs.spec_num_tokens,
             cache_state_group_ids=specs.cache_state_group_ids,
             cache_group_pages=scheduler_cache_group_pages(self.scheduler),
+            host_cache_stats=(
+                self.scheduler.host_cache_stats
+                if scheduler_cfg.num_host_pages > 1
+                else None
+            ),
         )
         self.max_single_request_tokens = self.scheduler.max_single_request_tokens()
         self.max_model_len = min(
