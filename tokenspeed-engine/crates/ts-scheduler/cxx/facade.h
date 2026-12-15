@@ -50,6 +50,8 @@ struct StorageCancellationView;
 struct StorageDoneView;
 struct StorageStatsView;
 struct PrefixHitView;
+struct HostStoreOutcomeView;
+struct HostStoreStatsView;
 
 void submit_requests(tokenspeed::Scheduler& scheduler, rust::Slice<const RequestSpec> specs);
 std::unique_ptr<tokenspeed::ExecutionPlan> next_execution_plan(tokenspeed::Scheduler& scheduler,
