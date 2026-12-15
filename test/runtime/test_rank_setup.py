@@ -109,7 +109,8 @@ def test_an_engine_without_l3_passes_no_prefetch_threshold():
     assert cfg.enable_l3_storage is False
     assert cfg.storage_config is None
     assert cfg.disable_l2_cache is False and cfg.num_host_pages == 17
-    assert cfg.host_write_policy == ts.SchedulerConfig.HostWritePolicy.WriteThrough
+    # A Host L2 exists, so the unset write policy resolves to write_back.
+    assert cfg.host_write_policy == ts.SchedulerConfig.HostWritePolicy.WriteBack
     assert (cfg.num_snapshot_pages, cfg.max_retracted_requests) == (5, 8)
 
 
@@ -127,6 +128,8 @@ def test_short_prefill_flag_controls_real_scheduler_order(enabled, role, interva
             "64",
             "--disaggregation-mode",
             role,
+            # No Host pages below, so no Host L2 for the default write policy.
+            "--disable-kvstore",
             "--prefill-decode-interval",
             str(interval),
             *flags,
@@ -729,7 +732,12 @@ def test_an_older_scheduler_wheel_starts_without_the_implied_policies(monkeypatc
 @pytest.mark.parametrize(
     "flags, policy, pool",
     [
-        ([], ts.SchedulerConfig.HostWritePolicy.WriteThrough, (5, 8)),
+        ([], ts.SchedulerConfig.HostWritePolicy.WriteBack, (5, 8)),
+        (
+            ["--kvstore-write-policy", "write_through"],
+            ts.SchedulerConfig.HostWritePolicy.WriteThrough,
+            (5, 8),
+        ),
         (
             [
                 "--disaggregation-mode",
@@ -821,6 +829,7 @@ def test_an_older_scheduler_wheel_starts_without_the_implied_policies(monkeypatc
     ],
     ids=[
         "default",
+        "explicit_write_through",
         "prefill_write_back",
         "prefill_write_back_attention_tp",
         "prefill_write_back_kvp",
@@ -1073,6 +1082,38 @@ def test_every_kv_group_lies_in_its_attention_tp_group(world, attn_tp, attn_dp, 
         )
         assert len(mapping.attn.kvp_group) == kvp
         assert set(mapping.attn.kvp_group) <= set(mapping.attn.tp_group)
+
+
+@pytest.mark.parametrize(
+    "flags, expected",
+    [
+        ([], "write_back"),
+        (["--kvstore-write-policy", "write_through"], "write_through"),
+        (["--kvstore-write-policy", "write_back"], "write_back"),
+        (["--disable-kvstore"], "write_through"),
+        (["--disaggregation-mode", "prefill"], "write_back"),
+        (["--disaggregation-mode", "decode"], "write_through"),
+    ],
+    ids=[
+        "default_with_host_l2",
+        "explicit_write_through_wins",
+        "explicit_write_back",
+        "default_without_host_l2",
+        "default_prefill",
+        "default_decode",
+    ],
+)
+def test_the_default_host_write_policy_follows_host_l2_support(flags, expected):
+    # Unset: write_back wherever a Host L2 exists and the role supports it;
+    # an explicit flag is never overridden.
+    args = prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
+    assert args.kvstore_write_policy == expected
+
+
+def test_an_unset_write_policy_stays_unset_until_validation():
+    assert ServerArgs.kvstore_write_policy is None
+    args = ServerArgs(model="x", max_num_seqs=8)
+    assert args.kvstore_write_policy == "write_back"
 
 
 def test_an_unknown_host_write_policy_is_refused():
