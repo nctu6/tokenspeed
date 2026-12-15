@@ -1756,10 +1756,16 @@ Mirrored ranks must have the same Host packing; startup refuses local layouts
 that would give the same Host block ID different meanings across ranks.
 
 **Write policy.** `--kvstore-write-policy` chooses when pages of the GPU
-prefix cache are copied to Host L2:
+prefix cache are copied to Host L2. Unset, it is `write_back` when a Host L2
+exists and the role and parallelism support it (see below), and
+`write_through` otherwise; an explicit flag always wins:
 
-- `write_through` (the default): on the fused and prefill roles, every page
+- `write_through`: on the fused and prefill roles, every page
   the GPU caches is also copied to the Host, which keeps it after the GPU
+  evicts the page. The scheduler holds each page back until a later request
+  hits it on the GPU (`TOKENSPEED_KVSTORE_WRITE_POLICY=reuse`, the default;
+  `eager` and `reuse_pressure` copy sooner), so a page the GPU evicts first
+  never reaches the Host when concurrent requests exceed the GPU cache.
   evicts the page. The decode role's Host L2 holds retraction images only.
 - `write_back`: nothing is copied when a page is cached. When the GPU
   evicts cached pages to make room for a request, or to resume a retracted
