@@ -2895,6 +2895,25 @@ std::vector<CacheCoordinator::PublishedRange> CacheCoordinator::completedBlockRa
         boundaries.push_back(completed.state_checkpoint_pages * prefix_granularity_);
     }
     if (completed.first_new_prefix_page < hashed_prefix_pages) {
+        // At an endpoint (a prompt end or a finish), the page boundary below
+        // the newest one as well, when this step computed it: a later prompt
+        // that shares this one up to a few tokens short of its end (a chat
+        // template whose next turn omits the generation prompt's last tokens)
+        // diverges inside the newest page whenever the prompt ends near a
+        // page start, and then resumes at the boundary below. Without its
+        // window that boundary is not resumable and the hit falls back to an
+        // earlier request's boundary. The blocks are still in the table: they
+        // lie past the frontier of the previous publication, so nothing
+        // reclaimed them; the window shares all but its first block with the
+        // newest boundary's. A chunk end keeps publishing one window: the
+        // prompt goes on past it.
+        if (completed.boundary_kind == CacheBoundaryKind::kEndpoint &&
+            completed.first_new_prefix_page < hashed_prefix_pages - 1) {
+            const std::int32_t below_tokens = (hashed_prefix_pages - 1) * prefix_granularity_;
+            if (std::ranges::find(boundaries, below_tokens) == boundaries.end()) {
+                boundaries.push_back(below_tokens);
+            }
+        }
         const std::int32_t boundary_tokens = hashed_prefix_pages * prefix_granularity_;
         if (boundaries.empty() || boundaries.back() != boundary_tokens) {
             boundaries.push_back(boundary_tokens);
