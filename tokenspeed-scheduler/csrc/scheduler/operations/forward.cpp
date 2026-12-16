@@ -2112,6 +2112,11 @@ void Scheduler::scheduleShortPromptsAhead(AdmissionFeedback& feedback, PlanBuild
     if (!long_head) {
         return;
     }
+    // Probes of prompts longer than the short limit per pass: the probe hashes
+    // and walks the whole prompt, and a deep queue must not pay it for every
+    // waiting prompt every round.
+    constexpr std::int32_t kMaxShortPromptProbes = 32;
+    std::int32_t probes = 0;
     for (Request* request : candidates) {
         if (build.Full(config_.max_batch_size) || req_pool_allocator_.AvailableSlots() == 0 ||
             last_lone_compaction_plan_ == plan_calls_) {
@@ -2123,9 +2128,27 @@ void Scheduler::scheduleShortPromptsAhead(AdmissionFeedback& feedback, PlanBuild
         if (!prefillAllowed(*request, build)) {
             return;
         }
-        const std::int32_t size = request->PrefillSize();
-        if (size > short_prompt_tokens_ || size > build.token_budget - long_prefill_floor_) {
-            continue;
+        // "Short" is the work left after the prefix hit (the ranked path judges
+        // the same way): a long prompt that is nearly all cached costs one
+        // small chunk. A prompt that is short by length needs no probe; a
+        // longer one is probed (bounded per pass), and one whose hit waits for
+        // an eviction write-back counts as unbounded work, as when ranked.
+        const std::int32_t limit = std::min(short_prompt_tokens_, build.token_budget - long_prefill_floor_);
+        std::int32_t size = request->PrefillSize();
+        if (size > limit) {
+            if (probes == kMaxShortPromptProbes) {
+                continue;
+            }
+            ++probes;
+            const auto match = matchPrefixAtAdmission(request);
+            if (match.waits_for_eviction_store) {
+                continue;
+            }
+            const auto hit_tokens = std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
+            size = size - hit_tokens + coordinator_.ReplayTokens(hit_tokens);
+            if (size > limit) {
+                continue;
+            }
         }
         if (oldestWaitingPromptIsAged(candidates, request)) {
             return;  // the oldest waiting prompt used its bypass allowance (kMaxPrefillBypasses)
