@@ -371,8 +371,13 @@ exception does not weaken the rule above:
   has no per-prompt bound beyond the two limits above.
 Tests that check the strict order of this section (main's closed-loop and
 chunk-yield suites) set `TOKENSPEED_SHORT_PROMPT_TOKENS=0`.
-**New prompts retain submission order by default.**
-`--enable-short-prefill-first` opts in to ordering by prompt tokens minus
+**New prompts retain submission order by default, except where mixed batches
+are on by default** (Gemma 3 and 4 without speculation, aggregated), which
+resolve `--enable-short-prefill-first` and `--defer-partial-prefill-after-complete`
+on; `--disable-short-prefill-first` and
+`--disable-defer-partial-prefill-after-complete` opt out. The C++ config
+defaults stay off; the Python server arguments resolve them.
+`--enable-short-prefill-first` orders by prompt tokens minus
 currently reusable Device or Host prefixes, plus any tokens replayed to
 regenerate replayable groups; equal work preserves submission order. Resident chunks retain priority. The policy applies to P and fused
 local prefill; D's remote admission and decode ordering are unchanged.
@@ -1704,7 +1709,9 @@ so on the P role too; §1.4).
 
 **Mixed prefill token budget** (`mixed_prefill_token_budget` `N`,
 `--mixed-prefill-token-budget`; fused role with mixed mode only, `N` at most
-`max_scheduled_tokens`; `0` is off). A round that carries decodes lets the
+`max_scheduled_tokens`; `0` is off). Server arguments resolve it to 4096 (capped by
+`--chunked-prefill-size`) where mixed batches are on by default, and leave it
+off elsewhere; an explicit value, `0` included, wins. A round that carries decodes lets the
 local-prefill phases (resident chunks and new prompts together) schedule at
 most `N` tokens, never less than `pending_prefill_reserve`, whatever the
 decode count or the prompt sizes. `N` also replaces the reference chunk

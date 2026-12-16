@@ -263,6 +263,31 @@ where the selected parallelism configuration permits them. They are on by
 default for Gemma 3 and 4 without speculation, and for Qwen2/Qwen2.5 and
 Qwen2.5-VL with SUFFIX speculation (vLLM's scheduler also mixes prefill and
 decode in every step); `--disable-mixed-batch` turns them off.
+
+#### Scheduler defaults with default mixed batches
+
+Where mixed batches are on by default (Gemma 3 and 4, no speculation, no PD
+disaggregation) the engine also resolves these scheduler settings, so a plain
+`tokenspeed serve <model> --tensor-parallel-size N ...` launch needs no tuning
+flags:
+
+| Setting | Default there | Opt-out or override |
+|---|---|---|
+| `--chunked-prefill-size` | `4096` (Gemma 4 was `8192`) | `--chunked-prefill-size N` |
+| `--mixed-prefill-token-budget` | `4096`, capped by the chunk size | `--mixed-prefill-token-budget N`; `0` restores the decode-count-aware bound |
+| `--enable-short-prefill-first` | on | `--disable-short-prefill-first` |
+| `--defer-partial-prefill-after-complete` | on (with short-prefill-first) | `--disable-defer-partial-prefill-after-complete` |
+
+Reason: with 16 decodes running, the decode-count-aware bound leaves about 1k
+prompt tokens per round, so a cold or evicted 40k-token prompt needs about 40
+rounds (c16 TTFT p90 22 s on Gemma 4 31B, TP=2, 131072 max length). A fixed
+4096-token budget removes that shrink, short-prefill-first orders new prompts
+by uncached work, and deferring keeps a partial chunk from delaying the
+prompts that complete in the same round. Every other deployment keeps its old
+defaults (no budget, submission order): other architectures, speculative
+decoding, PD disaggregation, and an explicit `--enable-mixed-batch` on an
+architecture that is not on by default. The same flags still enable the
+behavior there.
 A NaN or infinite prompt logprob terminates the request with a
 `NumericalError` exactly like NaN logits on a sampled token
 (`--enable-nan-detection`). The response never carries a non-finite value.
@@ -538,10 +563,12 @@ Trainer-side contract:
 | `--max-model-len` | Maximum sequence length. If omitted, TokenSpeed uses the model config. |
 | `--gpu-memory-utilization` | Fraction of GPU memory used for model weights and KV cache. Lower it to leave headroom. |
 | `--max-num-seqs` | Maximum number of active sequences the scheduler may process concurrently. |
-| `--chunked-prefill-size` | Token budget the scheduler may issue in one iteration; it also bounds the multimodal placeholder tokens one encoder call produces (an item larger than that runs alone). Defaults to `8192`. Set `-1` to disable chunked prefill. |
+| `--chunked-prefill-size` | Token budget the scheduler may issue in one iteration; it also bounds the multimodal placeholder tokens one encoder call produces (an item larger than that runs alone). Defaults to `8192`, and to `4096` where mixed batches are on by default (Gemma 3 and 4 without speculation). Set `-1` to disable chunked prefill. |
 | `--prefill-chunk-yield-tokens` | Prefill servers: the room, in tokens, a prefill chunk that cannot finish its prompt makes for bootstrapped prompts waiting behind it that fit whole (counted past their prefix hit), so they run complete in the same forward instead of waiting for the long prompt's chunk to pass. The chunk ends on an earlier page and gives up fewer than N plus one page, only while such prompts wait and only what they take, so the long prompt keeps about half of every round or more. `0` (default) is off; at most half of `--chunked-prefill-size`; a decode server ignores it ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
 | `--max-prefill-tokens` | Prefill token budget used when chunked prefill is disabled. Defaults to `8192`. |
-| `--enable-short-prefill-first` | Prefill and aggregated servers: rank new local prefills by remaining work after Device/Host prefix reuse, including replay work, with stable ties and oldest-request protection after eight successful bypasses. Resident chunks keep priority. Off by default, preserving submission order ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
+| `--enable-short-prefill-first`, `--disable-short-prefill-first` | Prefill and aggregated servers: rank new local prefills by remaining work after Device/Host prefix reuse, including replay work, with stable ties and oldest-request protection after eight successful bypasses. Resident chunks keep priority. On by default where mixed batches are on by default (Gemma 3 and 4 without speculation, see [scheduler defaults](#scheduler-defaults-with-default-mixed-batches)); everywhere else off by default, preserving submission order. The explicit flags win in both directions ([scheduler §1.1](../design/scheduler.md#11-head-of-line-an-incomplete-prefill-holds-the-queue)). |
+| `--defer-partial-prefill-after-complete`, `--disable-defer-partial-prefill-after-complete` | With short-prefill-first: once a round completes a prefill, a new prompt that cannot finish in the rest of the round's budget waits for the next round instead of joining as a partial chunk that delays the prompts completing now. Defaults on together with the default short-prefill-first, off otherwise. Has no effect without short-prefill-first. |
+| `--mixed-prefill-token-budget` | Mixed batches: the most prompt tokens (resident chunks and new prompts together) one round may schedule beside the running decodes. `0` keeps the decode-count-aware bound, which shrinks to about 1k tokens beside 16 decodes. Defaults to `4096` (capped by `--chunked-prefill-size`) where mixed batches are on by default, `0` otherwise. An explicit value implies `--enable-mixed-batch`, must not exceed `--chunked-prefill-size`, and needs `--disaggregation-mode null`. |
 | `--prefill-decode-interval` | After a round that runs a prefill chunk, run this many decode rounds before the next prefill round, unless no decode can run. Every chunk starts a new interval, but no prompt is held back more than this many decode rounds in total, so TTFT grows by at most this many decode steps and running decodes stall less often. Aggregated serving only. `0` (default) is off; nonzero values are mutually exclusive with the [DP prefill gate](../design/prefill-delay.md) ([scheduler §3.3](../design/scheduler.md#33-fused--one-engine-everything-local)). |
 | `--prefill-decode-min-interval` | After every round that runs a prefill chunk, run at least this many decode rounds before the next prefill round, unless no decode can run. Unlike `--prefill-decode-interval`, this floor still applies once a prompt has been held back for its full interval, so a long prompt's chunks alternate with decode rounds instead of stalling running decodes back to back. Aggregated serving only. `0` (default) is off; nonzero values are mutually exclusive with the [DP prefill gate](../design/prefill-delay.md). |
 | `--prefill-attempt-interval` | ALL attempt interval, in scheduling rounds, for the [DP prefill gate](../design/prefill-delay.md): every rank with decode work must also have eligible prefill work to open the window. Set together with `--prefill-any-attempt-interval`, with `1 <= ALL <= ANY`; leaving both unset (default) disables the gate. Aggregated (fused) serving only (`--disaggregation-mode null`); mutually exclusive with nonzero `--prefill-decode-interval` or `--prefill-decode-min-interval`. |
