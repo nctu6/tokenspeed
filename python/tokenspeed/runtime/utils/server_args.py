@@ -87,14 +87,12 @@ MIXED_BATCH_DEFAULT_ARCHITECTURES = frozenset(
     }
 )
 MIXED_BATCH_DEFAULT_CHUNK = 4096
-# Gemma 4 takes an 8192-token budget instead. The scheduler sizes the prefill
-# that rides beside decodes from a 4096-token reference chunk
-# (TOKENSPEED_MIXED_REF_CHUNK), so the larger budget only widens decode-free
-# rounds, e.g. a burst of short prompts prefilling in one forward.
+# Mixed rounds under speculation take an 8192-token chunk (below). Without
+# speculation the default stays MIXED_BATCH_DEFAULT_CHUNK for every validated
+# architecture: together with the mixed prefill budget, a larger chunk only let
+# co-arriving prompts prefill in one long forward (Gemma 4 31B, c4 TTFT p90
+# 1.94 s at 8192 against 1.52 s at 4096).
 MIXED_BATCH_LARGE_CHUNK = 8192
-MIXED_BATCH_LARGE_CHUNK_ARCHITECTURES = frozenset(
-    {"Gemma4ForConditionalGeneration", "Gemma4ForCausalLM"}
-)
 # Paged-MHA architectures whose SUFFIX-speculation rounds (verify windows
 # beside prompt chunks) run mixed by default, as vLLM's scheduler mixes
 # prefill and decode in every step; they take the 8192-token chunk.
@@ -548,9 +546,17 @@ class ServerArgs:
     # Mixed batches: the most prompt tokens a round that also carries decodes
     # may schedule; 0 keeps the decode-count-aware default
     # (docs/design/scheduler.md §3.3).
-    mixed_prefill_token_budget: int = 0
-    enable_short_prefill_first: bool = False
-    defer_partial_prefill_after_complete: bool = False
+    # None resolves in resolve_memory_and_scheduling: MIXED_BATCH_DEFAULT_CHUNK
+    # (capped by --chunked-prefill-size) when mixed batches are on by default,
+    # 0 otherwise; an explicit value, 0 included, is kept.
+    mixed_prefill_token_budget: int | None = None
+    # None resolves to on exactly when mixed batches are on by default without
+    # speculation (the validated aggregated paths), off otherwise. The explicit
+    # enable and disable flags win. See docs/design/scheduler.md.
+    enable_short_prefill_first: bool | None = None
+    # None follows the defaulted enable_short_prefill_first; it only acts
+    # together with short-prefill-first.
+    defer_partial_prefill_after_complete: bool | None = None
     # The fused engine's prefill-delay gate (docs/design/prefill-delay.md):
     # prefill work is held for a window of decode rounds and then batched, so
     # a scattered prompt does not interrupt every rank's decode. Unset keeps
@@ -1562,11 +1568,7 @@ class ServerArgs:
         if self.speculative_algorithm:
             self._mixed_batch_chunk = MIXED_BATCH_LARGE_CHUNK
             return any(a in MIXED_BATCH_SPECULATIVE_ARCHITECTURES for a in archs)
-        self._mixed_batch_chunk = (
-            MIXED_BATCH_LARGE_CHUNK
-            if any(a in MIXED_BATCH_LARGE_CHUNK_ARCHITECTURES for a in archs)
-            else MIXED_BATCH_DEFAULT_CHUNK
-        )
+        self._mixed_batch_chunk = MIXED_BATCH_DEFAULT_CHUNK
         return any(a in MIXED_BATCH_DEFAULT_ARCHITECTURES for a in archs)
 
     def resolve_memory_and_scheduling(self):
@@ -1592,12 +1594,37 @@ class ServerArgs:
                 )
             self.enable_mixed_batch = True
         # Mixed prefill+decode default (auto) and the chunk size it pairs with.
+        # Scheduling defaults that go with mixed batches switched on by default
+        # (validated paged-MHA architectures, no speculation, aggregated).
+        # Everything else, including an explicit --enable-mixed-batch, keeps
+        # the old scheduler defaults until the flags below are given.
+        sched_defaults = False
         if self.enable_mixed_batch is None:
             self.enable_mixed_batch = self._mixed_batch_by_default()
             if self.enable_mixed_batch and self.chunked_prefill_size is None:
                 self.chunked_prefill_size = getattr(
                     self, "_mixed_batch_chunk", MIXED_BATCH_DEFAULT_CHUNK
                 )
+            sched_defaults = bool(
+                self.enable_mixed_batch and not self.speculative_algorithm
+            )
+        if self.mixed_prefill_token_budget is None:
+            # The decode-count-aware bound shrinks to about 1k prompt tokens
+            # beside 16 decodes, so a long or evicted prompt needs dozens of
+            # rounds. A fixed budget keeps the whole chunk for new prompts.
+            chunk = self.chunked_prefill_size or 0
+            self.mixed_prefill_token_budget = (
+                min(MIXED_BATCH_DEFAULT_CHUNK, chunk)
+                if sched_defaults and chunk > 0
+                else 0
+            )
+        if self.enable_short_prefill_first is None:
+            self.enable_short_prefill_first = sched_defaults
+        if self.defer_partial_prefill_after_complete is None:
+            # Deferring only acts together with short-prefill-first.
+            self.defer_partial_prefill_after_complete = bool(
+                sched_defaults and self.enable_short_prefill_first
+            )
 
         # Set the chunked prefill token budget.
         if self.chunked_prefill_size is None:
@@ -3980,19 +4007,38 @@ class ServerArgs:
         parser.add_argument(
             "--enable-short-prefill-first",
             action="store_true",
+            dest="enable_short_prefill_first",
             default=ServerArgs.enable_short_prefill_first,
             help="Prefer new local prefill requests with less uncached work, with "
-            "oldest-request starvation protection. Off by default; resident "
-            "chunks retain priority. Applies to fused and prefill roles.",
+            "oldest-request starvation protection. Default: on where mixed "
+            "batches are on by default (Gemma 3 and 4 without speculation), off "
+            "otherwise. Resident chunks retain priority. Applies to fused and "
+            "prefill roles.",
+        )
+        parser.add_argument(
+            "--disable-short-prefill-first",
+            action="store_false",
+            dest="enable_short_prefill_first",
+            help="Keep submission order for new prefills, also where "
+            "short-prefill-first is on by default.",
         )
         parser.add_argument(
             "--defer-partial-prefill-after-complete",
             action="store_true",
+            dest="defer_partial_prefill_after_complete",
             default=ServerArgs.defer_partial_prefill_after_complete,
-            help="With --enable-short-prefill-first: once a round completes a "
-            "prefill, a new prompt that cannot finish in the rest of the round's "
-            "budget waits for the next round instead of adding a partial chunk "
-            "that delays the prompts completing now. Off by default.",
+            help="With short-prefill-first: once a round completes a prefill, a "
+            "new prompt that cannot finish in the rest of the round's budget "
+            "waits for the next round instead of adding a partial chunk that "
+            "delays the prompts completing now. Default: on together with the "
+            "default short-prefill-first, off otherwise.",
+        )
+        parser.add_argument(
+            "--disable-defer-partial-prefill-after-complete",
+            action="store_false",
+            dest="defer_partial_prefill_after_complete",
+            help="Let a new prompt add a partial chunk to a round that already "
+            "completes a prefill, also where deferring is on by default.",
         )
         parser.add_argument(
             "--enable-mixed-batch",
@@ -4051,11 +4097,13 @@ class ServerArgs:
             metavar="N",
             help="Mixed batches: the most prompt tokens (resident chunks and new "
             "prompts together) one round may schedule beside the running "
-            "decodes. The decodes are always scheduled first. Without it the "
-            "bound shrinks with the decode count, so a long decode batch leaves "
-            "little room for new prompts. Implies --enable-mixed-batch; at most "
-            "--chunked-prefill-size. Aggregated serving only. 0 (the default) "
-            "keeps the decode-count-aware bound.",
+            "decodes. The decodes are always scheduled first. 0 keeps the "
+            "decode-count-aware bound, which shrinks with the decode count "
+            "(about 1k tokens beside 16 decodes). Default: 4096, at most "
+            "--chunked-prefill-size, where mixed batches are on by default "
+            "(Gemma 3 and 4 without speculation); 0 otherwise. An explicit "
+            "value implies --enable-mixed-batch and must not exceed "
+            "--chunked-prefill-size. Aggregated serving only.",
         )
         parser.add_argument(
             "--enable-state-checkpoint-in-forward",

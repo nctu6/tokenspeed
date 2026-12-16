@@ -154,8 +154,10 @@ def make_config(
     Args:
         num_device_pages: Device LCM blocks including the null page.
         max_scheduled_tokens: Per-step prefill token budget.
-        enable_short_prefill_first: Opt in to remaining-work ordering with
-            oldest-request protection; False preserves submission order.
+        enable_short_prefill_first: Remaining-work ordering with
+            oldest-request protection; False preserves submission order. The
+            server arguments default it on where mixed batches are on by
+            default; this function takes the resolved value.
         defer_partial_prefill_after_complete: With short-prefill-first, a new prompt that
             cannot finish in the rest of a round that already completes a prefill waits
             for the next round.
