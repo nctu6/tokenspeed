@@ -6807,16 +6807,18 @@ TEST_F(StreamingSinkSuite, DuplicateRegistrationsAreDroppedAtDrain) {
     r2.max_cached_prefix_tokens = 0;
     ExecutionPlan finalize2 = RunToFinalize(r2);
     EXPECT_FALSE(FindWriteBack(finalize2).has_value()) << "already-indexed keys must not re-emit a write-back";
-    // r1's finish found the Host pool fully in flight, so its tail never
-    // reached Host; r2's identical tail is the first store of that key and
-    // replaces two committed, unpinned entries in the 6-page pool.
+    // r1's prompt end offered seven pages (4 Full + 3 SWA: the windows behind
+    // 8 and behind 6) and its tail to a 6-page Host pool, so one SWA window
+    // block and the tail never reached Host; r2's identical keys are the first
+    // stores of those three and replace three committed, unpinned entries.
     ExecutionPlan finish2 = FinishAndReap("r2");
     auto finish_wb2 = FindWriteBack(finish2);
     ASSERT_TRUE(finish_wb2.has_value());
-    EXPECT_EQ(finish_wb2->src_pages.at(0).size(), 2u) << "the tail with token 9001, in both groups";
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 2)
-        << "duplicate candidates are unpinned at drain; only the tail's sources are pinned";
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 4);
+    EXPECT_EQ(finish_wb2->src_pages.at(0).size(), 3u)
+        << "the tail with token 9001, in both groups, and the SWA window block r1 could not store";
+    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 3)
+        << "duplicate candidates are unpinned at drain; only the three new keys' sources are pinned";
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 3);
     SendWriteBackDone(finish_wb2->op_ids.at(0));
     EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 6);
     EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
@@ -6868,7 +6870,7 @@ TEST_F(StreamingSinkSuite, CommittedColdEntriesAreReplacedWhenHostPoolIsFull) {
 TEST_F(StreamingSinkSuite, SameRoundDuplicateKeysDedupeAtDrain) {
     // Host pool with headroom (12 usable) so duplicates are dropped by the drain's batch
     // dedupe, NOT by pool exhaustion: two IDENTICAL prompts registering in one round drain
-    // 12 candidates into 6 pairs.
+    // 14 candidates into 7 pairs (4 Full + 3 SWA: the windows behind 8 and behind 6).
     config_.host_allocator.total_pages = 13;
     config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
@@ -6883,8 +6885,8 @@ TEST_F(StreamingSinkSuite, SameRoundDuplicateKeysDedupeAtDrain) {
     auto stream_wb = FindWriteBack(finalize);
     ASSERT_TRUE(stream_wb.has_value());
     ASSERT_EQ(stream_wb->op_ids.size(), 1u);
-    EXPECT_EQ(stream_wb->src_pages.at(0).size(), 6u) << "each Full+SWA key must be emitted at most once";
-    EXPECT_EQ(scheduler_->HostPoolFreeBlocks(), 6) << "duplicates must not consume extra host pages";
+    EXPECT_EQ(stream_wb->src_pages.at(0).size(), 7u) << "each Full+SWA key must be emitted at most once";
+    EXPECT_EQ(scheduler_->HostPoolFreeBlocks(), 5) << "duplicates must not consume extra host pages";
     EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0);
 
     // Both prompts end with the same generated tokens, so their tails share
@@ -6897,13 +6899,13 @@ TEST_F(StreamingSinkSuite, SameRoundDuplicateKeysDedupeAtDrain) {
     EXPECT_EQ(tail_wb->src_pages.at(0).size(), 2u);
     SendForwardDone("r2", {9002});
     EXPECT_FALSE(FindWriteBack(PlanOnce()).has_value()) << "same-round duplicates must be dropped";
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 8)
+    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start - 9)
         << "one pinned source per emitted key; the dropped duplicates pin nothing";
 
     SendWriteBackDone(stream_wb->op_ids.at(0));
     SendWriteBackDone(tail_wb->op_ids.at(0));
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 8);
-    EXPECT_EQ(scheduler_->HostPoolFreeBlocks(), 4) << "the eight cached host pages remain occupied";
+    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 9);
+    EXPECT_EQ(scheduler_->HostPoolFreeBlocks(), 3) << "the nine cached host pages remain occupied";
     EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start) << "the ACKs return the pinned sources";
 }
 
@@ -6998,20 +7000,21 @@ protected:
         return write_backs;
     }
 
-    // r1 (tokens 1..8, two generated) indexes 8 host entries (4 Full + 2 SWA
-    // at finalize, the one-token tail in both groups at finish); two churn
+    // r1 (tokens 1..8, two generated) indexes 9 host entries (4 Full + 3 SWA
+    // at finalize -- the windows behind 8 and behind the page boundary below
+    // it, 6 -- and the one-token tail in both groups at finish); two churn
     // requests then flood the free list so r1's pages survive ONLY on the
-    // host tier (one churn evicts six of r1's eight; the second, finding the
-    // pool full, evicts the oldest entries first: r1's last two).
+    // host tier (the first churn evicts most of r1's entries; the second,
+    // finding the pool full, evicts the oldest entries first: r1's last ones).
     void SeedHostThenEvictDevice() {
         auto wb1 = RunSinkLifecycle(MakeRequestSpec("r1", /*num_pages=*/4));
         ASSERT_EQ(wb1.size(), 2u);
         for (const auto& wb : wb1) {
             SendWriteBackDone(wb.op_ids.at(0));
         }
-        ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 8);
+        ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 9);
         // Host cache entries retain their host blocks until host eviction.
-        ASSERT_EQ(scheduler_->HostPoolFreeBlocks(), 40);
+        ASSERT_EQ(scheduler_->HostPoolFreeBlocks(), 39);
 
         for (const auto& [id, start] : {std::pair{"churn", 501}, std::pair{"churn2", 801}}) {
             auto wb3 = RunSinkLifecycle(MakeRequestSpec(id, /*num_pages=*/5, start));
@@ -7020,7 +7023,7 @@ protected:
                 SendWriteBackDone(wb.op_ids.at(0));
             }
         }
-        ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 26) << "per churn 5 Full + 2 SWA + its tail in both groups";
+        ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 29) << "per churn 5 Full + 3 SWA + its tail in both groups";
         ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 16) << "every seeding request fully retired";
     }
 };
@@ -7142,12 +7145,14 @@ TEST_F(HostHitSuite, AbandonedAdmissionUnpins) {
     Submit(MakeRequestSpec("filler", /*num_pages=*/5, /*start=*/701));
     PlanOnce();
     SendForwardDone("filler", {9001});
-    ExecutionPlan filler_finalize = PlanOnce();  // finalization slides three expired SWA pages: free = 7
+    // Finalization slides the expired SWA pages but publishes the window behind
+    // the page boundary below the prompt end, which keeps one of them: free = 6.
+    ExecutionPlan filler_finalize = PlanOnce();
     auto filler_wb = FindWriteBack(filler_finalize);
     ASSERT_TRUE(filler_wb.has_value());
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 7);
+    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 6);
 
-    // r2's host match takes 6 pins, but the gate needs 4 + 6 ext > 7 free: the
+    // r2's host match takes 6 pins, but the gate needs 4 + 6 ext > 6 free: the
     // abandoning return must give the pins back.
     Submit(MakeRequestSpec("r2", /*num_pages=*/5));
     ExecutionPlan blocked = PlanOnce();

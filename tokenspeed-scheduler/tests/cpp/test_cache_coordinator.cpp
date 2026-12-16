@@ -6019,7 +6019,10 @@ TEST(SwaRegistrationTest, UnalignedEndpointPublishesTrailingFullPages) {
     ASSERT_TRUE(coord.Admit(coord.ProbePrefix({}), demands, progress, /*copy_in_blocks=*/{},
                             /*copy_in_point=*/std::nullopt, std::nullopt,
                             /*evict_blocks_past_segments=*/false, /*session_id=*/{}, /*cache_group_id=*/{}));
-    EXPECT_FALSE(coord.GroupPrefixIndex(0).Contains(pool, Key(hashes[0], 0)));
+    // The window behind the newest page boundary 12 is rows [4, 12) (pages 1
+    // and 2); the endpoint also publishes the window behind the page boundary
+    // below it, 8, which is rows [0, 8) and reaches page 0.
+    EXPECT_TRUE(coord.GroupPrefixIndex(0).Contains(pool, Key(hashes[0], 0)));
     EXPECT_TRUE(coord.GroupPrefixIndex(0).Contains(pool, Key(hashes[1], 0)));
     EXPECT_TRUE(coord.GroupPrefixIndex(0).Contains(pool, Key(hashes[2], 0)));
     coord.Free(tables);
@@ -10264,8 +10267,9 @@ TEST(SegmentEvictionWithoutStateTest, ASetAbsorbsTheSetsBelowIt) {
 
 // A sliding window's block only shortens which boundaries its prefix resumes
 // at, so it leaves alone even when evicting by segments: the finish published
-// the two window blocks behind 16 (window 8), the oldest candidates; the fresh
-// request's two blocks take their parents, and no Full page goes.
+// the three window blocks behind 16 and behind the page boundary below it, 12
+// (window 8), the oldest candidates; the fresh request's two blocks take two
+// of their parents, and no Full page goes.
 TEST(SegmentEvictionWithoutStateTest, SlidingWindowBlocksStillLeaveAlone) {
     constexpr std::int32_t kP = 4;
     BlockPool pool(/*num_lcm_blocks=*/8, {1, 1});
@@ -10288,14 +10292,14 @@ TEST(SegmentEvictionWithoutStateTest, SlidingWindowBlocksStillLeaveAlone) {
                                 CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
                                 /*publish_state=*/false);
     coordinator.Free(tables);
-    ASSERT_EQ(coordinator.GroupPrefixIndex(1).NumEntries(pool), 2);
+    ASSERT_EQ(coordinator.GroupPrefixIndex(1).NumEntries(pool), 3);
     const std::vector<CacheBlockRef> held = pool.AcquireBlocks(0, pool.NumEmptyLcmBlocks());
 
     std::vector<BlockTable> next(2);
     ASSERT_TRUE(AdmitForTest(coordinator, next, kP));
-    EXPECT_EQ(coordinator.GroupPrefixIndex(1).NumEntries(pool), 0);
+    EXPECT_EQ(coordinator.GroupPrefixIndex(1).NumEntries(pool), 1);
     EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 4);
-    EXPECT_EQ(coordinator.DeviceEvictions().admission.blocks, 2u) << "the two window blocks";
+    EXPECT_EQ(coordinator.DeviceEvictions().admission.blocks, 2u) << "two of the window blocks";
     coordinator.Free(next);
 }
 
@@ -10342,10 +10346,11 @@ TEST(SegmentEvictionWithoutAClosedGroupTest, TheClimbStopsBelowAPageTheDeviceDoe
 }
 
 // The same over the pages a sliding window left behind: a window of two pages
-// keeps blocks at the last two of four pages, over the checkpoint at 16. The
-// fresh request needs three parents, all held but those the cache fills: the
-// checkpoint's segment climbs to the window's first page and no further, and
-// takes in the two window blocks, chosen alone before it.
+// keeps blocks at the last three of four pages (the windows behind 16 and
+// behind the page boundary below it, 12), over the checkpoint at 16. The fresh
+// request needs three parents, all held but those the cache fills: the
+// checkpoint's segment climbs to the windows' first page and no further, and
+// takes in the three window blocks, chosen alone before it.
 TEST(SegmentEvictionWithoutAClosedGroupTest, TheClimbStopsBelowAPageTheWindowLeftBehind) {
     constexpr std::int32_t kP = 4;
     BlockPool pool(/*num_lcm_blocks=*/8, {1, 1});
@@ -10368,8 +10373,8 @@ TEST(SegmentEvictionWithoutAClosedGroupTest, TheClimbStopsBelowAPageTheWindowLef
                                 CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
                                 /*publish_state=*/true);
     coordinator.Free(tables);
-    ASSERT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 2);
-    ASSERT_FALSE(tree.Find(ContentHash{hashes[1]})->OnDevice());
+    ASSERT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 3);
+    ASSERT_TRUE(tree.Find(ContentHash{hashes[1]})->OnDevice());
     ASSERT_TRUE(tree.Find(ContentHash{hashes[2]})->OnDevice());
     const std::vector<CacheBlockRef> held = pool.AcquireBlocks(0, pool.NumEmptyLcmBlocks());
 
@@ -10378,13 +10383,13 @@ TEST(SegmentEvictionWithoutAClosedGroupTest, TheClimbStopsBelowAPageTheWindowLef
     // The plan's drain finds no Host room: the segment is dropped.
     std::vector<CacheCoordinator::EvictedSegment> segments = coordinator.TakeEvictedSegments();
     ASSERT_EQ(segments.size(), 1u);
-    EXPECT_EQ(segments[0].members.size(), 3u);
+    EXPECT_EQ(segments[0].members.size(), 4u);
     coordinator.SettleEvictedSegment(std::move(segments[0]), /*placed_on_host=*/false);
     EXPECT_EQ(coordinator.GroupPrefixIndex(0).NumEntries(pool), 0);
     EXPECT_EQ(coordinator.GroupPrefixIndex(1).NumEntries(pool), 0);
-    // The two window blocks and the checkpoint.
+    // The three window blocks and the checkpoint.
     const CacheCoordinator::DeviceEvictionStats& evictions = coordinator.DeviceEvictions();
-    EXPECT_EQ(evictions.admission.blocks, 3u);
+    EXPECT_EQ(evictions.admission.blocks, 4u);
     EXPECT_EQ(evictions.stranded_suffix.blocks, 0u);
     EXPECT_EQ(tree.Size(), 0u);
     coordinator.Free(next);
