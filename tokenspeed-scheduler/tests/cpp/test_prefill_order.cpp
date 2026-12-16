@@ -390,6 +390,51 @@ TEST_P(ShortPrefillOrderTest, ResidentPrefillKeepsItsPlaceWhenAShortPromptArrive
     EXPECT_EQ(FindForwardBatch(next)->input_lengths, (std::vector<std::int32_t>{64}));
 }
 
+// Short-prompt admission ahead of a resident long prefill judges a prompt by
+// the work left after its prefix hit, as the ranked path does, not by its
+// whole length: a long prompt that is nearly all cached is short work. Budget
+// 64, long_prefill_floor 16: a prompt joins whole when at most 48 tokens
+// (64 tokens at most) remain to compute.
+TEST_P(ShortPrefillOrderTest, MostlyCachedLongPromptJoinsAheadOfAResidentLongPrefill) {
+    Seed(RequestSpec{.request_id = "seed", .tokens = MakeTokens(96), .max_new_tokens = 1});
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    Start({RequestSpec{.request_id = "resident", .tokens = MakeTokens(256, 101), .max_new_tokens = 1}});
+    Land(PlanOnce());  // the resident has 192 tokens left, more than a short prompt
+    Start({RequestSpec{.request_id = "hit", .tokens = MakeTokens(97), .max_new_tokens = 1}});
+    const auto plan = PlanOnce();
+    const auto* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    ASSERT_GE(batch->request_ids.size(), 2u);
+    EXPECT_EQ(batch->request_ids.front(), "hit");
+    EXPECT_EQ(batch->extend_prefix_lens.front(), 96);
+    EXPECT_EQ(batch->input_lengths.front(), 1);
+    EXPECT_EQ(batch->request_ids.back(), "resident");
+    Land(plan);
+}
+TEST_P(ShortPrefillOrderTest, ColdLongPromptStaysBehindAResidentLongPrefill) {
+    Seed(RequestSpec{.request_id = "seed", .tokens = MakeTokens(96), .max_new_tokens = 1});
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    Start({RequestSpec{.request_id = "resident", .tokens = MakeTokens(256, 101), .max_new_tokens = 1}});
+    Land(PlanOnce());
+    Start({RequestSpec{.request_id = "cold", .tokens = MakeTokens(97, 701), .max_new_tokens = 1}});
+    const auto plan = PlanOnce();
+    const auto* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"resident"}));
+    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{64}));
+}
+TEST_P(ShortPrefillOrderTest, CachedPromptWithMuchNewWorkStaysBehindAResidentLongPrefill) {
+    Seed(RequestSpec{.request_id = "seed", .tokens = MakeTokens(64), .max_new_tokens = 1});
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    Start({RequestSpec{.request_id = "resident", .tokens = MakeTokens(256, 101), .max_new_tokens = 1}});
+    Land(PlanOnce());
+    // 64 cached tokens, 65 to compute: more than the round leaves beside the resident's floor.
+    Start({RequestSpec{.request_id = "bulky", .tokens = MakeTokens(129), .max_new_tokens = 1}});
+    const auto plan = PlanOnce();
+    const auto* batch = FindForwardBatch(plan);
+    ASSERT_NE(batch, nullptr);
+    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"resident"}));
+}
 TEST_P(ShortPrefillYieldOrderTest, CarriedFirstAdmissionsProtectTheOldestWaitingPrompt) {
     Start({RequestSpec{.request_id = "resident", .tokens = MakeTokens(224, 101), .max_new_tokens = 1}});
     Land(PlanOnce());
