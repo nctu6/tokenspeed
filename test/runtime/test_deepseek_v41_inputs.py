@@ -825,6 +825,8 @@ def test_executor_input_capacity_covers_decode_capture(
         enable_nan_detection=False,
         enable_speculative_sampling=False,
         state_checkpoint_in_forward=False,
+        lora_modules=(),
+        suffix_decoding=None,
     )
     runner = SimpleNamespace(
         mapping=Mapping(rank=0, world_size=pp_size, pp_size=pp_size),
@@ -872,6 +874,7 @@ def test_target_runner_passes_model_kwargs_not_context_tensors(buffers, mode):
     runner = ModelRunner.__new__(ModelRunner)
     runner.model = Model()
     runner.is_generation = True
+    runner.model_config = SimpleNamespace(requires_request_token_history=False)
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.model_runner = runner
     executor.input_buffers = ib
@@ -964,7 +967,9 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     runner = ModelRunner.__new__(ModelRunner)
     runner.model = SimpleNamespace(forward=forward)
     runner.is_generation = True
+    runner.model_config = SimpleNamespace(requires_request_token_history=False)
     executor = ModelExecutor.__new__(ModelExecutor)
+    executor.lora_manager = None
     executor.device = ib.device
     # autotune() runs its dummy forwards on the serving stream.
     executor.device_module = torch.get_device_module(ib.device)
@@ -1122,7 +1127,10 @@ def test_execute_idle_forward_passes_empty_engram_views(buffers):
     executor.runtime_states = runtime
     executor.attn_backend = SimpleNamespace()
     executor.token_to_kv_pool = SimpleNamespace()
-    executor.model_runner = SimpleNamespace(forward=forward)
+    executor.model_runner = SimpleNamespace(
+        model_config=SimpleNamespace(requires_request_token_history=False),
+        forward=forward,
+    )
     executor.forward_step = SimpleNamespace(can_run=lambda bs, ctx: False)
     executor.drafter = None
     executor.execute_idle_forward(

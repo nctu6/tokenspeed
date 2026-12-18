@@ -88,11 +88,11 @@ def _same_selection(graph_out, eager_out):
 @pytest.mark.parametrize("mode", ["full", "source", "reindex"])
 def test_prefill_topk_graph_matches_eager(mode):
     from tokenspeed_kernel.ops.attention.dsv41.deep_gemm import (
-        is_hopper_indexer_available,
+        is_fp8_indexer_available,
     )
 
-    if not is_hopper_indexer_available():
-        pytest.skip("requires the Hopper DeepGEMM indexer")
+    if not is_fp8_indexer_available():
+        pytest.skip("requires the DeepGEMM FP8 indexer")
     g = torch.Generator(device="cuda").manual_seed(0)
     cache = _cache(g)
     graphs = V41PrefillTopkGraphs(torch.device("cuda"))

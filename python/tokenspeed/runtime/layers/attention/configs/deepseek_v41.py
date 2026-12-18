@@ -61,8 +61,8 @@ class DeepseekV41Config(SoftmaxAttnConfig):
     attention_query_group: tuple[int, ...]
     indexer_query_rank: int
     indexer_query_group: tuple[int, ...]
-    # Attention-TP ranks that may shard decode indexer rows
-    # (TOKENSPEED_DSV41_DECODE_INDEXER_TP); independent of prefill QCP.
+    # This rank and the attention-TP group that regroups decode heads
+    # (decode_attention_exchange_min_tokens); independent of prefill QCP.
     indexer_decode_rank: int = 0
     indexer_decode_group: tuple[int, ...] = ()
     # Decode forwards of at least this many rows regroup heads over the
