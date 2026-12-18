@@ -292,7 +292,11 @@ def test_idle_rank_hands_history_drafts_an_empty_view() -> None:
     executor.runtime_states = runtime
     executor.attn_backend = SimpleNamespace()
     executor.token_to_kv_pool = SimpleNamespace()
-    executor.model_runner = SimpleNamespace(forward=lambda ctx, **kwargs: None)
+    # The target model reads no history; only the drafter's view is asserted.
+    executor.model_runner = SimpleNamespace(
+        model_config=SimpleNamespace(requires_request_token_history=False),
+        forward=lambda ctx, **kwargs: None,
+    )
     executor.forward_step = SimpleNamespace(can_run=lambda bs, ctx: False)
     executor.drafter = SimpleNamespace(
         idle_forward_global_num_tokens=lambda tokens, bs, *, global_num_decodes: [
