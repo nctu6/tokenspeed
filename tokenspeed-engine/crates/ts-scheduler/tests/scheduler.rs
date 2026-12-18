@@ -39,6 +39,11 @@ fn interpreter() {
         // The test binary is not in a Python prefix; point at the one the
         // crate was built against.
         std::env::set_var("PYTHONHOME", env!("TS_SCHEDULER_TEST_PYTHONHOME"));
+        // These tests count the Host copies of a prefill and its finish, so they
+        // run the eager policy. The scheduler's default ("reuse") copies a page
+        // only once a later admission hits it. Set here, inside the Once, before
+        // any scheduler reads the environment.
+        std::env::set_var("TOKENSPEED_KVSTORE_WRITE_POLICY", "eager");
         Python::initialize();
         Python::attach(|py| {
             let module = ts_scheduler::python_module(py).unwrap();

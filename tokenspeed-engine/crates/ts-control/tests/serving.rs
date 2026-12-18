@@ -84,6 +84,11 @@ fn interpreter() {
     static START: Once = Once::new();
     START.call_once(|| {
         std::env::set_var("PYTHONHOME", env!("TS_CONTROL_TEST_PYTHONHOME"));
+        // These tests count the Host copies of a prefill and its finish, so they
+        // run the eager policy. The scheduler's default ("reuse") copies a page
+        // only once a later admission hits it. Set here, inside the Once, before
+        // any scheduler reads the environment.
+        std::env::set_var("TOKENSPEED_KVSTORE_WRITE_POLICY", "eager");
         Python::initialize();
         Python::attach(|py| {
             let module = ts_scheduler::python_module(py).unwrap();
@@ -2256,11 +2261,14 @@ async fn a_request_generates_its_budget() {
         let last = chunks.last().unwrap();
         assert_eq!(last.finish_reason.as_deref(), Some("length"));
         assert_eq!((last.prompt_tokens, last.completion_tokens), (5, 3));
-        // Release precedes the final output. The overlap schedule ran one
-        // more decode before the finish committed.
+        // Release precedes the final output. The overlap schedule plans the
+        // next decode before the last token commits, but the scheduler skips a
+        // decode whose output the forwards in flight already cover
+        // (`Request::DeclaredBudgetCoveredByInFlight`), so no depth runs one
+        // past the budget.
         assert_eq!(
             engine.released(),
-            [("r1".to_owned(), 3 + depth as i32)],
+            [("r1".to_owned(), 3)],
             "depth {depth}"
         );
     }
@@ -3575,7 +3583,8 @@ async fn an_idle_data_parallel_rank_forwards_with_the_busy_one() {
         tokens(&run(&engine.client, pinned).await),
         [1000, 1001, 1002]
     );
-    assert_eq!(engine.released_on(1), [("s0".to_owned(), 3 + 1)]);
+    // The overlap schedule (depth 1) runs no decode past the budget.
+    assert_eq!(engine.released_on(1), [("s0".to_owned(), 3)]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
