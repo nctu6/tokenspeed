@@ -51,7 +51,7 @@ from tokenspeed_kernel.ops.residual.triton import (
     mhc_pre_mix_hc4,
     triton_mhc_post,
 )
-from tokenspeed_kernel.platform import pdl_enabled
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -258,6 +258,10 @@ def _case_rmsnorm_fp8_group32_swizzled():
 
 
 def _case_rope_quantize_fp8_grouped():
+    # Its packed scales use DeepGEMM's SM100 MN-major layout; no kernel is
+    # registered below sm100 (see test_dsv41_grouped_fp8_projection.py).
+    if not current_platform().is_blackwell:
+        pytest.skip("grouped FP8 RoPE quantization is Blackwell-only")
     torch.manual_seed(107)
     # 37 tokens: programs past T (aligned to 4) only zero padding scale rows,
     # and they must wait too.
