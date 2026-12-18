@@ -233,6 +233,7 @@ def test_mixed_round_preserves_prefill_outputs():
 
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.sampling_backend = backend
+    executor.drafter = None
     executor._simulated_accept_length = None
     executor.input_buffers = SimpleNamespace(
         input_lengths_buf=torch.ones(MAX_BS, dtype=torch.int32, device="cuda")
@@ -322,6 +323,7 @@ def test_mixed_round_preserves_prefill_logprobs():
 
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.sampling_backend = backend
+    executor.drafter = None
     executor._simulated_accept_length = None
     executor.input_buffers = SimpleNamespace(
         input_lengths_buf=torch.ones(MAX_BS, dtype=torch.int32, device="cuda")
@@ -412,6 +414,7 @@ def test_mixed_round_takes_fused_argmax_ids():
     )
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.sampling_backend = backend
+    executor.drafter = None
     executor._simulated_accept_length = None
     executor.input_buffers = SimpleNamespace(
         input_lengths_buf=torch.ones(MAX_BS, dtype=torch.int32, device="cuda")

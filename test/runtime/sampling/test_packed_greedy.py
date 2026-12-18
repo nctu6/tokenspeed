@@ -150,6 +150,7 @@ def test_backend_verification_and_nan_guard_keep_request_ownership(
         # executor's verification dispatch and acceptance finalization.
         executor = ModelExecutor.__new__(ModelExecutor)
         executor.sampling_backend = backend
+        executor.drafter = None
         executor.tree_spec = None
         executor._simulated_accept_length = None
         tokens, lengths = executor._sample_and_verify(output, info, ctx, candidates)
