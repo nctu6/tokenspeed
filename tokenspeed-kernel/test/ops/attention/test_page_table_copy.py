@@ -18,10 +18,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""``copy_page_table`` must match a torch oracle: ``out[:live_rows,
-:source_cols] == source[:live_rows]`` and every other entry of ``out`` is 0,
-even when ``out`` starts out full of stale page IDs. ``source`` itself must
-never change."""
+"""``copy_page_table`` and the fused ``copy_page_tables`` must match a torch
+oracle: ``out[:live_rows, :source_cols] == source[:live_rows]`` and every other
+entry of ``out`` is 0, even when ``out`` starts out full of stale page IDs.
+``source`` itself must never change."""
 
 from __future__ import annotations
 
@@ -139,7 +139,7 @@ def test_no_recompile_across_rows_live_rows_and_cols():
     page_table.copy_page_table(source, out, 64)
     torch.cuda.synchronize()
 
-    with assert_no_triton_compile(page_table._copy_page_table_kernel):
+    with assert_no_triton_compile(page_table._copy_page_tables_kernel):
         for rows, cols, source_cols, live_rows in (
             (1, 1024, 1024, 1),
             (1, 1024, 1024, 0),
@@ -192,3 +192,114 @@ class TestValidation:
         out = torch.zeros((2, 4), dtype=torch.int32, device="cuda")
         with pytest.raises(ValueError, match="capacity"):
             page_table.copy_page_table(source, out, 2)
+
+
+def _fused_case(shapes, live_rows, device):
+    """Random sources and stale outs for ``shapes`` = [(out_shape, source_cols)]."""
+    sources, outs = [], []
+    for (rows, cols), source_cols in shapes:
+        sources.append(
+            torch.randint(
+                1, 1000, (rows, source_cols), dtype=torch.int32, device=device
+            )
+        )
+        outs.append(torch.full((rows, cols), _STALE, dtype=torch.int32, device=device))
+    expected = [
+        _oracle(s, tuple(o.shape), live_rows).to(device) for s, o in zip(sources, outs)
+    ]
+    before = [s.clone() for s in sources]
+    return sources, outs, expected, before
+
+
+# Four tables of different widths and row strides, like the V4.1 cache groups,
+# then more than one launch's worth.
+_FUSED_SHAPES = [
+    [((8, 4096), 100)],
+    [((8, 4096), 100), ((8, 1025), 1), ((8, 70000), 66560), ((8, 16), 16)],
+    [((8, 4096), 100), ((8, 33), 5), ((8, 2048), 2048)] * 2,
+]
+
+
+@pytest.mark.parametrize("shapes", _FUSED_SHAPES)
+@pytest.mark.parametrize("live_rows", [0, 3, 8])
+def test_cpu_fused_copy_matches_oracle(shapes, live_rows):
+    torch.manual_seed(0)
+    sources, outs, expected, before = _fused_case(shapes, live_rows, "cpu")
+    page_table.copy_page_tables(sources, outs, live_rows)
+    for out, want, source, kept in zip(outs, expected, sources, before):
+        assert torch.equal(out, want)
+        assert torch.equal(source, kept)
+
+
+if torch.cuda.is_available():
+
+    @pytest.mark.parametrize("shapes", _FUSED_SHAPES)
+    @pytest.mark.parametrize("live_rows", [0, 3, 8])
+    def test_cuda_fused_copy_matches_oracle(shapes, live_rows):
+        torch.manual_seed(0)
+        sources, outs, expected, before = _fused_case(shapes, live_rows, "cuda")
+        page_table.copy_page_tables(sources, outs, live_rows)
+        torch.cuda.synchronize()
+        for out, want, source, kept in zip(outs, expected, sources, before):
+            assert torch.equal(out, want)
+            assert torch.equal(source, kept)
+
+    def test_cuda_fused_copy_reads_sources_that_share_one_storage():
+        # The V4.1 router hands out per-group views of one packed device tensor.
+        torch.manual_seed(0)
+        packed = torch.randint(1, 1000, (4, 8, 50), dtype=torch.int32, device="cuda")
+        sources = [packed[g, :, : 10 + 10 * g] for g in range(4)]
+        outs = [
+            torch.full((8, 300 * (g + 1)), _STALE, dtype=torch.int32, device="cuda")
+            for g in range(4)
+        ]
+        want = [_oracle(s, tuple(o.shape), 5).to("cuda") for s, o in zip(sources, outs)]
+        page_table.copy_page_tables(sources, outs, 5)
+        torch.cuda.synchronize()
+        for out, expected in zip(outs, want):
+            assert torch.equal(out, expected)
+
+    def test_fused_copy_no_recompile_across_rows_live_rows_and_cols():
+        def tables(rows, widths, source_cols):
+            sources = [
+                torch.randint(
+                    1, 1000, (rows, source_cols), dtype=torch.int32, device="cuda"
+                )
+                for _ in widths
+            ]
+            outs = [
+                torch.full((rows, w), _STALE, dtype=torch.int32, device="cuda")
+                for w in widths
+            ]
+            return sources, outs
+
+        sources, outs = tables(64, (524288, 4096, 2048, 1024), 1000)
+        page_table.copy_page_tables(sources, outs, 64)
+        torch.cuda.synchronize()
+        with assert_no_triton_compile(page_table._copy_page_tables_kernel):
+            for rows, widths, source_cols, live_rows in (
+                (1, (1024, 1024, 1024, 1024), 1024, 1),
+                (2, (2048, 1024, 33, 17), 17, 0),
+                (17, (4096, 1023, 2048, 1025), 513, 9),
+                (64, (524288, 4096, 2048, 1024), 1000, 63),
+                (256, (1023, 1025, 4096, 2048), 511, 128),
+            ):
+                sources, outs = tables(rows, widths, source_cols)
+                page_table.copy_page_tables(sources, outs, live_rows)
+            torch.cuda.synchronize()
+
+    def test_fused_copy_validates_each_pair():
+        good_source = torch.ones((2, 4), dtype=torch.int32, device="cuda")
+        good_out = torch.zeros((2, 4), dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match="int32"):
+            page_table.copy_page_tables(
+                [good_source, good_source.long()], [good_out, good_out], 1
+            )
+        with pytest.raises(ValueError, match="capacity"):
+            page_table.copy_page_tables(
+                [good_source, torch.ones((2, 8), dtype=torch.int32, device="cuda")],
+                [good_out, good_out],
+                1,
+            )
+        with pytest.raises(ValueError, match="destination"):
+            page_table.copy_page_tables([good_source], [], 1)

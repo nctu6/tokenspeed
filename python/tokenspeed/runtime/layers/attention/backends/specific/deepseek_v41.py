@@ -645,16 +645,20 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             self._prefill_kv_batch = None
         meta = self._decode_view(bs, num_tokens)
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
-            copy_page_table,
+            copy_page_tables,
         )
 
         for gid, dest in meta.block_tables.items():
-            src = block_tables[gid]
-            if src.shape[1] > dest.shape[1]:
+            if block_tables[gid].shape[1] > dest.shape[1]:
                 raise ValueError(
                     f"V4.1 {gid} table exceeds initialized context capacity"
                 )
-            copy_page_table(src, dest, actual_bs)
+        # One launch refreshes every group's persistent table.
+        copy_page_tables(
+            [block_tables[gid] for gid in meta.block_tables],
+            list(meta.block_tables.values()),
+            actual_bs,
+        )
         meta.num_extends = num_extends
         self.forward_metadata = self.forward_decode_metadata = meta
         self._prefill_query_shard = None

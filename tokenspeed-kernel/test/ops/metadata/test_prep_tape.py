@@ -2,7 +2,7 @@
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.metadata import PrepTape, Reg
+from tokenspeed_kernel.ops.metadata import NUM_REGS, PrepTape, Reg
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
@@ -155,3 +155,45 @@ def test_filltail_rejects_a_width_it_cannot_address():
     tape = PrepTape("cuda")
     with pytest.raises(TypeError):
         tape.filltail(torch.zeros(4, dtype=torch.int16, device="cuda"), Reg.BS, 4, 0)
+
+
+def test_caller_owned_registers_ride_the_callers_upload():
+    # The registers live inside a larger device block that the caller fills
+    # with one copy; the tape reads them from there and uploads nothing itself.
+    block = torch.zeros(NUM_REGS + 8, dtype=torch.int64, device="cuda")
+    dst = torch.arange(16, dtype=torch.int32, device="cuda")
+    tape = PrepTape("cuda", regs_dev=block[:NUM_REGS])
+    tape.filltail(dst, Reg.BS, 16, -7)
+    tape.finalize()
+    for bs in (5, 16, 0):
+        host = torch.zeros(NUM_REGS + 8, dtype=torch.int64).pin_memory()
+        tape.write_regs({Reg.BS: bs}, host[:NUM_REGS])
+        host[NUM_REGS:] = 99 + bs
+        block.copy_(host, non_blocking=True)
+        dst.copy_(torch.arange(16, dtype=torch.int32))
+        tape.launch()
+        torch.cuda.synchronize()
+        assert dst[:bs].tolist() == list(range(bs))
+        assert (dst[bs:] == -7).all()
+        assert (block[NUM_REGS:] == 99 + bs).all()
+
+
+def test_caller_owned_registers_still_run_and_reject_bad_blocks():
+    block = torch.zeros(NUM_REGS + 4, dtype=torch.int64, device="cuda")
+    dst = torch.zeros(8, dtype=torch.int32, device="cuda")
+    tape = PrepTape("cuda", regs_dev=block[:NUM_REGS])
+    tape.filltail(dst, Reg.BS, 8, 9)
+    tape.finalize()
+    block[NUM_REGS:] = 7
+    tape.run({Reg.BS: 3})
+    torch.cuda.synchronize()
+    assert dst.tolist() == [0, 0, 0] + [9] * 5
+    assert block[Reg.BS].item() == 3
+    assert (block[NUM_REGS:] == 7).all()
+    for bad in (
+        torch.zeros(NUM_REGS - 1, dtype=torch.int64, device="cuda"),
+        torch.zeros(NUM_REGS, dtype=torch.int32, device="cuda"),
+        torch.zeros(NUM_REGS, dtype=torch.int64),
+    ):
+        with pytest.raises(ValueError, match="regs_dev"):
+            PrepTape("cuda", regs_dev=bad)

@@ -61,6 +61,8 @@ _OP_GATHER = 2
 _OP_COPY2D = 3
 _OP_FILLTAIL = 4
 _OP_STATE_PAGES = 5
+# Register slots a tape reads (see Reg).
+NUM_REGS = 32
 
 
 class Reg(enum.IntEnum):
@@ -116,15 +118,38 @@ class PrepTape:
     a new stream-ordered stage when operations have a memory dependency.
     """
 
-    def __init__(self, device) -> None:
+    def __init__(self, device, regs_dev: torch.Tensor | None = None) -> None:
+        """Create an empty tape.
+
+        Args:
+            device: Device the tape's descriptors and registers live on.
+            regs_dev: Optional caller-owned ``int64[NUM_REGS]`` device tensor
+                that holds the registers, typically a slice of a larger block
+                the caller uploads once per step. The caller then fills it
+                from :meth:`write_regs` and calls :meth:`launch`, with no
+                register upload of the tape's own; :meth:`run` still works and
+                uploads the registers itself. ``None`` keeps a private block.
+        """
         self._device = torch.device(device)
         self._stages: list[list[list[int]]] = [[]]
         self._keepalive: list[torch.Tensor] = []
         self._descs: torch.Tensor | tuple[torch.Tensor, ...] | None = None
-        self._regs_dev = torch.zeros(32, dtype=torch.int64, device=self._device)
+        if regs_dev is None:
+            regs_dev = torch.zeros(NUM_REGS, dtype=torch.int64, device=self._device)
+        elif (
+            regs_dev.dtype != torch.int64
+            or regs_dev.shape != (NUM_REGS,)
+            or not regs_dev.is_contiguous()
+            or regs_dev.device.type != self._device.type
+            or self._device.index not in (None, regs_dev.device.index)
+        ):
+            raise ValueError(
+                f"regs_dev must be a contiguous int64[{NUM_REGS}] tensor on {self._device}"
+            )
+        self._regs_dev = regs_dev
         # Sticky register values live here; the host block the async copy reads
         # from is allocated per run (see run()).
-        self._regs_host = torch.zeros(32, dtype=torch.int64)
+        self._regs_host = torch.zeros(NUM_REGS, dtype=torch.int64)
 
     # -- recording ---------------------------------------------------------
 
@@ -283,6 +308,33 @@ class PrepTape:
     def __len__(self) -> int:
         return sum(len(stage) for stage in self._stages)
 
+    def write_regs(self, regs: dict, host: torch.Tensor) -> None:
+        """Write this step's register values into ``host``, for the caller to upload.
+
+        Sticky values from earlier calls are kept; ``regs`` overrides them.
+
+        Args:
+            regs: ``Reg`` slot (or int) -> int value, or a tensor whose
+                ``data_ptr`` is the value.
+            host: ``int64[NUM_REGS]`` host tensor that is copied to the
+                ``regs_dev`` this tape was built with before :meth:`launch`.
+                It must not be rewritten while that copy is in flight.
+
+        Returns:
+            None.
+        """
+        for k, v in regs.items():
+            self._regs_host[int(k)] = v.data_ptr() if isinstance(v, torch.Tensor) else v
+        host.copy_(self._regs_host)
+
+    def launch(self) -> None:
+        """Run the tape on the registers already uploaded to ``regs_dev``."""
+        from tokenspeed_kernel.ops.metadata.triton_tape import run_tape
+
+        if self._descs is None:
+            raise RuntimeError("finalize() the tape before launch()")
+        run_tape(self._descs, self._regs_dev)
+
     def run(self, regs: dict) -> None:
         """Execute the tape with this step's register values.
 
@@ -297,13 +349,9 @@ class PrepTape:
         caching host allocator only hands a block back once the copy's stream
         event has completed, which is the fence this needs.
         """
-        from tokenspeed_kernel.ops.metadata.triton_tape import run_tape
-
         if self._descs is None:
             raise RuntimeError("finalize() the tape before run()")
-        for k, v in regs.items():
-            self._regs_host[int(k)] = v.data_ptr() if isinstance(v, torch.Tensor) else v
-        staging = torch.empty(32, dtype=torch.int64, pin_memory=True)
-        staging.copy_(self._regs_host)
+        staging = torch.empty(NUM_REGS, dtype=torch.int64, pin_memory=True)
+        self.write_regs(regs, staging)
         self._regs_dev.copy_(staging, non_blocking=True)
-        run_tape(self._descs, self._regs_dev)
+        self.launch()

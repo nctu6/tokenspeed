@@ -132,6 +132,17 @@ the read-only source in a writable tensor nor creates an intermediate token
 copy. The pinned allocation must remain per-round: overlap can prepare the
 next round while the previous upload is still reading its source.
 
+The step prep that runs eagerly between two graph replays is launch bound:
+each tiny copy or kernel costs several microseconds of GPU time, so a decode
+step keeps its count low. `InputBuffers` holds the request slots, the
+state-write slots, the input lengths and the padding tape's registers in one
+device block, filled from one pinned block with one upload per step; the rows
+of that upload past the batch are uninitialised host memory, and the padding
+tape rewrites them in the same step, before any reader. The V4.1 backend
+refreshes the persistent block tables of all its cache groups with one
+`copy_page_tables` launch. A new per-step host value joins the existing
+upload instead of adding a copy.
+
 NPU graph task updates and replay run in inference mode because they write the
 output tensors allocated during capture. This applies to active and idle DP
 ranks; callers need not establish an inference context.

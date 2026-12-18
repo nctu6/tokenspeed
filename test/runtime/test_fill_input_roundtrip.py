@@ -240,3 +240,26 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     rows = ib.state_write_req_pool_indices_buf.tolist()
     assert rows[:2] == list(op.request_pool_indices)
     assert rows[2:] == [PAD_POOL] * (MAX_BS - 2)
+
+
+def test_request_slots_and_lengths_share_one_upload_and_scrub_the_tail(buffers):
+    """The slots, state-write slots, input lengths and padding registers ride one
+    host block, whose rows past the batch hold whatever the allocator returned;
+    the padding scrub must leave only the documented padding there."""
+    ib, runtime = buffers
+    scheduler = _scheduler(token_budget=32, mixed=False)
+    for rid, size in (("a", 4), ("b", 3), ("c", 5)):
+        _submit(scheduler, rid, list(range(100, 100 + size)))
+    op = scheduler.next_execution_plan().forward[0]
+    bs = len(op.request_ids)
+    assert bs == 3
+    total = _fill(ib, runtime, op)
+    slots = list(op.request_pool_indices)
+    assert ib.req_pool_indices_buf[:bs].tolist() == slots
+    assert ib.state_write_req_pool_indices_buf[:bs].tolist() == slots
+    assert ib.input_lengths_buf[:bs].tolist() == list(op.input_lengths)
+    assert sum(op.input_lengths) == total
+    assert (ib.req_pool_indices_buf[bs:] == 0).all()
+    assert (ib.state_write_req_pool_indices_buf[bs:] == PAD_POOL).all()
+    assert (ib.input_lengths_buf[bs:] == 0).all()
+    assert (ib.input_ids_buf[total:] == 1).all()

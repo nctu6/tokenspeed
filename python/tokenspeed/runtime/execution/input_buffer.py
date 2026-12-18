@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-from tokenspeed_kernel.ops.metadata import PrepTape, Reg
+from tokenspeed_kernel.ops.metadata import NUM_REGS, PrepTape, Reg
 from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_inputs
 
 from tokenspeed.runtime.execution.cache_loc_kernel import fused_decode_input_prep
@@ -94,7 +94,6 @@ class InputBuffers:
             self.input_ids_buf = torch.ones((max_num_tokens,), dtype=torch.int32)
             # Used in draft prefill
             self.shifted_prefill_ids_buf = torch.ones_like(self.input_ids_buf)
-            self.input_lengths_buf = torch.ones((max_num_tokens,), dtype=torch.int32)
             # Packed request layout read by request-token history; see
             # prepare_request_token_history_inputs.
             self.request_token_history_input_lengths_buf = torch.ones(
@@ -108,10 +107,30 @@ class InputBuffers:
             self.mrope_positions_buf = torch.zeros(
                 (3, max_num_tokens), dtype=torch.int64
             )
-            self.req_pool_indices_buf = torch.zeros((max_bs,), dtype=torch.int64)
-            self.state_write_req_pool_indices_buf = torch.full(
-                (max_bs,), state_write_padding_pool_index, dtype=torch.int64
+            # The per-step host values (request slots twice, input lengths, the
+            # padding tape's registers) share one device block, so a step
+            # uploads them with ONE copy. Layout in int64 words: request slots
+            # [0, max_bs), state-write slots [max_bs, 2 * max_bs), tape
+            # registers, then the int32 input lengths.
+            if max_bs > max_num_tokens:
+                raise ValueError(
+                    f"max_bs ({max_bs}) cannot exceed max_num_tokens ({max_num_tokens})"
+                )
+            self._head_regs_word = 2 * max_bs
+            self._head_lengths_word = 2 * max_bs + NUM_REGS
+            # Words one step uploads: everything up to input length max_bs - 1.
+            self._head_upload_words = self._head_lengths_word + (max_bs + 1) // 2
+            head = torch.zeros(
+                self._head_lengths_word + (max_num_tokens + 1) // 2, dtype=torch.int64
             )
+            self._head_buf = head
+            self.req_pool_indices_buf = head[:max_bs]
+            self.state_write_req_pool_indices_buf = head[max_bs : 2 * max_bs]
+            self.state_write_req_pool_indices_buf.fill_(state_write_padding_pool_index)
+            self.input_lengths_buf = head[self._head_lengths_word :].view(torch.int32)[
+                :max_num_tokens
+            ]
+            self.input_lengths_buf.fill_(1)
             self.seq_lens_buf = torch.ones((max_bs,), dtype=torch.int32)
             self.force_single_token_verify_buf = torch.zeros(max_bs, dtype=torch.bool)
             self.extend_prefix_lens_buf = torch.zeros(max_bs, dtype=torch.int32)
@@ -344,7 +363,12 @@ class InputBuffers:
         """
         if torch.device(self.device).type != "cuda":
             return None
-        tape = PrepTape(self.device)
+        tape = PrepTape(
+            self.device,
+            regs_dev=self._head_buf[
+                self._head_regs_word : self._head_regs_word + NUM_REGS
+            ],
+        )
         tape.filltail(self.input_ids_buf, Reg.TOKENS, self.max_num_tokens, 1)
         tape.filltail(self.positions_buf, Reg.TOKENS, self.max_num_tokens, 0)
         for row in self.mrope_positions_buf:
@@ -421,24 +445,23 @@ class InputBuffers:
         decode_input_ids = forward_op.decode_input_ids
         if decode_input_ids is not None and all(x == -1 for x in decode_input_ids):
             decode_input_ids = None
-        req_pool_indices_cpu, input_lengths_cpu = self._bulk_pinned(
-            (len(req_pool_indices), torch.int64), (len(input_lengths), torch.int32)
-        )
+        # One pinned block, one H2D for the request slots (twice), the input
+        # lengths and the padding tape's registers. The block's rows past
+        # batch_size are uninitialised; the padding tape rewrites them below.
+        (head_cpu,) = self._bulk_pinned((self._head_upload_words, torch.int64))
+        req_pool_indices_cpu = head_cpu[:batch_size]
         req_pool_indices_cpu.copy_(torch.as_tensor(req_pool_indices, dtype=torch.int64))
-        input_lengths_cpu.copy_(torch.as_tensor(input_lengths, dtype=torch.int32))
-        self.req_pool_indices_buf[:batch_size].copy_(
-            req_pool_indices_cpu,
-            non_blocking=True,
+        head_cpu[self.max_bs : self.max_bs + batch_size].copy_(req_pool_indices_cpu)
+        head_cpu[self._head_lengths_word :].view(torch.int32)[:batch_size].copy_(
+            torch.as_tensor(input_lengths, dtype=torch.int32)
         )
-        self.state_write_req_pool_indices_buf[:batch_size].copy_(
-            req_pool_indices_cpu,
-            non_blocking=True,
-        )
+        if self._pad_tape is not None:
+            self._pad_tape.write_regs(
+                {Reg.TOKENS: total_tokens, Reg.BS: batch_size},
+                head_cpu[self._head_regs_word : self._head_lengths_word],
+            )
+        self._head_buf[: self._head_upload_words].copy_(head_cpu, non_blocking=True)
 
-        self.input_lengths_buf[:batch_size].copy_(
-            input_lengths_cpu,
-            non_blocking=True,
-        )
         if runtime_states.has_request_token_history:
             self.prepare_request_token_history_inputs(
                 batch_size=batch_size,
@@ -581,7 +604,7 @@ class InputBuffers:
         # iter has overwritten the tail, so scrub it back here (cheap
         # tail-only fills; the active prefix was written above).
         if self._pad_tape is not None:
-            self._pad_tape.run({Reg.TOKENS: total_tokens, Reg.BS: batch_size})
+            self._pad_tape.launch()
         else:
             if total_tokens < self.max_num_tokens:
                 self.input_ids_buf[total_tokens:].fill_(1)
