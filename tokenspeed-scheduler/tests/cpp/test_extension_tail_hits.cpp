@@ -136,7 +136,8 @@ TEST_P(ExtensionTailHitSuite, ExtensionHitDoesNotDependOnThePreviousPromptTail) 
         const std::int32_t expected = shared / kP * kP;
         if (hit9 < expected || hit9 > shared) {
             failing_tails.push_back(r);
-            ADD_FAILURE() << "tail " << r << ": P9 resumed at " << hit9 << ", expected >= " << expected << " (P8 length " << p8_len << ")";
+            ADD_FAILURE() << "tail " << r << ": P9 resumed at " << hit9 << ", expected >= " << expected
+                          << " (P8 length " << p8_len << ")";
         }
     }
     EXPECT_TRUE(failing_tails.empty()) << failing_tails.size() << " of " << kP << " tails lose the extension";
@@ -149,8 +150,7 @@ INSTANTIATE_TEST_SUITE_P(Gemma4Shape, ExtensionTailHitSuite,
                                            ExtensionShape{16, 100, 4}),
                          [](const ::testing::TestParamInfo<ExtensionShape>& info) {
                              return "Block" + std::to_string(info.param.block_granularity) + "Gen" +
-                                    std::to_string(info.param.generated) + "Drop" +
-                                    std::to_string(info.param.dropped);
+                                    std::to_string(info.param.generated) + "Drop" + std::to_string(info.param.dropped);
                          });
 }  // namespace
 }  // namespace tokenspeed::test

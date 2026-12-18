@@ -21,6 +21,7 @@
 short-prefill-first, deferring a partial prefill after a completing one, and a
 fixed 4096-token mixed prefill budget. Other deployments keep the old
 defaults, and every explicit flag wins."""
+
 from __future__ import annotations
 
 import json

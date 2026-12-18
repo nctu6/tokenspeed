@@ -3071,6 +3071,7 @@ class ServerArgs:
         self.kvstore_write_policy = (
             "write_back" if write_back_supported else "write_through"
         )
+
     def _handle_kvstore(self):
         if self.disaggregation_mode == "encode":
             self.enable_kvstore = False
