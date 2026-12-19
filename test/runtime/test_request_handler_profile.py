@@ -648,6 +648,31 @@ class TestRequestHandlerProtonProfile:
             stop_profiling.assert_called_once()
             assert not (self.handler.profile_in_progress)
 
+    def test_gpu_profile_session_warns_at_start_and_stop(self, caplog):
+        with mock.patch.object(
+            profiler_mod, "proton_available", return_value=True
+        ), mock.patch.object(profiler_mod, "start_profiling"), mock.patch.object(
+            profiler_mod, "stop_profiling"
+        ), caplog.at_level(
+            "WARNING", logger=profiler_mod.logger.name
+        ):
+            assert self.handler.profile(_start_req(self.output_dir)).success
+            start_warnings = [r.getMessage() for r in caplog.records]
+            assert any("Xid 31" in m for m in start_warnings)
+            caplog.clear()
+            assert self.handler.profile(
+                ProfileReq(type=ProfileReqType.STOP_PROFILE)
+            ).success
+            assert any(
+                "Restart this server now" in r.getMessage() for r in caplog.records
+            )
+
+    def test_only_cupti_activities_count_as_the_gpu_profile_hazard(self):
+        assert not profiler_mod._uses_cupti(["CPU"])
+        assert not profiler_mod._uses_cupti(None)
+        assert profiler_mod._uses_cupti(["CPU", "GPU"])
+        assert profiler_mod._uses_cupti(["CUDA_PROFILER"])
+
     def test_rank_tag_includes_dp_rank_when_present(self):
         assert (profiler_mod._profile_rank_tag(_attn_mapping(tp_rank=3))) == ("TP3")
         assert (

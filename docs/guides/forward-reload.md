@@ -125,6 +125,14 @@ curl -X POST http://127.0.0.1:8000/start_profile \
   -d '{"activities": ["CUDA_PROFILER"], "num_steps": 20}'
 ```
 
+> **Warning.** Profiling a serving process on a CUDA-graph server (activities
+> `GPU`, `PROTON` or `CUDA_PROFILER`, which attach CUPTI) can fault the GPU
+> minutes later (Xid 31, illegal memory access), and a fault can hang the
+> host. It was seen only after profile sessions, never in long unprofiled
+> runs. Profile on a throwaway server, copy the trace, and restart the server
+> after the session; do not keep serving or benchmarking from the profiled
+> process. The engine logs a warning at `/start_profile` and `/stop_profile`.
+
 ## Limits
 
 `--allow-reload-forward` cannot be combined with `--enable-memory-saver`,

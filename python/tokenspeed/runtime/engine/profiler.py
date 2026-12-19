@@ -76,6 +76,22 @@ from tokenspeed.runtime.utils.env import envs
 logger = logging.getLogger(__name__)
 
 
+# Activities that attach CUPTI (or nsys) to the serving process.
+_CUPTI_ACTIVITIES = frozenset({"GPU", "PROTON", "CUDA_PROFILER"})
+
+_GPU_PROFILE_HAZARD = (
+    "Profiling a serving process with CUDA graphs can fault the GPU minutes "
+    "later (Xid 31, illegal memory access; observed after profile sessions "
+    "and never in long unprofiled runs, and a fault can hang the host). "
+    "Profile on a throwaway server, copy the trace, and restart the server "
+    "after profiling; do not keep serving from this process."
+)
+
+
+def _uses_cupti(activities) -> bool:
+    return bool(activities) and not _CUPTI_ACTIVITIES.isdisjoint(activities)
+
+
 def _profile_rank_tag(attn_mapping) -> str:
     """File-name tag identifying this scheduler process's profile outputs."""
     parts = []
@@ -473,6 +489,8 @@ class Profiler:
                     f"{self.profiler_output_dir!s} (with profile id: "
                     f"{self.profile_id!s})",
                 )
+            if _uses_cupti(activities):
+                logger.warning(_GPU_PROFILE_HAZARD)
             self.profile_in_progress = True
 
         return ProfileReqOutput(success=True, message="Succeeded")
@@ -568,6 +586,8 @@ class Profiler:
             logger.info(
                 f"Profiling done. Traces are saved to: {self.profiler_output_dir!s}",
             )
+        if _uses_cupti(self.profiler_activities):
+            logger.warning("Restart this server now. %s", _GPU_PROFILE_HAZARD)
 
         self.torch_profiler = None
         self.profile_in_progress = False
