@@ -1520,14 +1520,14 @@ the target CUDA Graph.
 ### H200 (sm90) TP=4
 
 `scripts/deepseek-v4.1-flash-1017-h200.sh` serves
-`DeepSeek-V4.1-Flash-1017` on four GPUs of an 8x H200 node and exits unless
+`DeepSeek-V4.1-Flash-1214` on four GPUs of an 8x H200 node and exits unless
 the first GPU is sm90. Its defaults are the measured configuration. Set
 `MODEL_PATH` to your checkpoint (the default is one host's layout);
 `CUDA_DEVICES`, `HOST_PORT` (8977), `MOE_BACKEND` and `EXTRA_SERVE_ARGS` are
 also read from the environment, and the header lists the rest.
 
 ```bash
-MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017 \
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1214 \
   ./scripts/deepseek-v4.1-flash-1017-h200.sh
 ```
 

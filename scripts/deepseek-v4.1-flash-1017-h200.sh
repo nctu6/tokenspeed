@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# deepseek-v4.1-flash-1017-h200.sh -- serve DeepSeek-V4.1-Flash-1017 on H200 (sm90, TP=4)
+# deepseek-v4.1-flash-1017-h200.sh -- serve DeepSeek-V4.1-Flash-1214 on H200 (sm90, TP=4)
 # =============================================================================
 #
-# Dedicated Hopper (sm90) launcher for the DeepSeek-V4.1-Flash-1017 checkpoint
+# Dedicated Hopper (sm90) launcher for the DeepSeek-V4.1-Flash-1214 checkpoint
 # on an 8x H200 node. Same knobs and structure as
 # scripts/deepseek-v4.1-flash-1017.sh, but every sm90 choice is fixed here and
 # the script exits when the first GPU is not sm90, instead of resolving
@@ -65,10 +65,10 @@
 # EP_SUPPRESS_NCCL_CHECK=1: it disables that whole check.
 #
 # Env vars (defaults in parentheses):
-#   MODEL_PATH           (/workspace/models/deepseek-ai/DeepSeek-V4.1-Flash-1017)
+#   MODEL_PATH           (/workspace/models/deepseek-ai/DeepSeek-V4.1-Flash-1214)
 #                        must be an existing directory. The default is the
 #                        layout of one host: set MODEL_PATH to your checkpoint.
-#   SERVED_MODEL_NAME    (DeepSeek-V4.1-Flash-1017) SPACE-separated for several names.
+#   SERVED_MODEL_NAME    (DeepSeek-V4.1-Flash-1214) SPACE-separated for several names.
 #   HOST_PORT            (8977) the script exits if it is in use.
 #   CUDA_DEVICES         (0,1,2,3)
 #   TENSOR_PARALLEL_SIZE (4) must match the CUDA_DEVICES count; 4 or 8.
@@ -161,8 +161,8 @@ cd "$REPO_ROOT"
 export TMPDIR="${TMPDIR:-$REPO_ROOT/tmp}"
 mkdir -p "$TMPDIR"
 
-MODEL_PATH="${MODEL_PATH:-/workspace/models/deepseek-ai/DeepSeek-V4.1-Flash-1017}"
-SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-DeepSeek-V4.1-Flash-1017}"
+MODEL_PATH="${MODEL_PATH:-/workspace/models/deepseek-ai/DeepSeek-V4.1-Flash-1214}"
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-DeepSeek-V4.1-Flash-1214}"
 HOST_PORT="${HOST_PORT:-8977}"
 CUDA_DEVICES="${CUDA_DEVICES:-0,1,2,3}"
 TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-4}"

@@ -508,11 +508,11 @@ def test_h200_script_defaults_match_the_compared_vllm_limits(tmp_path):
     assert "--deepseek-v41-decode-attention-exchange-min-tokens" not in argv
 
 
-def test_h200_script_defaults_to_the_original_checkpoint_and_served_name(tmp_path):
+def test_h200_script_defaults_to_the_1214_checkpoint_and_served_name(tmp_path):
     out = _v41_flash_h200_run(tmp_path)
     assert out.returncode == 0, out.stderr
     argv = out.stdout.splitlines()
-    assert _flag(argv, "--served-model-name") == "DeepSeek-V4.1-Flash-1017"
+    assert _flag(argv, "--served-model-name") == "DeepSeek-V4.1-Flash-1214"
     # The default checkpoint path must exist as a directory; with MODEL_PATH
     # unset on a host without it the launcher names the default in its error.
     env = {k: v for k, v in os.environ.items() if k != "MODEL_PATH"}
@@ -523,11 +523,11 @@ def test_h200_script_defaults_to_the_original_checkpoint_and_served_name(tmp_pat
         text=True,
     )
     if not pathlib.Path(
-        "/workspace/models/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+        "/workspace/models/deepseek-ai/DeepSeek-V4.1-Flash-1214"
     ).is_dir():
         assert probe.returncode != 0
         assert (
-            "MODEL_PATH='/workspace/models/deepseek-ai/DeepSeek-V4.1-Flash-1017'"
+            "MODEL_PATH='/workspace/models/deepseek-ai/DeepSeek-V4.1-Flash-1214'"
             in probe.stderr
         )
 
