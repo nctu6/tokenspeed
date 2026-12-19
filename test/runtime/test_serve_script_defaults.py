@@ -693,7 +693,7 @@ def test_h200_script_prefill_gate_opt_out(tmp_path):
 def test_h200_script_backlog_decode_rounds_default_and_override(tmp_path):
     out = _v41_flash_h200_run(tmp_path)
     assert out.returncode == 0, out.stderr
-    assert _flag(out.stdout.splitlines(), "--prefill-backlog-decode-rounds") == "3"
+    assert _flag(out.stdout.splitlines(), "--prefill-backlog-decode-rounds") == "2"
     out = _v41_flash_h200_run(tmp_path, PREFILL_BACKLOG_DECODE_ROUNDS="0")
     assert out.returncode == 0, out.stderr
     assert "--prefill-backlog-decode-rounds" not in out.stdout.splitlines()
