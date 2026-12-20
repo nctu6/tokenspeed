@@ -66,6 +66,15 @@ decoding requests' inter-token latency. A queue of short prompts does not
 trigger it: each finishes in one chunk, and holding them back would only add to
 their TTFT (a 512-prompt burst drained 50 % slower with `K = 3` and a rule on
 the whole backlog). It needs `--prefill-open-backlog-tokens`.
+`--prefill-backlog-small-batch-requests N` with
+`--prefill-backlog-small-batch-decode-rounds S` replaces `K` by `S` while every
+rank decodes fewer than `N` requests (`PrefillGateProbe::decode_requests`, the
+same gathered field as the floor below; a count that was never published is not
+small). A small decode batch has few requests to interleave with a draining
+prompt, and each of them feels every chunk in its inter-token tail, so a longer
+decode run between chunks (`S > K`) buys tail latency for the few; a large batch
+loses more to a slow-draining prompt and keeps the short `K`. The two flags
+are set together and need `--prefill-backlog-decode-rounds`.
 `--prefill-gate-min-decode-requests N` adds a second bypass: while every
 rank decodes fewer than `N` requests (`PrefillGateProbe::decode_requests`: first
 decodes and decoding requests, gathered with the other probe fields), the gate

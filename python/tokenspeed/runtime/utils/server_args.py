@@ -580,6 +580,8 @@ class ServerArgs:
     # prefill_attempt_interval.
     prefill_gate_min_decode_requests: int | None = None
     prefill_backlog_decode_rounds: int | None = None
+    prefill_backlog_small_batch_requests: int | None = None
+    prefill_backlog_small_batch_decode_rounds: int | None = None
     # Opt-in: the prefill forward that spans a long prompt's last prefix-page
     # boundary before its replay tail (normally the final token) also writes
     # the recurrent state there, where hybrid models publish a checkpoint;
@@ -3623,7 +3625,16 @@ class ServerArgs:
         intervals = self.prefill_delay
         if intervals is None:
             return
-        attempt, any_attempt, _, open_backlog, min_decode, backlog_decode = intervals
+        (
+            attempt,
+            any_attempt,
+            _,
+            open_backlog,
+            min_decode,
+            backlog_decode,
+            small_requests,
+            small_rounds,
+        ) = intervals
         if attempt < 1:
             raise ValueError(f"--prefill-attempt-interval must be >= 1, got {attempt}")
         if any_attempt < attempt:
@@ -3648,6 +3659,26 @@ class ServerArgs:
                 "--prefill-backlog-decode-rounds requires "
                 "--prefill-open-backlog-tokens"
             )
+        if (small_requests is None) != (small_rounds is None):
+            raise ValueError(
+                "--prefill-backlog-small-batch-requests and "
+                "--prefill-backlog-small-batch-decode-rounds must be set together"
+            )
+        if small_requests is not None and small_requests < 1:
+            raise ValueError(
+                "--prefill-backlog-small-batch-requests must be >= 1, "
+                f"got {small_requests}"
+            )
+        if small_rounds is not None and small_rounds < 1:
+            raise ValueError(
+                "--prefill-backlog-small-batch-decode-rounds must be >= 1, "
+                f"got {small_rounds}"
+            )
+        if small_requests is not None and backlog_decode is None:
+            raise ValueError(
+                "--prefill-backlog-small-batch-requests requires "
+                "--prefill-backlog-decode-rounds"
+            )
         if self.disaggregation_mode != "null":
             raise ValueError(
                 "the prefill delay gate applies to a fused engine "
@@ -3668,9 +3699,22 @@ class ServerArgs:
     @property
     def prefill_delay(
         self,
-    ) -> tuple[int, int, bool, int | None, int | None, int | None] | None:
+    ) -> (
+        tuple[
+            int,
+            int,
+            bool,
+            int | None,
+            int | None,
+            int | None,
+            int | None,
+            int | None,
+        ]
+        | None
+    ):
         """The gate's (attempt, any, single_round, open_backlog_tokens,
-        min_decode_requests, backlog_decode_rounds) settings, or None; reject an incompletely
+        min_decode_requests, backlog_decode_rounds, small_batch_requests,
+        small_batch_decode_rounds) settings, or None; reject an incompletely
         configured gate."""
         attempt = self.prefill_attempt_interval
         any_attempt = self.prefill_any_attempt_interval
@@ -3695,6 +3739,21 @@ class ServerArgs:
                     "--prefill-backlog-decode-rounds requires "
                     "--prefill-attempt-interval and --prefill-any-attempt-interval"
                 )
+            for flag, value in (
+                (
+                    "--prefill-backlog-small-batch-requests",
+                    self.prefill_backlog_small_batch_requests,
+                ),
+                (
+                    "--prefill-backlog-small-batch-decode-rounds",
+                    self.prefill_backlog_small_batch_decode_rounds,
+                ),
+            ):
+                if value is not None:
+                    raise ValueError(
+                        f"{flag} requires --prefill-attempt-interval and "
+                        "--prefill-any-attempt-interval"
+                    )
             return None
         if attempt is None or any_attempt is None:
             raise ValueError(
@@ -3708,6 +3767,8 @@ class ServerArgs:
             self.prefill_open_backlog_tokens,
             self.prefill_gate_min_decode_requests,
             self.prefill_backlog_decode_rounds,
+            self.prefill_backlog_small_batch_requests,
+            self.prefill_backlog_small_batch_decode_rounds,
         )
 
     @staticmethod
@@ -4413,6 +4474,27 @@ class ServerArgs:
             "tokens, follow every prefill round with this many decode-only "
             "rounds, so a long prompt does not starve the decoding requests "
             "while it drains. Requires --prefill-open-backlog-tokens.",
+        )
+        parser.add_argument(
+            "--prefill-backlog-small-batch-requests",
+            metavar="REQUESTS",
+            type=int,
+            default=ServerArgs.prefill_backlog_small_batch_requests,
+            help="Prefill delay: while every rank decodes fewer than this many "
+            "requests, use --prefill-backlog-small-batch-decode-rounds instead "
+            "of --prefill-backlog-decode-rounds. Requires "
+            "--prefill-backlog-decode-rounds and "
+            "--prefill-backlog-small-batch-decode-rounds.",
+        )
+        parser.add_argument(
+            "--prefill-backlog-small-batch-decode-rounds",
+            metavar="ROUNDS",
+            type=int,
+            default=ServerArgs.prefill_backlog_small_batch_decode_rounds,
+            help="Prefill delay: the decode-only rounds that follow a prefill "
+            "round of a draining backlog while every rank decodes fewer than "
+            "--prefill-backlog-small-batch-requests requests. Requires "
+            "--prefill-backlog-small-batch-requests.",
         )
         # Other runtime options
         parser.add_argument(

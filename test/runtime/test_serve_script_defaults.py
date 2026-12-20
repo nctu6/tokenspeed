@@ -707,6 +707,40 @@ def test_h200_script_backlog_decode_rounds_default_and_override(tmp_path):
     assert "needs PREFILL_GATE=1" in out.stderr
 
 
+def test_h200_script_backlog_small_batch_rounds_flags(tmp_path):
+    out = _v41_flash_h200_run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert "--prefill-backlog-small-batch-requests" not in argv
+    assert "--prefill-backlog-small-batch-decode-rounds" not in argv
+    out = _v41_flash_h200_run(tmp_path, PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="24")
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert _flag(argv, "--prefill-backlog-small-batch-requests") == "24"
+    assert _flag(argv, "--prefill-backlog-small-batch-decode-rounds") == "3"
+    out = _v41_flash_h200_run(
+        tmp_path,
+        PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="24",
+        PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS="4",
+    )
+    assert _flag(out.stdout.splitlines(), "--prefill-backlog-small-batch-decode-rounds") == "4"
+    out = _v41_flash_h200_run(
+        tmp_path,
+        PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="24",
+        PREFILL_BACKLOG_DECODE_ROUNDS="0",
+    )
+    assert out.returncode != 0
+    assert "needs PREFILL_BACKLOG_DECODE_ROUNDS >= 1" in out.stderr
+    out = _v41_flash_h200_run(
+        tmp_path,
+        PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="24",
+        PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS="0",
+    )
+    assert out.returncode != 0
+    assert "PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS must be >= 1" in out.stderr
+    out = _v41_flash_h200_run(tmp_path, PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="x")
+    assert out.returncode != 0
+    assert "must be a non-negative integer" in out.stderr
 def test_h200_script_adaptive_and_short_first_opt_out(tmp_path):
     out = _v41_flash_h200_run(tmp_path, ADAPTIVE_DSPARK="0", SHORT_PREFILL_FIRST="0")
     assert out.returncode == 0, out.stderr

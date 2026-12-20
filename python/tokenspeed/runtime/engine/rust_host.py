@@ -547,8 +547,11 @@ class HostConfig:
         prefill_delay: The fused engine's prefill-delay gate,
             (attempt, any) intervals in rounds, whether a window is one
             prefill round, the waiting-token count that keeps the gate
-            open (or None) and the decode-request floor below which prefill
-            is planned every round (or None); None plans prefill every round
+            open (or None), the decode-request floor below which prefill
+            is planned every round (or None), the decode-only rounds that
+            follow a prefill round of a draining backlog (or None) and the
+            small-batch request count and decode rounds that replace them
+            below that count (or None); None plans prefill every round
             (``ServerArgs.prefill_delay``).
     """
 
@@ -616,7 +619,19 @@ class HostConfig:
     # The fused engine's prefill-delay gate, (attempt, any) intervals in
     # rounds and single_round; None plans prefill every round. See
     # ``ServerArgs.prefill_delay``.
-    prefill_delay: tuple[int, int, bool, int | None, int | None] | None
+    prefill_delay: (
+        tuple[
+            int,
+            int,
+            bool,
+            int | None,
+            int | None,
+            int | None,
+            int | None,
+            int | None,
+        ]
+        | None
+    )
     # The ``--lora-modules`` names in id order (adapter ``i`` has id
     # ``i + 1``); the ingress resolves a request's ``lora_name`` against them.
     lora_adapters: tuple[str, ...]

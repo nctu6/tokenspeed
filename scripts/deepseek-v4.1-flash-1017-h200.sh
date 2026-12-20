@@ -102,6 +102,14 @@
 #                        K=2 7.2 s / 49 ms, K=3 9.5 s / 42 ms); 2 keeps both
 #                        tails under vLLM 0.35.0 at C=16 and C=64. 0 disables.
 #                        Needs PREFILL_GATE=1.
+#   PREFILL_BACKLOG_SMALL_BATCH_REQUESTS (0 = off) passes
+#                        --prefill-backlog-small-batch-requests N and
+#                        PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS (3) passes
+#                        --prefill-backlog-small-batch-decode-rounds: while every
+#                        rank decodes fewer than N requests, a draining long
+#                        prompt yields that many decode-only rounds instead of
+#                        PREFILL_BACKLOG_DECODE_ROUNDS. Needs
+#                        PREFILL_BACKLOG_DECODE_ROUNDS >= 1.
 #   DECODE_ATTN_KERNEL   (h16) h16 runs DeepGEMM's SM90 16-head sparse decode
 #                        kernel on the unpadded 16 local heads of each TP rank
 #                        (FlashMLA pads them to 64 and does 4x the MMA work; at
@@ -181,6 +189,8 @@ if [[ "$PREFILL_GATE" == "1" ]]; then
 else
     PREFILL_BACKLOG_DECODE_ROUNDS="${PREFILL_BACKLOG_DECODE_ROUNDS:-0}"
 fi
+PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="${PREFILL_BACKLOG_SMALL_BATCH_REQUESTS:-0}"
+PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS="${PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS:-3}"
 DECODE_ATTN_EXCHANGE_MIN_TOKENS="${DECODE_ATTN_EXCHANGE_MIN_TOKENS:-0}"
 DECODE_ATTN_KERNEL="${DECODE_ATTN_KERNEL:-h16}"
 PREFILL_ATTN_KERNEL="${PREFILL_ATTN_KERNEL:-h16}"
@@ -231,6 +241,22 @@ fi
 if [[ "$PREFILL_BACKLOG_DECODE_ROUNDS" != "0" && "$PREFILL_GATE" != "1" ]]; then
     echo "ERROR: PREFILL_BACKLOG_DECODE_ROUNDS needs PREFILL_GATE=1." >&2
     exit 1
+fi
+for _flag in PREFILL_BACKLOG_SMALL_BATCH_REQUESTS PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS; do
+    if [[ ! "${!_flag}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: ${_flag} must be a non-negative integer." >&2
+        exit 1
+    fi
+done
+if [[ "$PREFILL_BACKLOG_SMALL_BATCH_REQUESTS" != "0" ]]; then
+    if [[ "$PREFILL_BACKLOG_DECODE_ROUNDS" == "0" ]]; then
+        echo "ERROR: PREFILL_BACKLOG_SMALL_BATCH_REQUESTS needs PREFILL_BACKLOG_DECODE_ROUNDS >= 1." >&2
+        exit 1
+    fi
+    if [[ "$PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS" == "0" ]]; then
+        echo "ERROR: PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS must be >= 1." >&2
+        exit 1
+    fi
 fi
 if [[ ! "$DECODE_ATTN_EXCHANGE_MIN_TOKENS" =~ ^[0-9]+$ ]]; then
     echo "ERROR: DECODE_ATTN_EXCHANGE_MIN_TOKENS must be a non-negative integer." >&2
@@ -363,6 +389,12 @@ if [[ "$PREFILL_GATE" == "1" ]]; then
         --prefill-gate-min-decode-requests 48)
     if [[ "$PREFILL_BACKLOG_DECODE_ROUNDS" != "0" ]]; then
         cmd+=(--prefill-backlog-decode-rounds "$PREFILL_BACKLOG_DECODE_ROUNDS")
+        if [[ "$PREFILL_BACKLOG_SMALL_BATCH_REQUESTS" != "0" ]]; then
+            cmd+=(--prefill-backlog-small-batch-requests
+                "$PREFILL_BACKLOG_SMALL_BATCH_REQUESTS"
+                --prefill-backlog-small-batch-decode-rounds
+                "$PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS")
+        fi
     fi
 fi
 if [[ -n "$GPU_MEMORY_UTILIZATION" ]]; then

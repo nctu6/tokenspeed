@@ -569,6 +569,8 @@ impl HostConfig {
                 Option<u64>,
                 Option<u64>,
                 Option<u64>,
+                Option<u64>,
+                Option<u64>,
             )>>()? {
                 None => None,
                 Some((
@@ -578,6 +580,8 @@ impl HostConfig {
                     open_backlog_tokens,
                     min_decode_requests,
                     backlog_decode_rounds,
+                    small_batch_requests,
+                    small_batch_decode_rounds,
                 )) => {
                     if attempt_interval < 1 || any_interval < attempt_interval {
                         return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -592,6 +596,8 @@ impl HostConfig {
                         open_backlog_tokens,
                         min_decode_requests,
                         backlog_decode_rounds,
+                        small_batch_requests,
+                        small_batch_decode_rounds,
                     })
                 }
             },

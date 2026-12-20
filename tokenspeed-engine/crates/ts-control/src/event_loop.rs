@@ -522,6 +522,18 @@ pub struct PrefillDelay {
     /// prefill rounds and the decoding requests get no step until it is
     /// below `open_backlog_tokens`.
     pub backlog_decode_rounds: Option<u64>,
+    /// `--prefill-backlog-small-batch-requests`: while every rank decodes
+    /// fewer requests than this, the backlog bypass yields
+    /// `small_batch_decode_rounds` decode-only rounds after a prefill round
+    /// instead of `backlog_decode_rounds`. A small decode batch has few
+    /// requests to interleave but each of them feels every prefill chunk in
+    /// its tail inter-token latency, so it gets a longer decode run than a
+    /// large batch, which gains more from a short one (long prompts drain
+    /// sooner). Set together with `small_batch_decode_rounds`.
+    pub small_batch_requests: Option<u64>,
+    /// `--prefill-backlog-small-batch-decode-rounds`: the decode-only rounds
+    /// that replace `backlog_decode_rounds` below `small_batch_requests`.
+    pub small_batch_decode_rounds: Option<u64>,
 }
 
 impl PrefillDelay {
@@ -536,17 +548,37 @@ impl PrefillDelay {
         &self,
         rounds: u64,
         decoding: bool,
+        decode_requests: &[i64],
         resident_backlog_tokens: &[i64],
     ) -> bool {
         decoding
             && self
-                .backlog_decode_rounds
+                .backlog_decode_rounds_for(decode_requests)
                 .is_some_and(|decode_rounds| rounds < decode_rounds)
             && self.open_backlog_tokens.is_some_and(|open| {
                 resident_backlog_tokens
                     .iter()
                     .any(|&tokens| u64::try_from(tokens).is_ok_and(|tokens| tokens >= open))
             })
+    }
+
+    /// The decode-only rounds that follow a prefill round of a draining
+    /// backlog: `small_batch_decode_rounds` while every rank decodes fewer
+    /// than `small_batch_requests` requests (a negative, never published,
+    /// count is not small), else `backlog_decode_rounds`.
+    fn backlog_decode_rounds_for(&self, decode_requests: &[i64]) -> Option<u64> {
+        let small_batch = self
+            .small_batch_requests
+            .zip(self.small_batch_decode_rounds)
+            .filter(|&(below, _)| {
+                decode_requests
+                    .iter()
+                    .all(|&requests| u64::try_from(requests).is_ok_and(|requests| requests < below))
+            });
+        match small_batch {
+            Some((_, rounds)) => Some(rounds),
+            None => self.backlog_decode_rounds,
+        }
     }
     /// Whether every rank decodes fewer requests than the gate's floor, so
     /// there is little decode work to protect from a prefill round.
@@ -2577,6 +2609,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             if delay.backlog_yields_to_decode(
                 self.rounds_since_prefill,
                 self.dp_has_decode_work.iter().any(|d| *d),
+                &self.dp_decode_requests,
                 &self.dp_resident_backlog_tokens,
             ) {
                 return false;
@@ -3078,6 +3111,8 @@ mod tests {
             open_backlog_tokens: None,
             min_decode_requests: None,
             backlog_decode_rounds: None,
+            small_batch_requests: None,
+            small_batch_decode_rounds: None,
         };
         let all_points = |single_round, decoding| -> Vec<u64> {
             (0..7)
@@ -3106,6 +3141,8 @@ mod tests {
             open_backlog_tokens,
             min_decode_requests: None,
             backlog_decode_rounds: None,
+            small_batch_requests: None,
+            small_batch_decode_rounds: None,
         };
         // Without a threshold no backlog opens it.
         assert!(!delay(None).backlog_opens(&[1 << 40]));
@@ -3126,6 +3163,8 @@ mod tests {
             open_backlog_tokens: None,
             min_decode_requests,
             backlog_decode_rounds: None,
+            small_batch_requests: None,
+            small_batch_decode_rounds: None,
         };
         // Without a floor the decode batch size never opens the gate.
         assert!(!delay(None).decode_batch_is_small(&[0]));
@@ -3146,22 +3185,56 @@ mod tests {
             open_backlog_tokens: Some(4096),
             min_decode_requests: None,
             backlog_decode_rounds,
+            small_batch_requests: None,
+            small_batch_decode_rounds: None,
         };
         let resident = [0, 4096];
         // Off: the backlog drains in consecutive prefill rounds.
-        assert!(!delay(None).backlog_yields_to_decode(0, true, &resident));
+        assert!(!delay(None).backlog_yields_to_decode(0, true, &[8], &resident));
         // Three decode rounds follow a prefill round (rounds 0, 1, 2), then
         // the next prefill round may run.
         let yields: Vec<bool> = (0..5)
-            .map(|rounds| delay(Some(3)).backlog_yields_to_decode(rounds, true, &resident))
+            .map(|rounds| delay(Some(3)).backlog_yields_to_decode(rounds, true, &[8], &resident))
             .collect();
         assert_eq!(yields, [true, true, true, false, false]);
         // Nothing decodes: nothing to protect.
-        assert!(!delay(Some(3)).backlog_yields_to_decode(0, false, &resident));
+        assert!(!delay(Some(3)).backlog_yields_to_decode(0, false, &[8], &resident));
         // Queued short prompts (no resident chunk of the threshold's size)
         // keep draining at full speed, and a negative count is never read.
-        assert!(!delay(Some(3)).backlog_yields_to_decode(0, true, &[0, 4095]));
-        assert!(!delay(Some(3)).backlog_yields_to_decode(0, true, &[-1]));
-        assert!(!delay(Some(3)).backlog_yields_to_decode(0, true, &[]));
+        assert!(!delay(Some(3)).backlog_yields_to_decode(0, true, &[8], &[0, 4095]));
+        assert!(!delay(Some(3)).backlog_yields_to_decode(0, true, &[8], &[-1]));
+        assert!(!delay(Some(3)).backlog_yields_to_decode(0, true, &[8], &[]));
+    }
+    #[test]
+    fn a_small_decode_batch_gets_its_own_number_of_decode_rounds_behind_a_draining_prompt() {
+        let delay = |small_batch_requests, small_batch_decode_rounds| PrefillDelay {
+            attempt_interval: 2,
+            any_interval: 4,
+            single_round: true,
+            open_backlog_tokens: Some(4096),
+            min_decode_requests: None,
+            backlog_decode_rounds: Some(2),
+            small_batch_requests,
+            small_batch_decode_rounds,
+        };
+        let resident = [0, 4096];
+        let yields = |delay: PrefillDelay, decode_requests: &[i64]| -> Vec<bool> {
+            (0..5)
+                .map(|rounds| {
+                    delay.backlog_yields_to_decode(rounds, true, decode_requests, &resident)
+                })
+                .collect()
+        };
+        let both = delay(Some(24), Some(3));
+        // Every rank below the floor: three decode rounds.
+        assert_eq!(yields(both, &[23, 0]), [true, true, true, false, false]);
+        // One rank at the floor: the general two rounds.
+        assert_eq!(yields(both, &[23, 24]), [true, true, false, false, false]);
+        // A negative count (never published) is not small.
+        assert_eq!(yields(both, &[-1]), [true, true, false, false, false]);
+        // Without the pair the general rounds always apply.
+        assert_eq!(yields(delay(None, None), &[1]), [true, true, false, false, false]);
+        // A small-batch count may also be shorter than the general one.
+        assert_eq!(yields(delay(Some(24), Some(1)), &[1]), [true, false, false, false, false]);
     }
 }
