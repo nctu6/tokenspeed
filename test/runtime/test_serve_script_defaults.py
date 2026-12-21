@@ -723,7 +723,10 @@ def test_h200_script_backlog_small_batch_rounds_flags(tmp_path):
         PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="24",
         PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS="4",
     )
-    assert _flag(out.stdout.splitlines(), "--prefill-backlog-small-batch-decode-rounds") == "4"
+    assert (
+        _flag(out.stdout.splitlines(), "--prefill-backlog-small-batch-decode-rounds")
+        == "4"
+    )
     out = _v41_flash_h200_run(
         tmp_path,
         PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="24",
@@ -741,6 +744,8 @@ def test_h200_script_backlog_small_batch_rounds_flags(tmp_path):
     out = _v41_flash_h200_run(tmp_path, PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="x")
     assert out.returncode != 0
     assert "must be a non-negative integer" in out.stderr
+
+
 def test_h200_script_adaptive_and_short_first_opt_out(tmp_path):
     out = _v41_flash_h200_run(tmp_path, ADAPTIVE_DSPARK="0", SHORT_PREFILL_FIRST="0")
     assert out.returncode == 0, out.stderr
