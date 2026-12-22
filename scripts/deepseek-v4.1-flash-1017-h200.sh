@@ -102,7 +102,8 @@
 #                        K=2 7.2 s / 49 ms, K=3 9.5 s / 42 ms); 2 keeps both
 #                        tails under vLLM 0.35.0 at C=16 and C=64. 0 disables.
 #                        Needs PREFILL_GATE=1.
-#   PREFILL_BACKLOG_SMALL_BATCH_REQUESTS (0 = off) passes
+#   PREFILL_BACKLOG_SMALL_BATCH_REQUESTS (24; 0 when PREFILL_BACKLOG_DECODE_ROUNDS=0;
+#                        0 = off) passes
 #                        --prefill-backlog-small-batch-requests N and
 #                        PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS (3) passes
 #                        --prefill-backlog-small-batch-decode-rounds: while every
@@ -189,7 +190,11 @@ if [[ "$PREFILL_GATE" == "1" ]]; then
 else
     PREFILL_BACKLOG_DECODE_ROUNDS="${PREFILL_BACKLOG_DECODE_ROUNDS:-0}"
 fi
-PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="${PREFILL_BACKLOG_SMALL_BATCH_REQUESTS:-0}"
+if [[ "$PREFILL_BACKLOG_DECODE_ROUNDS" == "0" ]]; then
+    PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="${PREFILL_BACKLOG_SMALL_BATCH_REQUESTS:-0}"
+else
+    PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="${PREFILL_BACKLOG_SMALL_BATCH_REQUESTS:-24}"
+fi
 PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS="${PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS:-3}"
 DECODE_ATTN_EXCHANGE_MIN_TOKENS="${DECODE_ATTN_EXCHANGE_MIN_TOKENS:-0}"
 DECODE_ATTN_KERNEL="${DECODE_ATTN_KERNEL:-h16}"

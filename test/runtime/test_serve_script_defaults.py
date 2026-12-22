@@ -711,13 +711,23 @@ def test_h200_script_backlog_small_batch_rounds_flags(tmp_path):
     out = _v41_flash_h200_run(tmp_path)
     assert out.returncode == 0, out.stderr
     argv = out.stdout.splitlines()
-    assert "--prefill-backlog-small-batch-requests" not in argv
-    assert "--prefill-backlog-small-batch-decode-rounds" not in argv
-    out = _v41_flash_h200_run(tmp_path, PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="24")
-    assert out.returncode == 0, out.stderr
-    argv = out.stdout.splitlines()
     assert _flag(argv, "--prefill-backlog-small-batch-requests") == "24"
     assert _flag(argv, "--prefill-backlog-small-batch-decode-rounds") == "3"
+    out = _v41_flash_h200_run(tmp_path, PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="0")
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert "--prefill-backlog-small-batch-requests" not in argv
+    assert "--prefill-backlog-small-batch-decode-rounds" not in argv
+    out = _v41_flash_h200_run(tmp_path, PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="16")
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert _flag(argv, "--prefill-backlog-small-batch-requests") == "16"
+    assert _flag(argv, "--prefill-backlog-small-batch-decode-rounds") == "3"
+    # Without backlog rounds (or the gate) there is nothing to shorten: the default is off.
+    for env in ({"PREFILL_BACKLOG_DECODE_ROUNDS": "0"}, {"PREFILL_GATE": "0"}):
+        out = _v41_flash_h200_run(tmp_path, **env)
+        assert out.returncode == 0, out.stderr
+        assert "--prefill-backlog-small-batch-requests" not in out.stdout.splitlines()
     out = _v41_flash_h200_run(
         tmp_path,
         PREFILL_BACKLOG_SMALL_BATCH_REQUESTS="24",
