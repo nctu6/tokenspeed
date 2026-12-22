@@ -92,7 +92,9 @@ def deep_gemm_selected_prefill_h16(
     ``H16_PREFILL_MAX_CAPACITY`` and the valid entries of one query must be
     distinct (a repeated row counts once). ``attn_sink`` is FP32 ``[16]`` (a
     longer padded vector is read for its first 16 heads) or None. A query with
-    no valid index returns zero. LSE output is not provided.
+    no valid index returns zero; an index at or past the workspace's row count
+    makes the kernel print it and trap (the CUDA context is lost; there is no
+    clamping). LSE output is not provided.
     """
     if _DEEP_GEMM is None:
         raise ImportError(
@@ -143,7 +145,15 @@ def deep_gemm_selected_prefill_h16(
         if attn_sink.dtype != torch.float32 or attn_sink.numel() < H16_PREFILL_HEADS:
             raise ValueError("attention sink must be FP32 with at least 16 heads")
         sink = attn_sink.reshape(-1)[:H16_PREFILL_HEADS].contiguous()
+    # The row count is a runtime argument (not part of the JIT key). The kernel traps with a
+    # message on any index at or past it instead of reading outside the workspace.
     _DEEP_GEMM.sm90_sparse_mla_prefill_h16(
-        q, prefill_kv, indices, out, sink, float(softmax_scale)
+        q,
+        prefill_kv,
+        prefill_kv.shape[0],
+        indices,
+        out,
+        sink,
+        float(softmax_scale),
     )
     return out

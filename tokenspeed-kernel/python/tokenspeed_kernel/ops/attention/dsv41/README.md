@@ -127,6 +127,11 @@ strided (a 16-head view of padded queries) and must stay within the FP16 range
 because the E4M3 dims are multiplied in FP16. Outputs are BF16 `[T, 16, 512]`;
 all-invalid selections return zero; LSE is not returned (the DCP partial path
 keeps FlashMLA). Cache page offsets are 64-bit.
+A slot on a page at or past the page count of its cache (passed to the kernel as
+a runtime argument, the cache's `shape[0]`) is a caller bug: the kernel prints
+the slot, its page, the bound and the row, then `__trap()`s. Nothing is clamped
+or dropped, because an unchecked id reads outside the allocation and the GPU
+faults (Xid 31) with no hint of the cause.
 Kernel: one CTA per query row and range of 64-token tiles of its `[SWA | global]`
 selection, with four compute warps and one gather warp. The gather warp issues one
 bulk copy per live row into a two-stage shared ring (full / empty mbarriers per
@@ -155,6 +160,10 @@ entries of one query must be distinct (the backend's SWA rows and selected
 history rows are). One softmax per query over its rows plus one zero-valued sink
 logit per head; output BF16 `[T, 16, 512]`; a query with no valid row returns
 zero; no LSE. Query rows may be strided. Row offsets are 64-bit.
+An index at or past the row count of `prefill_kv` (a runtime argument, its
+`shape[0]`, so a shorter view bounds the indices too) is a caller bug: the
+prepass prints the id, the bound, the token and the entry, then `__trap()`s;
+nothing is clamped or dropped.
 Kernel: a prepass (`sm90_sparse_mla_prefill_union_impl`, one CTA per group of
 four tokens) merges the four index lists into one deduplicated union with a
 4-bit token mask per row (shared-memory hash table, deterministic token-major

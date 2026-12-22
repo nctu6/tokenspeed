@@ -20,6 +20,7 @@
 """SM90 16-head sparse MLA prefill (DeepGEMM) against a float32 reference."""
 
 import os
+import subprocess
 import sys
 
 import pytest
@@ -197,6 +198,37 @@ def test_workspace_rows_beyond_int32_bytes():
     del big
 
 
+def _stray_index_run():
+    # Child process: hand the kernel one index at or past the row count of the workspace it gets.
+    q, kv, indices, sink = _inputs(40, kind="drift", hist=300, seed=21)
+    rows = kv.shape[0]
+    if sys.argv[2] == "view":
+        # Valid in the parent allocation, but past the view that is passed.
+        dsv41.selected_prefill_h16(q, kv[: rows - 1], indices, sink, SCALE)
+    else:
+        indices[9, SWA + 1] = int(sys.argv[2])
+        dsv41.selected_prefill_h16(q, kv, indices, sink, SCALE)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("stray", ["340", "347", str(2**31 - 1), "view"])
+def test_index_past_the_workspace_traps_with_a_message(stray):
+    # A stray KV row id must fail explicitly: no clamping, no dropped row, no read outside the
+    # allocation (which faults the GPU with Xid 31). The child's CUDA context dies with the trap.
+    # The workspace has 300 history rows + 40 tokens = 340 rows.
+    done = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "stray_index", stray],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert done.returncode != 0
+    output = done.stdout + done.stderr
+    assert "sm90_sparse_mla_prefill_h16: KV row id" in output, output
+    bound = 339 if stray == "view" else 340
+    assert f"out of range [0, {bound})" in output, output
+
+
 def _jit_entries():
     root = (os.environ.get("JIT_CACHE_DIR") or os.path.expanduser("~/.dj")).split(":")[
         0
@@ -221,6 +253,11 @@ def test_no_compile_across_row_counts():
             dsv41.selected_prefill_h16(q[:rows], kv, indices[:rows], sink, SCALE)
         # The capacity may differ too (SWA-only layers have 128 slots).
         dsv41.selected_prefill_h16(q[:50], kv, indices[:50, :SWA], sink, SCALE)
+        # The row count is a runtime argument: workspaces of other sizes reuse the binary.
+        for rows in (kv.shape[0] - 1, kv.shape[0] - 37, kv.shape[0]):
+            dsv41.selected_prefill_h16(
+                q[:30], kv[:rows], indices[:30].clamp_max(rows - 1), sink, SCALE
+            )
     torch.cuda.synchronize()
     assert _jit_entries() == before
 
@@ -238,3 +275,7 @@ def test_rejects_wrong_contract():
         dsv41.selected_prefill_h16(q, kv, wide, sink, SCALE)
     with pytest.raises(ValueError):
         dsv41.selected_prefill_h16(q, kv, indices, sink[:8], SCALE)
+
+
+if __name__ == "__main__":
+    {"stray_index": _stray_index_run}[sys.argv[1]]()

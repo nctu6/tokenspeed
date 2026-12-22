@@ -20,6 +20,7 @@
 """SM90 16-head sparse MLA decode (DeepGEMM) against a float32 reference built from the cache bytes."""
 
 import os
+import subprocess
 import sys
 
 import pytest
@@ -181,7 +182,21 @@ def test_explicit_splits_agree_with_unsplit():
             po = torch.empty(24, splits, 16, 512, dtype=torch.float32, device="cuda")
             pm = torch.empty(24, splits, 16, 2, dtype=torch.float32, device="cuda")
         deep_gemm.sm90_sparse_mla_decode_h16(
-            q, out, swa, ss, sl, glb, gs, gl, sink, SCALE, po, pm, splits
+            q,
+            out,
+            swa,
+            ss,
+            sl,
+            swa.shape[0],
+            glb,
+            gs,
+            gl,
+            glb.shape[0],
+            sink,
+            SCALE,
+            po,
+            pm,
+            splits,
         )
         runs.append(out.float())
     for other in runs[1:]:
@@ -249,6 +264,52 @@ def test_page_bases_beyond_int32_bytes():
     del far_swa, far_glb
 
 
+def _stray_slot_run():
+    # Child process: hand the kernel one slot on a page at or past the cache's page count.
+    which, value = sys.argv[2], int(sys.argv[3])
+    q, swa, ss, sl, glb, gs, gl, sink = _inputs(24, 32, 15)
+    sl[:] = ss.shape[1]
+    gl[:] = gs.shape[1]
+    if which == "swa":
+        ss[7, 3] = value
+    elif which == "global":
+        gs[7, 300] = value
+    else:
+        # Valid in the parent allocation, but past the page count of the view that is passed.
+        swa = swa[:8]
+        ss = ss % (8 * PAGE)
+        ss[7, 3] = 8 * PAGE + 5
+    dsv41.selected_attention_h16(q, swa, ss, sl, glb, gs, gl, sink, SCALE)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize(
+    "which,value,page,pages",
+    [
+        ("swa", 32 * PAGE, 32, 32),
+        ("swa", 2**31 - 1, 2**25 - 1, 32),
+        ("global", 32 * PAGE + 5, 32, 32),
+        ("global", 70_000_001, 1_093_750, 32),
+        ("view", 0, 8, 8),
+    ],
+)
+def test_slot_past_the_cache_traps_with_a_message(which, value, page, pages):
+    # A stray cache slot must fail explicitly: no clamping, no dropped row, no read outside the
+    # allocation (which faults the GPU with Xid 31). The child's CUDA context dies with the trap.
+    done = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "stray_slot", which, str(value)],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert done.returncode != 0
+    output = done.stdout + done.stderr
+    kind = "SWA" if which in ("swa", "view") else "global"
+    assert f"sm90_sparse_mla_decode_h16: {kind} cache slot" in output, output
+    assert f"is on page {page}, out of range [0, {pages})" in output, output
+    assert "row 7" in output, output
+
+
 def _jit_entries():
     root = (os.environ.get("JIT_CACHE_DIR") or os.path.expanduser("~/.dj")).split(":")[
         0
@@ -283,6 +344,19 @@ def test_no_compile_across_batch_sizes():
                 sink,
                 SCALE,
             )
+        # The page counts are runtime arguments: caches of other sizes reuse the binary.
+        for pages in (31, 17, 32):
+            dsv41.selected_attention_h16(
+                q[:20],
+                swa[:pages],
+                ss[:20] % (pages * PAGE),
+                sl[:20],
+                glb[:pages],
+                gs[:20] % (pages * PAGE),
+                gl[:20],
+                sink,
+                SCALE,
+            )
     torch.cuda.synchronize()
     assert _jit_entries() == before
 
@@ -308,3 +382,7 @@ def test_rejects_wrong_contract():
         )
     with pytest.raises(ValueError):
         dsv41.selected_attention_h16(q, swa, ss, sl, glb, None, None, sink, SCALE)
+
+
+if __name__ == "__main__":
+    {"stray_slot": _stray_slot_run}[sys.argv[1]]()

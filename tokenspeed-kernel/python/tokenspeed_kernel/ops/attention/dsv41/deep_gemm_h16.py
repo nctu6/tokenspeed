@@ -157,7 +157,9 @@ def deep_gemm_selected_attention_h16(
     lengths follow ``selected_attention``; the cache rows must be the V4
     format (584 bytes). ``attn_sink`` is FP32 ``[16]`` (a longer padded vector
     is read for its first 16 heads) or None. All-invalid selections return
-    zero. LSE output is not provided (the DCP partial path keeps FlashMLA).
+    zero; a slot on a page at or past the cache's page count makes the kernel
+    print it and trap (the CUDA context is lost; there is no clamping). LSE
+    output is not provided (the DCP partial path keeps FlashMLA).
     """
     if _DEEP_GEMM is None:
         raise ImportError(
@@ -200,15 +202,19 @@ def deep_gemm_selected_attention_h16(
         partial_ml = torch.empty(
             (rows, splits, H16_HEADS, 2), dtype=torch.float32, device=q.device
         )
+    # The page counts are runtime arguments (not part of the JIT key). The kernel traps with a
+    # message on any slot on a page at or past them instead of reading outside the cache.
     _DEEP_GEMM.sm90_sparse_mla_decode_h16(
         q,
         out,
         swa_cache,
         swa_slots,
         swa_lens,
+        swa_cache.shape[0],
         global_cache,
         global_slots,
         global_lens,
+        None if global_cache is None else global_cache.shape[0],
         sink,
         float(softmax_scale),
         partial_o,
