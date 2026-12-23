@@ -3359,6 +3359,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 else None
             )
             batch_q = q[rows].contiguous()
+            # Each query row owns one row of indices: a shorter q (or a longer
+            # selection than the batch has queries) would pair rows with the
+            # wrong indices, or let the kernel read past them.
+            if batch_q.shape[0] != indices.shape[0]:
+                raise RuntimeError(
+                    f"layer {layer_id}: {batch_q.shape[0]} query rows but "
+                    f"{indices.shape[0]} index rows (q {tuple(q.shape)}, "
+                    f"selected rows {tuple(logical_rows.shape) if logical_rows is not None else None})"
+                )
             # Padded head counts need a padded query copy per call; keep that
             # bounded by tiles. Native head counts run the batch in one call.
             query_chunk = (

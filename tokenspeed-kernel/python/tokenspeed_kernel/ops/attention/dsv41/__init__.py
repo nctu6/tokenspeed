@@ -1822,10 +1822,18 @@ def prefill_indices(swa_indices, logical_rows, global_slots, rows, history_base)
     if isinstance(rows, slice):
         if rows.step not in (None, 1) or rows.start is None:
             raise ValueError("rows must be a slice with an explicit start and step 1")
+        # The kernel reads logical_rows[start + q] as given: a negative start
+        # (which slice.indices would wrap) or one past the table's rows would
+        # read beyond logical_rows into a neighbouring allocation.
+        if rows.start < 0 or rows.start + swa_indices.shape[0] > logical_rows.shape[0]:
+            raise ValueError(
+                f"rows {rows.start}:{rows.start + swa_indices.shape[0]} lie outside the "
+                f"{logical_rows.shape[0]} selected logical rows"
+            )
         if len(range(*rows.indices(logical_rows.shape[0]))) != swa_indices.shape[0]:
             raise ValueError("rows must select one logical row per query")
-    elif rows.shape != history_base.shape:
-        raise ValueError("rows must select one logical row per query")
+    elif rows.shape != history_base.shape or rows.dtype.is_floating_point:
+        raise ValueError("rows must be an integer tensor of one logical row per query")
     # The kernel reads every row's columns contiguously.
     swa_indices, logical_rows, global_slots = (
         x if x.stride(-1) == 1 else x.contiguous()

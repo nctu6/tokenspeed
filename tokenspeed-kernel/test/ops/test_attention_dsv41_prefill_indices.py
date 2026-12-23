@@ -84,6 +84,27 @@ def test_prefill_indices_cpu_matches_cuda():
     torch.testing.assert_close(got, want.cpu(), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "start, queries, tokens",
+    [(-4, 4, 16), (13, 4, 16), (0, 5, 4)],
+    ids=["negative_start", "past_the_end", "more_queries_than_rows"],
+)
+def test_prefill_indices_rejects_rows_outside_the_selection(start, queries, tokens):
+    # The kernel reads logical_rows[start + q] as given, so a slice that does
+    # not lie inside the selection must fail before it reads a neighbouring
+    # allocation.
+    swa, logical, slots, base = _inputs(tokens, queries, 512, 2)
+    with pytest.raises(ValueError, match="rows"):
+        dsv41.prefill_indices(swa, logical, slots, slice(start, start + queries), base)
+
+
+def test_prefill_indices_rejects_float_rows():
+    swa, logical, slots, base = _inputs(8, 4, 512, 2)
+    rows = torch.arange(4, device="cuda", dtype=torch.float32)
+    with pytest.raises(ValueError, match="integer tensor"):
+        dsv41.prefill_indices(swa, logical, slots, rows, base)
+
+
 def test_prefill_indices_empty():
     swa, logical, slots, base = _inputs(4, 0, 512, 1)
     got = dsv41.prefill_indices(swa, logical, slots, slice(0, 0), base)
