@@ -491,7 +491,6 @@ def test_h200_script_defaults_match_the_compared_vllm_limits(tmp_path):
         "--speculative-algorithm": "DSPARK",
         "--engram-host-table-layout": "sharded",
         "--dsv41-dspark-min-batch-size": "32",
-        "--dsv41-dspark-max-step-fraction": "0.68",
         "--prefill-attempt-interval": "2",
         "--prefill-any-attempt-interval": "4",
         "--prefill-open-backlog-tokens": "4096",
@@ -764,10 +763,10 @@ def test_h200_script_adaptive_and_short_first_opt_out(tmp_path):
     for flag in (
         "--enable-dsv41-adaptive-dspark",
         "--dsv41-dspark-min-batch-size",
-        "--dsv41-dspark-max-step-fraction",
     ):
         assert flag not in argv
     assert "--enable-short-prefill-first" not in argv
+    assert "--dsv41-dspark-max-step-fraction" not in argv
     # Without DSpark the adaptive and block defaults must be turned off explicitly.
     out = _v41_flash_h200_run(
         tmp_path, ENABLE_DSPARK="0", ADAPTIVE_DSPARK="0", DSPARK_DRAFT_SAMPLING="greedy"

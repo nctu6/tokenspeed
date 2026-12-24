@@ -28,7 +28,10 @@ same batch size and context, and keeps the best expected tokens per millisecond
 among them. A fraction rather than a fixed time keeps some speculation at every
 batch size; a fixed time that forces anchors-only verification at large batches
 makes the whole batch advance in lockstep, so requests finish together and the
-next wave arrives as one burst.
+next wave arrives as one burst. The bound is off by default and the H200 serving
+script does not set it: on TP4 H200 at 32 decodes per rank, `0.68` admitted only
+about two query rows per request (1.9 tokens per step against 5.8 unbounded) and
+cost 23 % throughput on RAG C=64 with no ITL benefit.
 When even the cheapest calibrated step exceeds the bound, that step runs. A
 batch without calibration for its context keeps full verification, so the bound
 does not apply there. Prefill CUDA graphs stay enabled; a mixed round with

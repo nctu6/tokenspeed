@@ -360,8 +360,9 @@ if [[ "$ADAPTIVE_DSPARK" == "1" ]]; then
         echo "ERROR: ADAPTIVE_DSPARK=1 needs ENABLE_DSPARK=1 (set ADAPTIVE_DSPARK=0)." >&2
         exit 1
     fi
-    cmd+=(--enable-dsv41-adaptive-dspark --dsv41-dspark-min-batch-size 32
-        --dsv41-dspark-max-step-fraction 0.68)
+    # No --dsv41-dspark-max-step-fraction: at 32 decodes per rank the 0.68 bound
+    # admits only about 2 query rows per request (round 51: 1.9 tokens/step vs 5.8).
+    cmd+=(--enable-dsv41-adaptive-dspark --dsv41-dspark-min-batch-size 32)
 fi
 if [[ "$DSPARK_DRAFT_SAMPLING" != "greedy" ]]; then
     if [[ "$ENABLE_DSPARK" != "1" ]]; then
