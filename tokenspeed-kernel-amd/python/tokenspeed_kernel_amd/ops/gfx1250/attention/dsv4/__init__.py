@@ -20,10 +20,14 @@
 
 """DeepSeek V4 attention kernels for AMD GFX1250."""
 
+from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv4.decode import (
+    launch_gluon_dsv4_decode_gfx1250,
+)
 from tokenspeed_kernel_amd.ops.gfx1250.attention.dsv4.prefill import (
     launch_gluon_dsv4_prefill_gfx1250,
 )
 
 __all__ = [
+    "launch_gluon_dsv4_decode_gfx1250",
     "launch_gluon_dsv4_prefill_gfx1250",
 ]

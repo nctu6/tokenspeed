@@ -20,10 +20,14 @@
 
 """DeepSeek V4 attention kernels for AMD GFX950."""
 
+from tokenspeed_kernel_amd.ops.gfx950.attention.dsv4.decode import (
+    launch_gluon_dsv4_decode_split_gfx950,
+)
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsv4.prefill import (
     launch_gluon_dsv4_prefill_gfx950,
 )
 
 __all__ = [
+    "launch_gluon_dsv4_decode_split_gfx950",
     "launch_gluon_dsv4_prefill_gfx950",
 ]

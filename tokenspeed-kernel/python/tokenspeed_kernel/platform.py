@@ -850,11 +850,45 @@ def _check_nvlink_available() -> bool:
 @lru_cache(maxsize=1)
 def _get_hip_runtime():
     lib_name = "libamdhip64.so"
-    candidates = []
-    torch_hip_path = Path(torch.__file__).resolve().parent / "lib" / lib_name
-    if torch_hip_path.exists():
-        candidates.append(str(torch_hip_path))
-    candidates.append(lib_name)
+    sonames = (lib_name, "libamdhip64.so.7", "libamdhip64.so.6")
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(entry: str) -> None:
+        if entry not in seen:
+            seen.add(entry)
+            candidates.append(entry)
+
+    # Prefer the ROCm SDK bundled with PyTorch (ROCm 10+ wheels ship
+    # _rocm_sdk_core/lib/libamdhip64.so.7 without an unversioned .so symlink).
+    try:
+        import _rocm_sdk_core  # type: ignore[import-not-found]
+
+        sdk_lib_dir = Path(_rocm_sdk_core.__file__).resolve().parent / "lib"
+        for name in sonames:
+            path = sdk_lib_dir / name
+            if path.exists():
+                _add(str(path))
+        for path in sorted(sdk_lib_dir.glob("libamdhip64.so.*")):
+            _add(str(path))
+    except ImportError:
+        pass
+
+    torch_lib_dir = Path(torch.__file__).resolve().parent / "lib"
+    for name in sonames:
+        path = torch_lib_dir / name
+        if path.exists():
+            _add(str(path))
+
+    rocm_root = os.environ.get("ROCM_PATH") or os.environ.get("ROCM_HOME") or "/opt/rocm"
+    rocm_lib_dir = Path(rocm_root) / "lib"
+    for name in sonames:
+        path = rocm_lib_dir / name
+        if path.exists():
+            _add(str(path))
+
+    for name in sonames:
+        _add(name)
 
     last_error = None
     for candidate in candidates:

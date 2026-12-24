@@ -172,6 +172,283 @@ for d in python tokenspeed-kernel/python tokenspeed-scheduler; do
     fi
 done
 
+
+# --- Backend auto-detection (CUDA vs ROCm) -----------------------------------
+# Auto-detect AMD ROCm when no NVIDIA GPU/nvcc is present and ROCm hardware or
+# toolkit (/dev/kfd, /opt/rocm, hipcc, amd-smi, rocm-smi) is detected. Override
+# with TOKENSPEED_BACKEND=rocm|cuda (or --rocm / --cuda).
+INSTALL_BACKEND="${TOKENSPEED_BACKEND:-}"
+for _arg in "$@"; do
+    case "$_arg" in
+        --rocm) INSTALL_BACKEND="rocm" ;;
+        --cuda) INSTALL_BACKEND="cuda" ;;
+    esac
+done
+if [[ -z "$INSTALL_BACKEND" ]]; then
+    if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+        INSTALL_BACKEND="cuda"
+    elif [[ -e /dev/kfd || -d /opt/rocm ]] || command -v hipcc >/dev/null 2>&1 || command -v amd-smi >/dev/null 2>&1 || command -v rocm-smi >/dev/null 2>&1; then
+        INSTALL_BACKEND="rocm"
+    else
+        INSTALL_BACKEND="cuda"
+    fi
+fi
+
+if [[ "$INSTALL_BACKEND" == "rocm" ]]; then
+    log "AMD ROCm backend selected (TOKENSPEED_BACKEND=rocm)"
+    export TMPDIR="${TMPDIR:-$REPO_ROOT/tmp}"
+    mkdir -p "$TMPDIR"
+
+    # Adopt active venv or create/reuse $REPO_ROOT/.venv (same precedence as NVIDIA path).
+    detect_active_venv_rocm() {
+        "$PYTHON_BIN" - <<'PY' 2>/dev/null
+import os, sys
+if sys.prefix != sys.base_prefix:
+    print(os.environ.get("VIRTUAL_ENV") or sys.prefix)
+PY
+    }
+    ACTIVE_VENV=""
+    if [[ -z "$VENV_DIR" ]]; then
+        ACTIVE_VENV="$(detect_active_venv_rocm)"
+    fi
+    if [[ -n "$VENV_DIR" ]]; then
+        if [[ ! -d "$VENV_DIR" ]]; then
+            log "Creating virtualenv at $VENV_DIR (VENV_DIR override)"
+            "$PYTHON_BIN" -m venv "$VENV_DIR"
+        else
+            log "Reusing virtualenv at $VENV_DIR (VENV_DIR override)"
+        fi
+        # shellcheck disable=SC1091
+        source "$VENV_DIR/bin/activate"
+    elif [[ -n "$ACTIVE_VENV" ]]; then
+        VENV_DIR="$ACTIVE_VENV"
+        log "Adopting the already-active virtualenv at $VENV_DIR"
+        if [[ -z "${VIRTUAL_ENV:-}" && -f "$VENV_DIR/bin/activate" ]]; then
+            # shellcheck disable=SC1091
+            source "$VENV_DIR/bin/activate"
+        fi
+    else
+        VENV_DIR="$REPO_ROOT/.venv"
+        if [[ ! -d "$VENV_DIR" ]]; then
+            log "Creating virtualenv at $VENV_DIR"
+            "$PYTHON_BIN" -m venv "$VENV_DIR"
+        else
+            log "Reusing existing virtualenv at $VENV_DIR"
+        fi
+        # shellcheck disable=SC1091
+        source "$VENV_DIR/bin/activate"
+    fi
+
+    PY="$VENV_DIR/bin/python"
+    if [[ ! -x "$PY" ]]; then
+        err "no python interpreter at $PY; the resolved venv ($VENV_DIR) looks incomplete."
+        exit 1
+    fi
+    log "Activated venv; using interpreter: $("$PY" -c 'import sys; print(sys.executable)')"
+
+    export MAX_JOBS
+    export TOKENSPEED_KERNEL_BACKEND=rocm
+
+    # Populate smg submodule if empty so the gateway builds from local source.
+    if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        if grep -q '\[submodule "smg"\]' .gitmodules 2>/dev/null \
+            && [[ ! -f smg/bindings/python/pyproject.toml ]]; then
+            log "Initializing the smg submodule (git submodule update --init smg)"
+            git submodule update --init --recursive smg || \
+                err "git submodule update --init smg failed; will keep published tokenspeed-smg wheels."
+        fi
+    fi
+
+    # System dependencies (best-effort; mirrors NVIDIA install_system_deps).
+    if command -v apt-get >/dev/null 2>&1; then
+        _ROCM_SYS_PKGS=(libssl-dev libopenmpi-dev libnuma1 pkg-config)
+        _MISSING=()
+        for _pkg in "${_ROCM_SYS_PKGS[@]}"; do
+            dpkg -s "$_pkg" >/dev/null 2>&1 || _MISSING+=("$_pkg")
+        done
+        if [[ ${#_MISSING[@]} -gt 0 ]]; then
+            _SUDO=""
+            [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1 && _SUDO="sudo -n"
+            log "Installing missing system deps: ${_MISSING[*]}"
+            $_SUDO apt-get update -qq && $_SUDO apt-get install -y --no-install-recommends "${_MISSING[@]}" ||                 err "Could not apt-get install ${_MISSING[*]}; install them manually if native builds fail."
+        fi
+    fi
+
+    # Build tools required by ROCm installs (keep setuptools<82).
+    log "Ensuring pip, setuptools<82, wheel, scikit-build-core, setuptools-scm, cmake, ninja"
+    "$PY" -m pip install --upgrade pip "setuptools<82" wheel scikit-build-core setuptools-scm cmake ninja
+
+    # Ensure ROCm PyTorch is installed in the venv without downgrading an
+    # already-installed ROCm torch (e.g. PyTorch 2.15 + ROCm 10.2).
+    TORCH_HIP="$("$PY" -c 'import torch; print(getattr(torch.version, "hip", "") or "")' 2>/dev/null || true)"
+    if [[ -n "$TORCH_HIP" ]]; then
+        log "Keeping existing ROCm PyTorch (hip=$TORCH_HIP): $("$PY" -c 'import torch; print(torch.__version__)')"
+    else
+        ROCM_VER="${ROCM_VERSION:-}"
+        if [[ -z "$ROCM_VER" && -f /opt/rocm/.info/version ]]; then
+            ROCM_VER="$(head -n1 /opt/rocm/.info/version | cut -d. -f1,2)"
+        fi
+        ROCM_VER="${ROCM_VER:-7.2}"
+        ROCM_TORCH_INDEX_URL="${ROCM_TORCH_INDEX_URL:-https://download.pytorch.org/whl/rocm${ROCM_VER}}"
+        ROCM_TORCH_PKGS="${ROCM_TORCH_PKGS:-torch==2.14.0 torchvision==0.29.0}"
+        log "Installing ROCm PyTorch (${ROCM_TORCH_PKGS}) from ${ROCM_TORCH_INDEX_URL}"
+        # shellcheck disable=SC2086
+        "$PY" -m pip install --upgrade $ROCM_TORCH_PKGS --index-url "$ROCM_TORCH_INDEX_URL"
+    fi
+
+    # Self-contained libamdhip64.so inside _rocm_sdk_core if bundled by PyTorch.
+    "$PY" - <<'PY'
+import pathlib
+try:
+    import _rocm_sdk_core
+except ImportError:
+    raise SystemExit(0)
+sdk_lib = pathlib.Path(_rocm_sdk_core.__file__).resolve().parent / "lib"
+link = sdk_lib / "libamdhip64.so"
+if not link.exists():
+    target = sdk_lib / "libamdhip64.so.7"
+    if not target.exists():
+        cands = sorted(sdk_lib.glob("libamdhip64.so.*"))
+        target = cands[0] if cands else None
+    if target is not None:
+        link.symlink_to(target.name)
+        print(f"Created self-contained symlink {link} -> {target.name}")
+PY
+
+    # 1. tokenspeed-kernel-amd
+    if [[ "$REINSTALL" == "1" || "$REINSTALL_KERNEL" == "1" ]] || ! have_dist tokenspeed-kernel-amd; then
+        log "[1/6] Installing tokenspeed-kernel-amd from source"
+        "$PY" -m pip install --force-reinstall --no-deps ./tokenspeed-kernel-amd --no-build-isolation
+    else
+        skip "tokenspeed-kernel-amd already installed"
+    fi
+
+    # 2. ROCm kernel requirements + tokenspeed-kernel
+    if [[ "$REINSTALL" == "1" || "$REINSTALL_KERNEL" == "1" ]] || ! have_dist tokenspeed-kernel; then
+        log "[2/6] Installing ROCm kernel requirements and tokenspeed-kernel from source"
+        grep -v '^tokenspeed-mooncake' \
+            tokenspeed-kernel/python/requirements/rocm-thirdparty.txt \
+            > "$TMPDIR/rocm-thirdparty-no-mooncake.txt"
+        "$PY" -m pip install \
+            -r tokenspeed-kernel/python/requirements/rocm.txt \
+            -r "$TMPDIR/rocm-thirdparty-no-mooncake.txt"
+        rm -rf tokenspeed-kernel/python/build tokenspeed-kernel/python/*.egg-info
+        TOKENSPEED_KERNEL_BACKEND=rocm "$PY" -m pip install --no-deps --force-reinstall \
+            tokenspeed-kernel/python/ --no-build-isolation
+    else
+        skip "tokenspeed-kernel already installed"
+    fi
+
+    # 3. tokenspeed-engine (Rust ts-host + Python client)
+    if [[ "$REINSTALL" == "1" ]] || ! have_dist tokenspeed-engine; then
+        log "[3/6] Building and installing tokenspeed-engine from source"
+        WORKSPACE="$REPO_ROOT" PYTHON="$PY" bash test/ci_system/install_tokenspeed_engine.sh
+    else
+        skip "tokenspeed-engine already installed"
+    fi
+
+    # 4. tokenspeed-scheduler (C++ nanobind)
+    if [[ "$REINSTALL" == "1" ]] || ! have_dist tokenspeed-scheduler; then
+        log "[4/6] Installing tokenspeed-scheduler (editable)"
+        "$PY" -m pip install -e tokenspeed-scheduler/ --no-build-isolation
+    else
+        skip "tokenspeed-scheduler already installed"
+    fi
+
+    # 5. tokenspeed engine (python/) + runtime & diffusion deps (preserving ROCm torch)
+    if [[ "$REINSTALL" == "1" ]] || ! have_dist tokenspeed || ! have_module starlette; then
+        log "[5/6] Installing tokenspeed runtime dependencies (+diffusion) and editable ./python"
+        "$PY" -m pip freeze | grep '==' | grep -E '^(torch|torchvision|torchaudio|triton|tokenspeed-|rocm|_rocm_sdk|amd-|numpy==)' \
+            > "$TMPDIR/rocm-constraints.txt" || true
+        "$PY" -c 'import pathlib, tomllib; d = tomllib.loads(pathlib.Path("python/pyproject.toml").read_text()); skip = ("tokenspeed-mooncake", "tokenspeed-kernel", "tokenspeed-engine", "tokenspeed-scheduler", "torch==", "torchvision"); deps = [x for x in d["project"]["dependencies"] if x.strip() != "torch" and not x.strip().startswith(skip)]; opt = d["project"].get("optional-dependencies", {}).get("diffusion", []); pathlib.Path("'"$TMPDIR"'/tokenspeed-deps.txt").write_text(chr(10).join(deps + opt) + chr(10))'
+        "$PY" -m pip install -c "$TMPDIR/rocm-constraints.txt" -r "$TMPDIR/tokenspeed-deps.txt"
+        "$PY" -m pip install -e ./python --no-build-isolation --no-deps
+    else
+        skip "tokenspeed engine already installed"
+    fi
+
+    # 6. smg OpenAI gateway from local smg/ source
+    if [[ -f smg/bindings/python/pyproject.toml ]] && { [[ "$REINSTALL" == "1" || "$REINSTALL_SMG" == "1" ]] || ! have_dist smg; }; then
+        log "[6/6] Building and installing smg gateway from local source (smg/)"
+        PROTOC_BIN=""
+        if [[ -x /usr/local/bin/protoc && -f /usr/local/include/google/protobuf/timestamp.proto ]]; then
+            PROTOC_BIN=/usr/local/bin/protoc
+        elif [[ -x "$VENV_DIR/bin/protoc" && -f "$VENV_DIR/include/google/protobuf/timestamp.proto" ]]; then
+            PROTOC_BIN="$VENV_DIR/bin/protoc"
+        else
+            log "Downloading official protoc into $VENV_DIR (via $TMPDIR/protoc.zip)"
+            curl --proto '=https' --tlsv1.2 -fsSL -o "$TMPDIR/protoc.zip" \
+                "https://github.com/protocolbuffers/protobuf/releases/download/v32.0/protoc-32.0-linux-x86_64.zip"
+            unzip -o "$TMPDIR/protoc.zip" -d "$VENV_DIR" >/dev/null
+            rm -f "$TMPDIR/protoc.zip"
+            PROTOC_BIN="$VENV_DIR/bin/protoc"
+        fi
+        export PROTOC="$PROTOC_BIN"
+        export PROTOC_INCLUDE="$(dirname "$(dirname "$PROTOC_BIN")")/include"
+
+        if ! command -v cargo >/dev/null 2>&1; then
+            [[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env"
+        fi
+        if ! command -v cargo >/dev/null 2>&1; then
+            log "Installing Rust toolchain via rustup"
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            # shellcheck disable=SC1091
+            source "$HOME/.cargo/env"
+        fi
+        export PATH="$HOME/.cargo/bin:$PATH"
+
+        "$PY" -m pip install "maturin>=1.0,<2.0"
+        "$PY" -m pip uninstall -y \
+            tokenspeed-smg tokenspeed-smg-grpc-proto tokenspeed-smg-grpc-servicer \
+            smg smg-grpc-proto smg-grpc-servicer >/dev/null 2>&1 || true
+        rm -rf smg/bindings/python/dist
+        ( cd smg/bindings/python && \
+          ulimit -n 65536 2>/dev/null || true; \
+          CARGO_BUILD_JOBS="$MAX_JOBS" maturin build --release --features vendored-openssl --out dist )
+        "$PY" -m pip install --force-reinstall smg/bindings/python/dist/*.whl
+        "$PY" -m pip install -e smg/crates/grpc_client/python
+        "$PY" -m pip install -e smg/grpc_servicer
+    else
+        skip "smg gateway already installed (or smg/ source absent)"
+    fi
+
+    # Verify AMD ROCm installation (metadata + libamdhip64 lookup, no GPU init)
+    log "Verifying AMD ROCm TokenSpeed installation"
+    "$PY" - <<'PY'
+import importlib.metadata as md, sys
+import torch
+hip = getattr(torch.version, "hip", None)
+print("  torch:", torch.__version__, "hip:", hip)
+if not hip:
+    sys.exit("ERROR: installed torch is not a ROCm build")
+for dist in (
+    "tokenspeed",
+    "tokenspeed-kernel",
+    "tokenspeed-kernel-amd",
+    "tokenspeed-engine",
+    "tokenspeed-scheduler",
+    "starlette",
+    "fastapi",
+    "uvicorn",
+    "transformers",
+    "xgrammar",
+    "diffusers",
+):
+    print(f"  {dist}:", md.version(dist))
+for smg_dist in ("smg", "tokenspeed-smg"):
+    try:
+        print(f"  {smg_dist}:", md.version(smg_dist))
+        break
+    except md.PackageNotFoundError:
+        pass
+else:
+    sys.exit("ERROR: neither smg nor tokenspeed-smg is installed")
+PY
+    rm -f "$TMPDIR/rocm-thirdparty-no-mooncake.txt" "$TMPDIR/rocm-constraints.txt" "$TMPDIR/tokenspeed-deps.txt"
+    log "AMD ROCm install complete in $VENV_DIR"
+    exit 0
+fi
+
 # --- SM120 (consumer/workstation Blackwell) auto-detection -------------------
 # The published tokenspeed-deepgemm wheel has no SM120 FP8 GEMM / MQA-logits
 # kernels, so on an SM120 GPU we build DeepGEMM from the submodule instead

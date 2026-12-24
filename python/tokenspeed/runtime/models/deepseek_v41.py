@@ -2635,6 +2635,346 @@ class DeepseekV41DecoderLayer(nn.Module):
         return x
 
 
+# ---------------------------------------------------------------------------
+# Optional research hooks (refit / aqua-abliteration), strictly env-gated.
+#
+# Both are OFF unless their environment variable is set to a non-empty value;
+# when unset the model behaves exactly as before (no extra import, no change to
+# the weight stream, only a ``None`` check per layer).
+#
+#   TOKENSPEED_V41_ACT_DUMP=<dir>
+#       For every eager single-request prefill, save the HC-mean residual of
+#       the last prompt token at the input of each layer (rank 0 only), one
+#       ``NNNNNN.pt`` file per prefill ([num_layers, hidden]). Serve with
+#       --disable-prefill-graph and one request at a time.
+#   TOKENSPEED_V41_RESIDUAL_ABLATION=<abl.safetensors>
+#       At load time, edit the dense residual writers ``layers.N.attn.wo_b``
+#       and ``layers.N.ffn.shared_experts.w2`` as W' = W - alpha_l * d_l d_l^T W.
+#       The file holds ``directions`` [L, hidden] (unit rows) and ``alpha`` [L].
+#       FP8 weights are edited together with their UE8M0 block scale and
+#       requantized to 32x32 block FP8; dense bf16 weights (e.g. the rft1
+#       bf16 overlay) are edited in place and cast back to their dtype.
+# ---------------------------------------------------------------------------
+_ACT_DUMP_ENV = "TOKENSPEED_V41_ACT_DUMP"
+_RESIDUAL_ABLATION_ENV = "TOKENSPEED_V41_RESIDUAL_ABLATION"
+_RESIDUAL_PROJECT_ENV = "TOKENSPEED_V41_RESIDUAL_PROJECT"
+_ACT_DUMP_DIR: str | None = os.environ.get(_ACT_DUMP_ENV) or None
+_act_dump_rows: dict[int, torch.Tensor] = {}
+_act_dump_count = 0
+_act_dump_last_layer: int | None = None
+
+if _ACT_DUMP_DIR is not None:
+    logger.info("%s=%s: residual activation dump enabled", _ACT_DUMP_ENV, _ACT_DUMP_DIR)
+
+
+def _act_dump_tap(
+    layer_id: int,
+    residual: torch.Tensor,
+    ctx: ForwardContext,
+    num_layers: int,
+) -> None:
+    """Record one layer's input residual; write the file after the last layer.
+
+    ``residual`` is the completed HC stream [rows, hc_mult, hidden] entering
+    ``layer_id`` (after any deferred HC post and Engram).
+    """
+    global _act_dump_count, _act_dump_last_layer
+    mode = ctx.forward_mode
+    if (
+        mode is None
+        or not mode.is_extend()
+        or ctx.num_extends != 1
+        or residual.ndim != 3
+        or residual.shape[0] == 0
+        or torch.cuda.is_current_stream_capturing()
+        or (torch.distributed.is_initialized() and torch.distributed.get_rank() != 0)
+    ):
+        return
+    # A new prefill starts whenever layer ids stop increasing (e.g. a chunk
+    # that never reached the last layer); drop the stale partial rows.
+    if _act_dump_last_layer is not None and layer_id <= _act_dump_last_layer:
+        _act_dump_rows.clear()
+    _act_dump_last_layer = layer_id
+    row = residual[-1].detach().float()
+    _act_dump_rows[layer_id] = (row.mean(dim=0) if row.ndim == 2 else row).cpu()
+    if layer_id != num_layers - 1:
+        return
+    if len(_act_dump_rows) == num_layers:
+        os.makedirs(_ACT_DUMP_DIR, exist_ok=True)
+        stacked = torch.stack([_act_dump_rows[k] for k in sorted(_act_dump_rows)])
+        path = os.path.join(_ACT_DUMP_DIR, f"{_act_dump_count:06d}.pt")
+        torch.save(stacked, path)
+        logger.info("V4.1 activation dump wrote %s %s", path, tuple(stacked.shape))
+        _act_dump_count += 1
+    else:
+        logger.warning(
+            "V4.1 activation dump skipped a prefill: captured %d of %d layers",
+            len(_act_dump_rows),
+            num_layers,
+        )
+    _act_dump_rows.clear()
+    _act_dump_last_layer = None
+
+
+class _ResidualProjection:
+    """Research knob: remove alpha_l of the direction(s) D_l from every HC
+    stream at each layer input (h <- h - alpha_l (h D_l^T) D_l).
+
+    TOKENSPEED_V41_RESIDUAL_PROJECT=<file> names a safetensors file with
+    directions [L, hidden] or [L, K, hidden] (orthonormal rows) and
+    alpha [L], plus an optional additive steer [L, hidden] added to
+    every stream after the projection. Optional conditional gate (CAST-style):
+    cond [L, hidden] unit condition directions, cond_theta [L],
+    cond_tau [L], cond_mask [L]. At every layer with mask 1 the
+    per-token gate becomes sigmoid((mean_hc(h) . cond_l - theta_l) / tau_l);
+    the gate starts at 1 each forward and multiplies steer (so without
+    cond tables steering is unconditional). Optional gate_proj [L] in
+    [0, 1]: at layers with 1 the projection is gated too, so contested-topic
+    detection controls both edits (the gate must be set at an earlier or the
+    same layer).
+
+    Values live in fixed device buffers that CUDA/HIP graphs read; each eager
+    forward (serve with --disable-prefill-graph) re-reads the file when its
+    mtime changes and copies into them, so tables can be swapped without a
+    restart. The shape must stay the same across reloads.
+    safetensors is imported lazily only when the env var is set.
+    """
+
+    def __init__(self, path: str | None):
+        self.path = path
+        self.mtime: float | None = None
+        self.directions: torch.Tensor | None = None
+        self.alpha: torch.Tensor | None = None
+        self.steer: torch.Tensor | None = None
+        self.cond: torch.Tensor | None = None
+        self.cond_theta: torch.Tensor | None = None
+        self.cond_tau: torch.Tensor | None = None
+        self.cond_mask: torch.Tensor | None = None
+        self.gate_proj: torch.Tensor | None = None
+        self.gate: torch.Tensor | None = None
+
+    def refresh(self, device: torch.device) -> None:
+        if self.path is None or torch.cuda.is_current_stream_capturing():
+            return
+        if not os.path.isfile(self.path):
+            raise FileNotFoundError(
+                f"{_RESIDUAL_PROJECT_ENV} file not found: {self.path}"
+            )
+        mtime = os.stat(self.path).st_mtime
+        if mtime == self.mtime:
+            return
+        import safetensors.torch
+
+        tables = safetensors.torch.load_file(self.path)
+        d = tables["directions"].float()
+        d = d.reshape(d.shape[0], -1, d.shape[-1])
+        alpha = tables["alpha"].float()
+        L, H = d.shape[0], d.shape[-1]
+        steer = tables["steer"].float() if "steer" in tables else torch.zeros(L, H)
+        cond = tables["cond"].float() if "cond" in tables else torch.zeros(L, H)
+        theta = (
+            tables["cond_theta"].float() if "cond_theta" in tables else torch.zeros(L)
+        )
+        tau = tables["cond_tau"].float() if "cond_tau" in tables else torch.ones(L)
+        mask = tables["cond_mask"].float() if "cond_mask" in tables else torch.zeros(L)
+        gproj = tables["gate_proj"].float() if "gate_proj" in tables else torch.zeros(L)
+        if self.directions is None:
+            self.directions = d.to(device)
+            self.alpha = alpha.to(device)
+            self.steer = steer.to(device)
+            self.cond, self.cond_theta = cond.to(device), theta.to(device)
+            self.cond_tau, self.cond_mask = tau.to(device), mask.to(device)
+            self.gate_proj = gproj.to(device)
+        else:
+            self.directions.copy_(d)
+            self.alpha.copy_(alpha)
+            self.steer.copy_(steer)
+            self.cond.copy_(cond)
+            self.cond_theta.copy_(theta)
+            self.cond_tau.copy_(tau)
+            self.cond_mask.copy_(mask)
+            self.gate_proj.copy_(gproj)
+        self.mtime = mtime
+        alpha_layers = [i for i, v in enumerate(alpha.tolist()) if v != 0.0]
+        steer_norms = steer.norm(dim=-1).tolist()
+        steer_layers = [
+            f"L{i}(norm={n:.2f})" for i, n in enumerate(steer_norms) if n > 0.0
+        ]
+        cond_layers = [
+            f"L{i}(theta={theta[i].item():.2f},tau={tau[i].item():.2f})"
+            for i, m in enumerate(mask.tolist())
+            if m != 0.0
+        ]
+        gp_layers = [i for i, g in enumerate(gproj.tolist()) if g != 0.0]
+        logger.info(
+            "Residual projection loaded from %s: directions=%s alpha_layers=%s steer=%s cond=%s gate_proj_layers=%s",
+            self.path,
+            tuple(d.shape),
+            alpha_layers,
+            steer_layers,
+            cond_layers,
+            gp_layers,
+        )
+
+    def apply(self, layer_id: int, hidden: torch.Tensor) -> torch.Tensor:
+        if self.directions is None:
+            return hidden
+        d = self.directions[layer_id]
+        h = hidden.float()
+        if layer_id == 0 or self.gate is None or self.gate.shape[0] != h.shape[0]:
+            self.gate = torch.ones(h.shape[0], 1, 1, device=h.device)
+        # Branch-free gate update so captured graphs follow mask changes made by reloads.
+        score = (
+            (h.mean(dim=1, keepdim=True) @ self.cond[layer_id].unsqueeze(-1))
+            .squeeze(-1)
+            .unsqueeze(-1)
+        )
+        new = torch.sigmoid(
+            (score - self.cond_theta[layer_id]) / self.cond_tau[layer_id]
+        )
+        m = self.cond_mask[layer_id]
+        self.gate = m * new + (1 - m) * self.gate
+        gp = self.gate_proj[layer_id]
+        coeff = (h @ d.T) * self.alpha[layer_id] * (gp * self.gate + (1 - gp))
+        return (h - coeff @ d + self.gate * self.steer[layer_id]).to(hidden.dtype)
+
+
+_RESIDUAL_PROJECT = _ResidualProjection(
+    os.environ.get(_RESIDUAL_PROJECT_ENV) or None
+)
+if _RESIDUAL_PROJECT.path is not None:
+    if not os.path.isfile(_RESIDUAL_PROJECT.path):
+        raise FileNotFoundError(
+            f"{_RESIDUAL_PROJECT_ENV} file not found: {_RESIDUAL_PROJECT.path}"
+        )
+    logger.info(
+        "%s=%s: runtime residual projection/steering enabled",
+        _RESIDUAL_PROJECT_ENV,
+        _RESIDUAL_PROJECT.path,
+    )
+
+
+_ABLATION_TARGET = re.compile(
+    r"^layers\.(\d+)\.(attn\.wo_b|ffn\.shared_experts\.w2)\.(weight|scale)$"
+)
+_ABLATION_BLOCK = 32
+
+
+def residual_ablate_fp8(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    direction: torch.Tensor,
+    alpha: float,
+    block: int = _ABLATION_BLOCK,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (weight, scale) of W - alpha * d d^T W, requantized to block FP8.
+
+    weight is [out, in] float8_e4m3fn with one power-of-two (UE8M0) scale per
+    block x block tile; direction is a unit vector over the output (residual)
+    dimension. The edit removes ``alpha`` of the component this layer writes
+    along ``direction``.
+    """
+    out_dim, in_dim = weight.shape
+    s = scale.float().repeat_interleave(block, 0)[:out_dim]
+    s = s.repeat_interleave(block, 1)[:, :in_dim]
+    w = weight.float() * s
+    d = direction.to(w.device, torch.float32)
+    w = w - alpha * torch.outer(d, d @ w)
+    tiles = w.reshape(out_dim // block, block, in_dim // block, block)
+    amax = tiles.abs().amax(dim=(1, 3)).clamp_min(1e-30)
+    new_scale = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
+    q = tiles / new_scale[:, None, :, None]
+    q = q.clamp(-448.0, 448.0).reshape(out_dim, in_dim).to(weight.dtype)
+    return q, new_scale.to(scale.dtype)
+
+
+def residual_ablate_dense(
+    weight: torch.Tensor, direction: torch.Tensor, alpha: float
+) -> torch.Tensor:
+    """Return W - alpha * d d^T W for an unquantized [out, in] weight."""
+    w = weight.float()
+    d = direction.to(w.device, torch.float32)
+    return (w - alpha * torch.outer(d, d @ w)).to(weight.dtype)
+
+
+def _residual_ablation_stream(weights, path: str, checkpoint_name):
+    """Apply a per-layer residual-direction ablation to wo_b / shared w2.
+
+    ``path`` is a safetensors file with ``directions`` [L, hidden] (unit rows)
+    and ``alpha`` [L]; layers with alpha == 0 pass through bit-identical.
+    Enabled with TOKENSPEED_V41_RESIDUAL_ABLATION=<path>. ``safetensors`` is
+    imported here so the unset path never pays for it.
+    """
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            f"{_RESIDUAL_ABLATION_ENV}={path!r} does not name an existing file"
+        )
+    from safetensors.torch import load_file
+
+    tables = load_file(path)
+    missing = {"directions", "alpha"} - set(tables)
+    if missing:
+        raise ValueError(
+            f"Residual ablation {path}: missing tensor(s) {sorted(missing)}"
+        )
+    directions, alpha = tables["directions"].float(), tables["alpha"].float()
+    if directions.ndim != 2 or alpha.ndim != 1 or directions.shape[0] != alpha.shape[0]:
+        raise ValueError(
+            f"Residual ablation {path}: expected directions [L, hidden] and "
+            f"alpha [L], got {tuple(directions.shape)} and {tuple(alpha.shape)}"
+        )
+    num_layers = alpha.shape[0]
+    logger.info(
+        "Residual ablation %s: enabled (%d layers, %d with alpha != 0)",
+        path,
+        num_layers,
+        int((alpha != 0).sum()),
+    )
+
+    def layer_alpha(layer: int) -> float:
+        if layer >= num_layers:
+            raise ValueError(
+                f"Residual ablation {path}: layer {layer} is outside alpha "
+                f"[{num_layers}]"
+            )
+        return float(alpha[layer])
+
+    pending: dict[str, dict[str, tuple[str, torch.Tensor]]] = {}
+    edited = 0
+    for name, tensor in weights:
+        match = _ABLATION_TARGET.match(checkpoint_name(name))
+        if match is None:
+            yield name, tensor
+            continue
+        layer = int(match.group(1))
+        a = layer_alpha(layer)
+        if a == 0.0:
+            yield name, tensor
+            continue
+        kind = match.group(3)
+        if kind == "weight" and tensor.dtype != torch.float8_e4m3fn:
+            # Dense (bf16/fp16/fp32) overlay weight: no block scale accompanies it.
+            edited += 1
+            yield name, residual_ablate_dense(tensor, directions[layer], a)
+            continue
+        key = f"{match.group(1)}.{match.group(2)}"
+        pair = pending.setdefault(key, {})
+        if kind in pair:
+            raise ValueError(f"Residual ablation saw duplicate {kind} for {key}")
+        pair[kind] = (name, tensor)
+        if len(pair) < 2:
+            continue
+        (w_name, w), (s_name, s) = pair["weight"], pair["scale"]
+        w, s = residual_ablate_fp8(w, s, directions[layer], a)
+        del pending[key]
+        edited += 1
+        yield w_name, w
+        yield s_name, s
+    if pending:
+        raise ValueError(f"Residual ablation left unpaired tensors: {sorted(pending)}")
+    logger.info("Residual ablation %s: edited %d projections", path, edited)
+
+
 def _ced_decoder_start(config) -> int:
     """First decoder layer of the causal encoder-decoder split.
 
@@ -2928,6 +3268,8 @@ class DeepseekV41Model(nn.Module):
                 self.embed_tokens.weight.new_empty((0, self.config.hidden_size)),
                 None,
             )
+        if _RESIDUAL_PROJECT.path is not None:
+            _RESIDUAL_PROJECT.refresh(input_ids.device)
         backend = ctx.attn_backend
         backend.begin_indexer_forward()
         # Decode builds the index sources' geometry on the auxiliary stream,
@@ -3033,6 +3375,24 @@ class DeepseekV41Model(nn.Module):
                     else None
                 ),
             )
+        if _RESIDUAL_PROJECT.path is not None:
+            if pending_post is not None:
+                hidden = pending_post.finish(hidden)
+                pending_post = None
+            hidden = _RESIDUAL_PROJECT.apply(layer.layer_id, hidden)
+        if _ACT_DUMP_DIR is not None:
+            # The layer input is the completed HC stream: materialize a
+            # deferred post only in this copy, leaving the layer's inputs as is.
+            if pending_post is None or layer.engram is not None:
+                dump_residual = hidden
+            elif pending_post.reduce_group is None:
+                dump_residual = pending_post.finish(hidden)
+            else:
+                dump_residual = None
+            if dump_residual is not None:
+                _act_dump_tap(
+                    layer.layer_id, dump_residual, ctx, len(self.layers)
+                )
         hidden, pre_mix, pending_post, tap = layer(
             hidden,
             pre_mix,
@@ -3040,10 +3400,12 @@ class DeepseekV41Model(nn.Module):
             state.image_mask,
             ctx,
             pending_post=pending_post,
-            # Stage handoffs and Engram require a complete HC stream. Admit
-            # deferred reduction only when the next input can consume it fused.
+            # Stage handoffs, Engram, and residual projection require a complete
+            # HC stream. Admit deferred reduction only when the next input can
+            # consume it fused.
             allow_ffn_reduce_fusion=layer.layer_id + 1 < stage_end
-            and self.layers[layer.layer_id + 1].engram is None,
+            and self.layers[layer.layer_id + 1].engram is None
+            and _RESIDUAL_PROJECT.path is None,
             capture_input=layer.layer_id in self.dspark_capture_layers,
         )
         if tap is not None:
@@ -4238,13 +4600,21 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             for _ in text_weights():
                 pass
         else:
-            self._load_text_weights(text_weights(), **kwargs)
+            stream = text_weights()
+            ablation = os.environ.get(_RESIDUAL_ABLATION_ENV)
+            if ablation:
+                stream = _residual_ablation_stream(
+                    stream, ablation, self._checkpoint_name
+                )
+            self._load_text_weights(stream, **kwargs)
             # Post-process only after the loader's frame is gone: its
             # parameter dict still references every loaded expert tensor, so
             # interleaving the experts there kept the loader-format copies
             # alive and doubled the expert footprint at the peak (TP4 + EP4 on
             # 141 GB GPUs ran out of memory).
             self.post_load_weights()
+            if _RESIDUAL_PROJECT.path is not None:
+                _RESIDUAL_PROJECT.refresh(self.model.embed_tokens.weight.device)
         missing = params.keys() - loaded
         if missing:
             raise ValueError(f"Missing V4.1 vision tensors: {sorted(missing)}")

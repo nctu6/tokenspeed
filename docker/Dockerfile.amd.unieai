@@ -1,0 +1,169 @@
+# Build (from the repo root):
+#   ./docker/unieai.amd.sh
+#   # -> tags nctu6/tokenspeed:rocm10-<short-commit>-<YYYYMMDD>  (Asia/Taipei date)
+# Or manually:
+#   docker build -f docker/Dockerfile.amd.unieai -t nctu6/tokenspeed:rocm10-<hash>-<date> .
+#
+# UnieAI AMD ROCm 10 variant of Dockerfile.amd ------------------------------
+#
+# Kept as a separate file (never an edit to upstream Dockerfile.amd) so rebases
+# stay conflict-free, mirroring docker/Dockerfile.nvidia.unieai.
+#
+# What differs from upstream Dockerfile.amd, and why:
+#   1. Uses the ROCm 10.2 + PyTorch 2.15.0 base image (Python 3.14) and keeps
+#      its preinstalled torch/torchvision intact via pip constraints instead of
+#      downgrading to a ROCm 7.2 wheel.
+#   2. Installs all runtime dependencies of ./python (starlette, fastapi,
+#      uvicorn, transformers, xgrammar, etc.) plus diffusion extras while
+#      excluding tokenspeed-mooncake / tokenspeed-mooncake-rocm (cp312-only,
+#      not needed for single-node serving).
+#   3. Installs tokenspeed-scheduler from source and builds the vendored smg/
+#      OpenAI gateway (+ grpc proto/servicer) from source when populated in the
+#      build context, matching Dockerfile.nvidia.unieai.
+#   4. Keeps all build scratch files under /workspace/tmp and removes them
+#      before each layer finishes.
+
+ARG BASE_IMAGE=rocm/pytorch:rocm10.2.0_ubuntu26.04_py3.14_pytorch_release_2.15.0
+FROM ${BASE_IMAGE}
+
+USER root
+
+ARG MAX_JOBS=16
+
+# The base image already provides PyTorch 2.15.0 for ROCm 10.2. Do not
+# reinstall a ROCm 7.2 wheel over it.
+ENV PIP_BREAK_SYSTEM_PACKAGES=1
+
+WORKDIR /workspace
+
+# Match the ROCm CI dependencies plus build tools for tokenspeed-engine,
+# tokenspeed-scheduler, and smg. libnuma1 is also needed at runtime by
+# torch_memory_saver, a TokenSpeed dependency.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        openmpi-bin \
+        libopenmpi-dev \
+        libssl-dev \
+        libnuma1 \
+        pkg-config \
+        git \
+        ca-certificates \
+        curl \
+        build-essential \
+        unzip && \
+    rm -rf /var/lib/apt/lists/*
+
+# Native builds use the environment's setuptools because build isolation is
+# disabled. Keep it below 82, as required by the ROCm installation path.
+RUN python3 -m pip install --upgrade --ignore-installed \
+        pip "setuptools<82" wheel scikit-build-core setuptools-scm && \
+    python3 -m pip install cmake ninja
+
+COPY . /workspace
+
+# Install every TokenSpeed package from this checkout. tokenspeed-kernel-amd
+# must be present before tokenspeed-kernel resolves its ROCm requirements.
+#
+# This base image uses Python 3.14, while tokenspeed-mooncake* is only
+# published as a cp312 wheel. Mooncake (KV transfer for disaggregated serving)
+# is not needed for single-node serving or profiling, so it is filtered out
+# while all other runtime dependencies of ./python are installed against a
+# constraints file pinning the base image's PyTorch/ROCm stack.
+RUN mkdir -p /workspace/tmp && \
+    export TMPDIR=/workspace/tmp && \
+    MAX_JOBS=${MAX_JOBS} \
+    python3 -m pip install --force-reinstall --no-deps \
+        ./tokenspeed-kernel-amd --no-build-isolation && \
+    grep -v '^tokenspeed-mooncake' \
+        tokenspeed-kernel/python/requirements/rocm-thirdparty.txt \
+        > /workspace/tmp/rocm-thirdparty-no-mooncake.txt && \
+    python3 -m pip install \
+        -r tokenspeed-kernel/python/requirements/rocm.txt \
+        -r /workspace/tmp/rocm-thirdparty-no-mooncake.txt && \
+    MAX_JOBS=${MAX_JOBS} \
+    TOKENSPEED_KERNEL_BACKEND=rocm \
+    python3 -m pip install --no-deps tokenspeed-kernel/python/ --no-build-isolation && \
+    WORKSPACE=/workspace bash test/ci_system/install_tokenspeed_engine.sh && \
+    python3 -m pip install tokenspeed-scheduler/ && \
+    python3 -m pip freeze | grep '==' | grep -E '^(torch|torchvision|torchaudio|triton|tokenspeed-|rocm|_rocm_sdk|amd-|numpy==)' \
+        > /workspace/tmp/rocm-constraints.txt && \
+    python3 -c 'import pathlib, tomllib; d = tomllib.loads(pathlib.Path("/workspace/python/pyproject.toml").read_text()); skip = ("tokenspeed-mooncake", "tokenspeed-kernel", "tokenspeed-engine", "tokenspeed-scheduler", "torch==", "torchvision"); deps = [x for x in d["project"]["dependencies"] if x.strip() != "torch" and not x.strip().startswith(skip)]; opt = d["project"].get("optional-dependencies", {}).get("diffusion", []); pathlib.Path("/workspace/tmp/tokenspeed-deps.txt").write_text(chr(10).join(deps + opt) + chr(10))' && \
+    python3 -m pip install -c /workspace/tmp/rocm-constraints.txt -r /workspace/tmp/tokenspeed-deps.txt && \
+    python3 -m pip install ./python --no-build-isolation --no-deps && \
+    rm -rf /workspace/tmp
+
+# Build the smg OpenAI gateway (+ proto + servicer) from the vendored smg/
+# source when present so the image carries local patches (matching
+# Dockerfile.nvidia.unieai).
+RUN if [ -d smg/bindings/python ]; then \
+        mkdir -p /workspace/tmp && \
+        export TMPDIR=/workspace/tmp && \
+        curl --proto '=https' --tlsv1.2 -fsSL -o /workspace/tmp/protoc.zip \
+            https://github.com/protocolbuffers/protobuf/releases/download/v32.0/protoc-32.0-linux-x86_64.zip && \
+        unzip -o /workspace/tmp/protoc.zip -d /usr/local && rm -f /workspace/tmp/protoc.zip && \
+        protoc --version && \
+        if [ ! -x /root/.cargo/bin/cargo ]; then \
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable ; \
+        fi && \
+        . /root/.cargo/env && \
+        python3 -m pip install "maturin>=1.0,<2.0" && \
+        python3 -m pip uninstall -y \
+            tokenspeed-smg tokenspeed-smg-grpc-proto tokenspeed-smg-grpc-servicer \
+            smg smg-grpc-proto smg-grpc-servicer || true && \
+        rm -rf smg/bindings/python/dist && \
+        ( cd smg/bindings/python && \
+          ulimit -n 65536 2>/dev/null || true; \
+          CARGO_BUILD_JOBS=${MAX_JOBS} PROTOC=/usr/local/bin/protoc \
+          maturin build --release --features vendored-openssl --out dist ) && \
+        python3 -m pip install --force-reinstall smg/bindings/python/dist/*.whl && \
+        python3 -m pip install smg/crates/grpc_client/python && \
+        python3 -m pip install smg/grpc_servicer && \
+        rm -rf /workspace/tmp ; \
+    else \
+        echo "smg/ source not present in build context; keeping published tokenspeed-smg* wheels" ; \
+    fi
+
+# Self-contained libamdhip64.so: expose PyTorch's bundled _rocm_sdk_core
+# libamdhip64.so.7 under /opt/libhip/libamdhip64.so and register it with
+# ldconfig so any dlopen("libamdhip64.so") resolves to the exact ROCm 10.2
+# runtime PyTorch already loads (no external volume mount or LD_LIBRARY_PATH
+# needed).
+RUN python3 -c 'import pathlib, sys, _rocm_sdk_core; sdk = pathlib.Path(_rocm_sdk_core.__file__).resolve().parent / "lib"; t = sdk / "libamdhip64.so.7"; t = t if t.exists() else next(iter(sorted(sdk.glob("libamdhip64.so.*"))), None); sys.exit(f"ERROR: no libamdhip64.so.* under {sdk}") if t is None else None; out = pathlib.Path("/opt/libhip"); out.mkdir(parents=True, exist_ok=True); link = out / "libamdhip64.so"; link.unlink(missing_ok=True); link.symlink_to(t); pathlib.Path("/etc/ld.so.conf.d/libhip.conf").write_text(str(out) + chr(10)); print(f"Configured {link} -> {t}")' && \
+    ldconfig
+
+# Metadata-only sanity check (no GPU during docker build).
+RUN python3 - <<'PY'
+import importlib.metadata as md, sys
+torch_ver = md.version("torch")
+print("installed torch:", torch_ver)
+if "rocm10" not in torch_ver:
+    sys.exit(f"ERROR: expected ROCm 10 torch, got {torch_ver}")
+for dist in (
+    "tokenspeed",
+    "tokenspeed-kernel",
+    "tokenspeed-kernel-amd",
+    "tokenspeed-engine",
+    "tokenspeed-scheduler",
+    "starlette",
+    "fastapi",
+    "uvicorn",
+    "transformers",
+    "xgrammar",
+    "diffusers",
+):
+    print(f"  {dist}:", md.version(dist))
+for smg_dist in ("smg", "tokenspeed-smg"):
+    try:
+        print(f"  {smg_dist}:", md.version(smg_dist))
+        break
+    except md.PackageNotFoundError:
+        pass
+else:
+    sys.exit("ERROR: neither smg nor tokenspeed-smg is installed")
+import ctypes, torch
+lib = ctypes.CDLL("libamdhip64.so")
+assert hasattr(lib, "hipHostGetDevicePointer"), "hipHostGetDevicePointer missing"
+print("  libamdhip64.so: OK (self-contained)")
+print("AMD ROCm 10 image sanity check OK")
+PY
+
+CMD ["/bin/bash"]
