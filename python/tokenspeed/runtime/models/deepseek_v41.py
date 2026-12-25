@@ -2839,9 +2839,7 @@ class _ResidualProjection:
         return (h - coeff @ d + self.gate * self.steer[layer_id]).to(hidden.dtype)
 
 
-_RESIDUAL_PROJECT = _ResidualProjection(
-    os.environ.get(_RESIDUAL_PROJECT_ENV) or None
-)
+_RESIDUAL_PROJECT = _ResidualProjection(os.environ.get(_RESIDUAL_PROJECT_ENV) or None)
 if _RESIDUAL_PROJECT.path is not None:
     if not os.path.isfile(_RESIDUAL_PROJECT.path):
         raise FileNotFoundError(
@@ -3390,9 +3388,7 @@ class DeepseekV41Model(nn.Module):
             else:
                 dump_residual = None
             if dump_residual is not None:
-                _act_dump_tap(
-                    layer.layer_id, dump_residual, ctx, len(self.layers)
-                )
+                _act_dump_tap(layer.layer_id, dump_residual, ctx, len(self.layers))
         hidden, pre_mix, pending_post, tap = layer(
             hidden,
             pre_mix,

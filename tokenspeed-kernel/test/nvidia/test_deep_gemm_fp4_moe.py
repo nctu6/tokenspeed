@@ -41,6 +41,7 @@ if not hasattr(deep_gemm, "sm90_m_grouped_fp8_fp4_gemm_contiguous"):
 
 from tokenspeed_kernel.ops.moe import deep_gemm_fp4 as leaf  # noqa: E402
 from tokenspeed_kernel.ops.moe._deep_gemm import fp4_w4a8  # noqa: E402
+from tokenspeed_kernel.thirdparty.cuda.moe import moe_finalize_fuse_shared  # noqa: E402
 from utils import assert_no_triton_compile  # noqa: E402
 
 
@@ -144,6 +145,12 @@ def _prepared(num_experts, hidden, ispp, limit):
     return module, state, dequantized
 
 
+def _moe_combined(state, module, x, weights, ids, block_m):
+    """Both GEMMs plus the in-leaf combine, for one explicit GEMM row block."""
+    down, route_row = leaf._moe(state, module, x, ids, block_m)
+    return fp4_w4a8.combine_routes(down, route_row, weights, x.shape[0])
+
+
 def _relative_error(actual, expected):
     # The kernel returns bf16: compare with the reference rounded the same way. What
     # remains is the occasional FP8 rounding flip of an activation next to a tie.
@@ -167,7 +174,7 @@ def test_matches_float32_reference(tokens, skew, limit):
     expected = _reference(x, weights, ids, dequantized, limit)
     block_m = leaf.block_m_for(tokens, 3, 20)
     for choice in {block_m, *leaf.BLOCK_M_CHOICES}:
-        out = leaf._moe(state, module, x, weights, ids, choice)
+        out = _moe_combined(state, module, x, weights, ids, choice)
         assert _relative_error(out, expected) < tolerance, f"block_m={choice}"
 
 
@@ -178,8 +185,50 @@ def test_v41_tp4_shapes():
     torch.manual_seed(0)
     x = torch.randn(tokens, 5120, dtype=torch.bfloat16, device="cuda")
     ids, weights = _route(tokens, 6, 16, seed=1)
-    out = leaf._moe(state, module, x, weights, ids, 64)
+    out = _moe_combined(state, module, x, weights, ids, 64)
     assert _relative_error(out, _reference(x, weights, ids, dequantized, 10.0)) < 4e-3
+
+
+@pytest.mark.parametrize("tokens", [1, 6, 48, 300])
+def test_deferred_finalize_adds_the_shared_expert_in_one_launch(tokens):
+    module, state, dequantized = _prepared(20, 256, 192, 10.0)
+    torch.manual_seed(tokens)
+    x = torch.randn(tokens, 256, dtype=torch.bfloat16, device="cuda")
+    shared = torch.randn(tokens, 256, dtype=torch.bfloat16, device="cuda")
+    ids, weights = _route(tokens, 3, 20, seed=tokens)
+    down, route_weights, route_idx = leaf.deep_gemm_fp4_mxfp4_moe_apply(
+        {}, x, module, None, weights, ids, do_finalize=False
+    )
+    assert route_weights.dtype == torch.float32
+    assert route_idx.shape == (tokens * 3,) and route_idx.dtype == torch.int32
+    out = torch.empty(tokens, 256, dtype=torch.bfloat16, device="cuda")
+    result = moe_finalize_fuse_shared(
+        down, route_idx, route_weights, shared, top_k=3, hidden_dim=256, out=out
+    )
+    assert result.data_ptr() == out.data_ptr()
+    # One bf16 rounding of routed + shared, not two
+    expected = _reference(x, weights, ids, dequantized, 10.0) + shared.float()
+    assert _relative_error(result, expected) < (3e-2 if tokens < 8 else 4e-3)
+
+
+def test_every_route_owns_a_row_without_a_fill():
+    from tokenspeed_kernel.thirdparty.cuda.marlin_moe import moe_align_block_size
+
+    for tokens in (1, 6, 48, 300):
+        ids, _ = _route(tokens, 3, 20, seed=tokens, skew=True)
+        block_m = leaf.block_m_for(tokens, 3, 20)
+        sorted_ids, expert_ids, total = moe_align_block_size(ids, block_m, 20)
+        rows = -(-sorted_ids.numel() // block_m) * block_m
+        # Dirty memory for the allocator to hand back
+        torch.full((tokens * 3 + 1,), -7, dtype=torch.int32, device="cuda")
+        _, route_row = fp4_w4a8.prepare_rows(
+            sorted_ids, expert_ids, total, tokens * 3, block_m, rows
+        )
+        row = route_row[: tokens * 3].long()
+        assert bool(((row >= 0) & (row < total)).all())
+        assert torch.equal(
+            sorted_ids[row].long(), torch.arange(tokens * 3, device="cuda")
+        )
 
 
 def test_weights_are_repacked_in_place_without_a_second_copy():
@@ -205,17 +254,17 @@ def test_graph_replay_matches_eager_on_new_routing():
     x = torch.randn(tokens, 256, dtype=torch.bfloat16, device="cuda")
     ids, weights = _route(tokens, top_k, 20, seed=3)
     block_m = leaf.block_m_for(tokens, top_k, 20)
-    leaf._moe(state, module, x, weights, ids, block_m)  # warm the JIT kernels
+    _moe_combined(state, module, x, weights, ids, block_m)  # warm the JIT kernels
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = leaf._moe(state, module, x, weights, ids, block_m)
+        out = _moe_combined(state, module, x, weights, ids, block_m)
     # New routing and values written into the captured buffers
     new_ids, new_weights = _route(tokens, top_k, 20, seed=4, skew=True)
     x.copy_(torch.randn_like(x))
     ids.copy_(new_ids)
     weights.copy_(new_weights)
     graph.replay()
-    expected = leaf._moe(state, module, x, weights, ids, block_m)
+    expected = _moe_combined(state, module, x, weights, ids, block_m)
     assert torch.equal(out, expected)
 
 
@@ -232,7 +281,9 @@ def test_glue_kernels_do_not_recompile_per_batch():
         for tokens in (1, 9, 16, 17, 100, 333):
             x = torch.randn(tokens, 256, dtype=torch.bfloat16, device="cuda")
             ids, weights = _route(tokens, 3, 20, seed=tokens)
-            leaf._moe(state, module, x, weights, ids, leaf.block_m_for(tokens, 3, 20))
+            _moe_combined(
+                state, module, x, weights, ids, leaf.block_m_for(tokens, 3, 20)
+            )
 
 
 def test_block_m_follows_average_rows_per_expert():

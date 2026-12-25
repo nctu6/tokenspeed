@@ -196,6 +196,8 @@ def test_mhc_admission_uses_collective_size(
         world_size=world,
         use_fp32_lamport=condition == "fp32",
         mnnvl_workspace=workspace,
+        # No CUDA-IPC Lamport workspace: only the MNNVL path can admit.
+        workspace_tensor=None,
     )
     monkeypatch.setattr(comm, "_manager_for_group", lambda group: manager)
     if condition == "norm_dtype":
@@ -251,6 +253,7 @@ def admitted_mhc(monkeypatch, request):
         world_size=2,
         use_fp32_lamport=False,
         mnnvl_workspace=workspace,
+        workspace_tensor=None,
         graph_consumed=False,
     )
     monkeypatch.setattr(comm, "_manager_for_group", lambda group: manager)

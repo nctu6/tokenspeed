@@ -753,6 +753,7 @@ def mm(
         # when this rank's actual GEMM retains the generic biased path.
         autotune_bf16_gemm(A, B)
         warm_tgv_decode_gemm(A, B)
+        warm_sm90_bf16_skinny(A, B)
         if (
             bias is None
             and M <= BF16_GEMM_MAX_M
@@ -4551,6 +4552,7 @@ from tokenspeed_kernel.ops.gemm.cuda import dsv3_router_gemm  # noqa: E402
 from tokenspeed_kernel.ops.gemm.cute_dsl import (  # noqa: E402
     cute_dsl_ll_bf16_router,
     ll_bf16_router_supported,
+    warm_sm90_bf16_skinny,
 )
 from tokenspeed_kernel.ops.gemm.flashinfer import (  # noqa: E402
     BF16_GEMM_MAX_M,

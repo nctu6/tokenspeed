@@ -563,7 +563,11 @@ KERNEL_GROUPS = [
         ],
         [],
     ),
-    ("trtllm_mhc", [CUDA_CSRC_DIR / "trtllm_mnnvl_mhc.cu"], []),
+    (
+        "trtllm_mhc",
+        [CUDA_CSRC_DIR / "trtllm_mnnvl_mhc.cu", CUDA_CSRC_DIR / "trtllm_ipc_mhc.cu"],
+        [],
+    ),
     (
         "trtllm_comm",
         [

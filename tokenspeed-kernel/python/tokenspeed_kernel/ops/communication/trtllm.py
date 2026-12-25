@@ -126,6 +126,7 @@ if current_platform().is_nvidia:
     from tokenspeed_kernel.ops.communication.fabric import fabric_allocation_supported
     from tokenspeed_kernel.thirdparty.cuda.trtllm import (
         _MNNVL_SUPPORTED_WORLD_SIZES,
+        MAX_COMM_SIZE,
         MNNVL_PREFER_IPC_BYTES,
         MNNVL_TWOSHOT_MAX_TOKEN,
         AllGatherFusionPattern,
@@ -763,11 +764,11 @@ if current_platform().is_nvidia:
         manager = _manager_for_group(group)
         ws = manager.mnnvl_workspace
         if (
-            not manager.initialized
-            or manager.world_size not in _MNNVL_SUPPORTED_WORLD_SIZES
-            or manager.use_fp32_lamport
-            or ws is None
-            or not ws.supports(
+            manager.initialized
+            and manager.world_size in _MNNVL_SUPPORTED_WORLD_SIZES
+            and not manager.use_fp32_lamport
+            and ws is not None
+            and ws.supports(
                 x.shape[0],
                 x.shape[1],
                 x.dtype,
@@ -776,8 +777,32 @@ if current_platform().is_nvidia:
                 use_oneshot=ws.resolve_use_oneshot(x.shape[0], None, x.shape[1]),
             )
         ):
+            return True
+        return _ipc_mhc_supported(manager, x.shape[0])
+
+    def _ipc_mhc_supported(manager: TrtllmFusionWorkspaceManager, tokens: int) -> bool:
+        """Whether the CUDA-IPC Lamport one-shot kernel can run the mHC boundary.
+
+        The path for hosts without NVLS multicast (no MNNVL workspace). It is
+        one-shot only, so the token count must fit the kernel's one-shot cap
+        and the call must pick one-shot by the group's payload heuristic; the
+        Lamport sentinel width must match the workspace (BF16 here).
+        """
+        from tokenspeed_kernel.thirdparty.cuda.trtllm import _ar_should_use_oneshot
+
+        if (
+            not manager.initialized
+            or manager.workspace_tensor is None
+            or manager.use_fp32_lamport
+            or manager.world_size not in _MNNVL_SUPPORTED_WORLD_SIZES
+            or not 0 < tokens <= MNNVL_TWOSHOT_MAX_TOKEN
+            or tokens > manager.max_token_num
+            or manager.hidden_dim < 5120
+        ):
             return False
-        return True
+        if not _ar_should_use_oneshot(tokens, 5120, torch.bfloat16, manager.world_size):
+            return False
+        return tokens * 5120 * 2 * manager.world_size <= MAX_COMM_SIZE
 
     def allreduce_mhc_post_norm(
         x: torch.Tensor,
@@ -834,12 +859,46 @@ if current_platform().is_nvidia:
             raise ValueError("mHC fusion requires positive eps")
         manager = _manager_for_group(group)
         ws = manager.mnnvl_workspace
-        if ws is None:
-            raise RuntimeError("mHC fusion requires a prepared MNNVL workspace")
         from tokenspeed_kernel.platform import pdl_enabled
         from tokenspeed_kernel.thirdparty.cuda.trtllm import _load_trtllm_mhc_module
 
         residual_out, norm_out = torch.empty_like(residual), torch.empty_like(x)
+        mnnvl_ok = (
+            ws is not None
+            and manager.world_size in _MNNVL_SUPPORTED_WORLD_SIZES
+            and not manager.use_fp32_lamport
+            and ws.supports(
+                x.shape[0],
+                x.shape[1],
+                x.dtype,
+                manager.world_size,
+                AllReduceFusionPattern.kAllReduce,
+                use_oneshot=ws.resolve_use_oneshot(x.shape[0], None, x.shape[1]),
+            )
+        )
+        if not mnnvl_ok:
+            if not _ipc_mhc_supported(manager, x.shape[0]):
+                raise RuntimeError(
+                    "mHC fusion requires a prepared MNNVL workspace or a CUDA-IPC "
+                    "Lamport one-shot workspace that serves this shape"
+                )
+            _mark_captured(manager, manager.workspace_tensor)
+            _load_trtllm_mhc_module().trtllm_ipc_mhc(
+                x,
+                residual,
+                post,
+                comb,
+                pre,
+                weight,
+                residual_out,
+                norm_out,
+                eps,
+                manager.rank,
+                manager.world_size,
+                manager.workspace_tensor,
+                pdl_enabled(),
+            )
+            return residual_out, norm_out
         _mark_captured(manager, ws)
         _load_trtllm_mhc_module().trtllm_mnnvl_mhc(
             x,

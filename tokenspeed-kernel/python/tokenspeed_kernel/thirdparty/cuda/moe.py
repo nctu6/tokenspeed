@@ -51,6 +51,7 @@ def moe_finalize_fuse_shared(
     enable_pdl: bool | None = None,
     *,
     hidden_dim: int,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Fused MoE finalize + optional shared-output residual (bf16, SM>=90).
 
@@ -98,6 +99,9 @@ def moe_finalize_fuse_shared(
             when omitted.
         hidden_dim: Original output width before padding. Must match the
             shared-output width when shared_output is provided.
+        out: Optional caller-owned ``[num_tokens, hidden_dim]`` contiguous bf16
+            destination (for example the buffer the next all-reduce reads in
+            place); a new tensor is allocated when omitted.
 
     Returns:
         ``[num_tokens, hidden_dim]`` bf16.
@@ -123,9 +127,20 @@ def moe_finalize_fuse_shared(
     else:
         assert num_shared == 0, "shared weight columns require shared_output"
 
-    out = torch.empty(
-        num_tokens, hidden_dim, dtype=torch.bfloat16, device=gemm2_out.device
-    )
+    if out is None:
+        out = torch.empty(
+            num_tokens, hidden_dim, dtype=torch.bfloat16, device=gemm2_out.device
+        )
+    elif (
+        out.shape != (num_tokens, hidden_dim)
+        or out.dtype != torch.bfloat16
+        or out.device != gemm2_out.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            "out must be a contiguous bf16 [num_tokens, hidden_dim] tensor on the "
+            f"device of gemm2_out, got {tuple(out.shape)} {out.dtype} {out.device}"
+        )
     # Idle DP ranks may finalize 0 tokens; the kernel launch cannot take
     # an empty grid, so return the empty output directly.
     if num_tokens == 0:

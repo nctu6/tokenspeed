@@ -236,9 +236,166 @@ def cute_dsl_dsv4_linear_fp32(
     return ll_bf16_router(hidden_states, weight, None, enable_pdl=enable_pdl)
 
 
+# ===-----------------------------------------------------------------------===#
+# Dense BF16, a few decode rows: CuTe DSL skinny GEMM (NVIDIA SM90)
+# ===-----------------------------------------------------------------------===#
+
+# (M, N, K) -> (block_size, outputs_per_block, k_unroll) where this kernel beat
+# cuBLASLt on H200 (CUDA graph of 40 GEMMs over distinct weights larger than
+# L2, tokenspeed_h200.md round 56). cuBLASLt picks a split-K GEMM plus a
+# separate reduce kernel for these narrow, long-K weights; this kernel reads
+# the weight once in one launch. Microseconds per GEMM, cuBLASLt -> this:
+#   N 1792 K 5120 (DeepSeek-V4.1 wq_a + wkv, TP4): M 1 9.1 -> 6.0,
+#       M 4 9.1 -> 7.0, M 6 9.2 -> 8.7; M 8 loses (11.1).
+#   N 1152 K 5120 (V4.1 shared expert gate + up, TP4): M 1 7.8 -> 4.6,
+#       M 6 7.9 -> 6.4; M 8 loses (9.0).
+#   N 32 and N 8 K 5120 (V4.1 indexer head weights): M 1 5.8 -> 1.5,
+#       M 8 5.8 -> 2.4-2.5.
+# Row counts and shapes outside the table keep cuBLASLt. The row count is a
+# compile-time value of this kernel, so only the listed counts exist, and all
+# of a weight's entries are compiled before serving (warm_sm90_bf16_skinny).
+_SM90_BF16_SKINNY_CONFIGS = {
+    (1, 1792, 5120): (128, 2, 2),
+    (2, 1792, 5120): (128, 2, 1),
+    (3, 1792, 5120): (128, 2, 1),
+    (4, 1792, 5120): (128, 2, 1),
+    (5, 1792, 5120): (128, 4, 1),
+    (6, 1792, 5120): (128, 4, 1),
+    (1, 1152, 5120): (128, 2, 2),
+    (2, 1152, 5120): (128, 2, 2),
+    (3, 1152, 5120): (128, 2, 2),
+    (4, 1152, 5120): (128, 2, 2),
+    (5, 1152, 5120): (128, 2, 1),
+    (6, 1152, 5120): (128, 2, 1),
+    **{(m, n, 5120): (128, 1, 4) for n in (8, 32) for m in (1, 2, 3, 4, 5, 6, 8)},
+}
+_SKINNY_VECTOR = 8
+_sm90_skinny_warmed: set[tuple[int, int, int, int]] = set()
+
+
+def _sm90_skinny_config(m: int, n: int, k: int) -> SkinnyGemmConfig:
+    block, outputs, unroll = _SM90_BF16_SKINNY_CONFIGS[(m, n, k)]
+    return SkinnyGemmConfig(m, block, outputs, unroll, _SKINNY_VECTOR)
+
+
+def _sm90_bf16_skinny_problem(m: int, n: int, k: int) -> bool:
+    return (m, n, k) in _SM90_BF16_SKINNY_CONFIGS
+
+
+def warm_sm90_bf16_skinny(x: torch.Tensor, weight: torch.Tensor) -> None:
+    """Compile every table row count of this weight's shape before serving.
+
+    Called by ``mm`` for every BF16 GEMM. Does nothing while serving, while the
+    stream is capturing, off SM90, or for a shape outside the table.
+
+    Args:
+        x: Activations of the encountered GEMM; only dtype and device are used.
+        weight: ``[N, K]`` weight of the encountered GEMM.
+    """
+    if (
+        is_serving()
+        or not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or weight.ndim != 2
+        or not weight.is_contiguous()
+        or torch.cuda.get_device_capability(x.device) != (9, 0)
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return
+    n, k = weight.shape
+    device = x.device.index or 0
+    with torch.no_grad():
+        for m, n_, k_ in _SM90_BF16_SKINNY_CONFIGS:
+            if (n_, k_) != (n, k) or (device, m, n, k) in _sm90_skinny_warmed:
+                continue
+            shape_dynamic_skinny_gemm(
+                x.new_zeros((m, k)), weight, _sm90_skinny_config(m, n, k)
+            )
+            _sm90_skinny_warmed.add((device, m, n, k))
+
+
+@register_kernel(
+    "gemm",
+    "mm",
+    name="cute_dsl_mm_bf16_skinny_sm90",
+    solution="cute_dsl",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 0),
+        max_arch_version=ArchVersion(9, 0),
+        vendors=frozenset({"nvidia"}),
+    ),
+    signatures=format_signatures(("a", "b"), "dense", {torch.bfloat16}),
+    traits={
+        "a_contiguous": frozenset({True}),
+        "a_ndim": frozenset({2}),
+        "is_cuda": frozenset({True}),
+        "b_contiguous": frozenset({True}),
+        "b_layout": frozenset({"NK"}),
+        "has_alpha": frozenset({False}),
+        "out_contiguous": frozenset({True}),
+        "out_dtype": frozenset({torch.bfloat16}),
+        "mnk_problem_filter": frozenset({_sm90_bf16_skinny_problem}),
+    },
+    priority=Priority.SPECIALIZED,
+)
+def cute_dsl_mm_bf16_skinny_sm90(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    A_scales: torch.Tensor | None,
+    B_scales: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    *,
+    alpha: torch.Tensor | None = None,
+    block_size: list[int] | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Dense BF16 ``A @ B.T`` for the measured few-row shapes on SM90.
+
+    Args:
+        A: ``[M, K]`` contiguous BF16 activations.
+        B: ``[N, K]`` contiguous BF16 weight.
+        A_scales: Must be None (dense).
+        B_scales: Must be None (dense).
+        out_dtype: Must be BF16.
+        alpha: Must be None.
+        block_size: Must be None.
+        out: Optional contiguous ``[M, N]`` BF16 destination.
+
+    Returns:
+        ``[M, N]`` BF16 output, ``out`` when given.
+    """
+    if (
+        A_scales is not None
+        or B_scales is not None
+        or alpha is not None
+        or block_size is not None
+        or out_dtype != torch.bfloat16
+    ):
+        raise ValueError(
+            "cute_dsl_mm_bf16_skinny_sm90 is a dense BF16 GEMM: no scales, "
+            "alpha or block_size, BF16 output"
+        )
+    m, k = A.shape
+    n = B.shape[0]
+    key = (A.device.index or 0, m, n, k)
+    if key not in _sm90_skinny_warmed:
+        if torch.cuda.is_current_stream_capturing():
+            # Compiling inside a capture is unsafe; mm warms every table entry
+            # of a weight on its first eager call.
+            raise RuntimeError(
+                f"cute_dsl_mm_bf16_skinny_sm90 M={m} N={n} K={k} was not warmed "
+                "before CUDA graph capture"
+            )
+        _sm90_skinny_warmed.add(key)
+    return shape_dynamic_skinny_gemm(A, B, _sm90_skinny_config(m, n, k), out=out)
+
+
 __all__ = [
     "MAX_M",
     "cute_dsl_dsv4_linear_fp32",
+    "cute_dsl_mm_bf16_skinny_sm90",
+    "warm_sm90_bf16_skinny",
     "cute_dsl_ll_bf16_router",
     "ll_bf16_router_supported",
 ]

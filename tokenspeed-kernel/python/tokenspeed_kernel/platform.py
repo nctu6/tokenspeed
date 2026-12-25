@@ -880,7 +880,9 @@ def _get_hip_runtime():
         if path.exists():
             _add(str(path))
 
-    rocm_root = os.environ.get("ROCM_PATH") or os.environ.get("ROCM_HOME") or "/opt/rocm"
+    rocm_root = (
+        os.environ.get("ROCM_PATH") or os.environ.get("ROCM_HOME") or "/opt/rocm"
+    )
     rocm_lib_dir = Path(rocm_root) / "lib"
     for name in sonames:
         path = rocm_lib_dir / name

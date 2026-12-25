@@ -574,7 +574,7 @@ class DeepseekV4MoE(nn.Module):
         if deferred_finalize:
             # Reduce routed rows and add the shared expert in one finalize.
             gemm2_out, expert_weights, expanded_idx = routed
-            result = moe_finalize_fuse_shared(
+            return moe_finalize_fuse_shared(
                 gemm2_out,
                 expanded_idx,
                 expert_weights,
@@ -582,8 +582,8 @@ class DeepseekV4MoE(nn.Module):
                 top_k=expert_weights.shape[1],
                 enable_pdl=pdl_enabled(),
                 hidden_dim=hidden_states.shape[-1],
+                out=out,
             )
-            return result if out is None else out.copy_(result)
         if shared is None:
             return routed if out is None else out.copy_(routed)
         return torch.add(routed, shared, out=out)

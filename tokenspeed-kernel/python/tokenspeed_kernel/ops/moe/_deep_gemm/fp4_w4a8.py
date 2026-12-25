@@ -140,8 +140,7 @@ def _combine_kernel(
         route = token * top_k + k
         row = tl.load(route_row_ptr + route).to(tl.int64)
         weight = tl.load(weights_ptr + route)
-        # Routes of experts outside this rank leave no GEMM row (-1)
-        value = tl.load(down_ptr + row * H + cols, mask=mask & (row >= 0), other=0.0)
+        value = tl.load(down_ptr + row * H + cols, mask=mask, other=0.0)
         acc += value.to(tl.float32) * weight
     tl.store(out_ptr + token * H + cols, acc.to(tl.bfloat16), mask=mask)
 
@@ -166,13 +165,14 @@ def prepare_rows(
 
     Returns:
         ``(layout, route_row)``: int32 ``[rows]`` group of each block start (-1 past
-        ``total``; other entries are unspecified) and int32 ``[num_routes]`` row of
-        each route (-1 where the route was not scheduled).
+        ``total``; other entries are unspecified) and int32 ``[num_routes + 1]`` row of
+        each route (the last entry is unspecified). ``moe_align_block_size`` gives
+        every route a row, so no entry of the first ``num_routes`` is left unset.
     """
     layout = torch.empty(rows, dtype=torch.int32, device=sorted_ids.device)
-    route_row = torch.full(
-        (num_routes + 1,), -1, dtype=torch.int32, device=sorted_ids.device
-    )
+    # Every route of ``topk_ids`` owns a slot in ``sorted_ids``, so the kernel
+    # writes every entry that is read; no fill is needed.
+    route_row = torch.empty(num_routes + 1, dtype=torch.int32, device=sorted_ids.device)
     grid = (triton.cdiv(rows, _ROWS_PER_PROGRAM),)
     _prepare_rows_kernel[grid](
         sorted_ids,
@@ -267,7 +267,7 @@ def combine_routes(
 
     Args:
         down: bf16 ``[rows, H]`` GEMM2 output.
-        route_row: int32 row of each route, -1 for an unscheduled route (contributes zero).
+        route_row: int32 row of each route.
         topk_weights: fp32 ``[tokens, top_k]``.
         num_tokens: ``tokens``.
 

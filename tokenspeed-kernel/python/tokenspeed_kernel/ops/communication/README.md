@@ -62,6 +62,21 @@ The workspace holds about 176 MB of symmetric memory per rank at 2048 rows
 (three Lamport generations of the publish and result mailboxes) and compiles
 its kernels when it is armed, before graph capture.
 
+## mHC boundary on the CUDA-IPC workspace
+
+`allreduce_mhc_post_norm` (all-reduce + DeepSeek-V4.1 hc=4 post + shifted
+pre-mix RMSNorm in one launch, `FusedOp` pattern `kAllReduceMhcNorm`) runs on
+the MNNVL workspace when one exists. Hosts without NVLS multicast (no MNNVL
+workspace, for example H200 nodes whose fabric ClusterUUID is zero) run the
+same epilogue on the CUDA-IPC Lamport one-shot kernel (`trtllm_ipc_mhc.cu`,
+module `trtllm_mhc`): BF16 Lamport, world size 2/4/8/16, token count within
+the workspace and the one-shot cap, and the group's one-shot payload
+heuristic (`_ipc_mhc_supported`); anything else keeps the unfused sequence.
+`FusedOp::update` reloads the four residual streams when a strided pass moves
+to another token. Whole bs=1 decode graph: 75 us less per step on H200.
+Test (4 GPUs): `torchrun --standalone --nproc-per-node=4 -m pytest -q
+test/nvidia/test_trtllm_ipc_mhc.py`.
+
 ## Paged-row all-gather
 
 `cute_dsl_paged_row_all_gather` (SM100 and SM103: GB200, GB300) all-gathers

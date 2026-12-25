@@ -50,6 +50,7 @@ from tokenspeed_kernel.ops.moe._deep_gemm.fp4_w4a8 import (
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
+from tokenspeed_kernel.thirdparty.cuda.moe import moe_finalize_fuse_shared
 
 MXFP4_GROUP = 32
 # GEMM1's N (2 * ispp) and GEMM2's K (ispp) set the intermediate alignment, GEMM1's K
@@ -199,10 +200,10 @@ def _moe(
     state: _DeepGemmFp4State,
     w: torch.nn.Module,
     x: torch.Tensor,
-    topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     block_m: int,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run both grouped GEMMs; returns ``(down, route_row)``, the unreduced routes."""
     from tokenspeed_kernel.thirdparty.cuda.marlin_moe import moe_align_block_size
 
     deep_gemm = _deep_gemm()
@@ -243,7 +244,7 @@ def _moe(
         state.ispp,
         block_m,
     )
-    return combine_routes(down, route_row, topk_weights.to(torch.float32), num_tokens)
+    return down, route_row
 
 
 def deep_gemm_fp4_moe_warmup(plan: dict, w: torch.nn.Module) -> None:
@@ -259,7 +260,16 @@ def deep_gemm_fp4_moe_warmup(plan: dict, w: torch.nn.Module) -> None:
     ids = ids.expand(8, state.top_k).contiguous()
     weights = torch.ones(8, state.top_k, dtype=torch.float32, device=device)
     for block_m in BLOCK_M_CHOICES:
-        _moe(state, w, x, weights, ids, block_m)
+        down, route_row = _moe(state, w, x, ids, block_m)
+        combine_routes(down, route_row, weights, x.shape[0])
+        moe_finalize_fuse_shared(
+            down,
+            route_row[: ids.numel()],
+            weights,
+            x,
+            top_k=state.top_k,
+            hidden_dim=state.hidden,
+        )
     torch.cuda.synchronize()
 
 
@@ -277,7 +287,7 @@ def deep_gemm_fp4_moe_warmup(plan: dict, w: torch.nn.Module) -> None:
         "swiglu_form": frozenset({"standard"}),
         "expert_id_repeats": frozenset({False}),
         "routing_mode": frozenset({"precomputed_topk"}),
-        "supports_deferred_finalize": frozenset({False}),
+        "supports_deferred_finalize": frozenset({False, True}),
         "supports_ep": frozenset({False}),
         "supports_all_to_all_ep": frozenset({False}),
         "ispp_alignment": frozenset({ISPP_ALIGNMENT}),
@@ -300,7 +310,7 @@ def deep_gemm_fp4_mxfp4_moe_apply(
     max_num_tokens_per_gpu: int | None = None,
     do_finalize: bool = True,
     enable_pdl: bool = False,
-) -> torch.Tensor:
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Apply MXFP4 experts with FP8 activations through DeepGEMM's SM90 grouped GEMM.
 
     Args:
@@ -320,8 +330,6 @@ def deep_gemm_fp4_mxfp4_moe_apply(
         bf16 ``[tokens, hidden]``: the weighted sum of each token's expert outputs.
     """
     del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu, enable_pdl
-    if not do_finalize:
-        raise ValueError("DeepGEMM FP8 x FP4 MoE cannot defer finalization")
     if topk_weights is None or topk_ids is None:
         raise ValueError("DeepGEMM FP8 x FP4 MoE requires precomputed top-k")
     if x.dtype != torch.bfloat16:
@@ -329,10 +337,18 @@ def deep_gemm_fp4_mxfp4_moe_apply(
     state = w._moe_backend_state
     if not isinstance(state, _DeepGemmFp4State):
         raise TypeError("invalid DeepGEMM FP8 x FP4 MoE state")
-    if x.shape[0] == 0:
-        return x.new_empty(0, state.hidden)
-    block_m = block_m_for(x.shape[0], topk_ids.shape[1], state.num_experts)
-    return _moe(state, w, x, topk_weights, topk_ids, block_m)
+    num_tokens, top_k = topk_ids.shape
+    weights = topk_weights.to(torch.float32)
+    if num_tokens == 0:
+        empty = x.new_empty(0, state.hidden)
+        if do_finalize:
+            return empty
+        return empty, weights, topk_ids.new_empty(0, dtype=torch.int32)
+    block_m = block_m_for(num_tokens, top_k, state.num_experts)
+    down, route_row = _moe(state, w, x, topk_ids, block_m)
+    if do_finalize:
+        return combine_routes(down, route_row, weights, num_tokens)
+    return down, weights, route_row[: num_tokens * top_k]
 
 
 deep_gemm_fp4_mxfp4_moe_apply._tokenspeed_warmup = (  # type: ignore[attr-defined]

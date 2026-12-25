@@ -1051,6 +1051,17 @@ class FusedOp {
   __device__ __forceinline__ void update(int access_id, bool skip_residual) {
     if (m_access_id != access_id) {
       m_access_id = access_id;
+      // A later pass of a strided loop lands on another token: reload its four
+      // residual streams (the constructor-time load belongs to the first pass).
+      if constexpr (Pattern == AllReduceFusionPattern::kAllReduceMhcNorm) {
+        int token = m_access_id * VEC_SIZE / m_params.hidden_dim;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          m_hc_residual[c].load(reinterpret_cast<T*>(m_params.residual_in) +
+              (static_cast<int64_t>(token) * 4 + c) * m_params.hidden_dim +
+              m_access_id_in_token * VEC_SIZE);
+        }
+      }
       // Residual May be reduce scattered
       if (!skip_residual) {
         if constexpr (HasResidual<Pattern>) {

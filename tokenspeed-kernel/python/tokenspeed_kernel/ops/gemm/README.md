@@ -110,6 +110,22 @@ CTAs and a wide one (MLP up projections, N 17920 and 37888) 0.98x, so the
 the padded 128-row tile loses, so neither takes more than 64 rows. Other
 architectures keep their existing choice; it is not measured there.
 
+## Few-row dense BF16 on SM90 (`cute_dsl_mm_bf16_skinny_sm90`)
+
+On Hopper, cuBLASLt runs narrow long-K BF16 weights at a few rows as a
+split-K GEMM plus a `splitKreduce` kernel. `cute_dsl_mm_bf16_skinny_sm90`
+(vendored CuTe DSL skinny GEMM, `thirdparty/cute_dsl/skinny_gemm`) reads the
+weight once in one launch. It is selected only for the `(M, N, K)` entries of
+`_SM90_BF16_SKINNY_CONFIGS` in `cute_dsl.py`, each measured faster than
+cuBLASLt on H200 (CUDA graph of 40 GEMMs over distinct weights, us per GEMM):
+N 1792 K 5120 M 1-6 6.0-8.7 vs 9.1-9.2; N 1152 K 5120 M 1-6 4.6-6.4 vs
+7.8-7.9; N 32 and 8, K 5120, M 1-8 1.5-2.5 vs 5.8. More rows lose (N 1792 at
+M 8: 11.1 vs 9.2). The kernel compiles one binary per row count, so the table
+lists exact counts and `warm_sm90_bf16_skinny` (called by `mm` before serving)
+compiles every entry of a weight on its first eager call; an unwarmed entry
+under CUDA graph capture raises. Whole DeepSeek-V4.1 bs=1 decode graph: 117 us
+less per step (7,606 -> 7,489 us). Tests: `test/nvidia/test_mm_bf16_skinny_sm90.py`.
+
 ## Wide dense BF16 (`triton_mm_bf16_wide`, NVIDIA SM120)
 
 Dense BF16 `mm` with 97 to 192 rows (a packed or fixed-width verify batch)
