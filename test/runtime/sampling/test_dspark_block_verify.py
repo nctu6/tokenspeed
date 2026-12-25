@@ -533,3 +533,39 @@ def test_coupled_draft_proposes_the_argmax_block_for_greedy_requests():
         (seeds, pools.temperature.index_select(0, slots), positions),
     )
     assert not torch.equal(old, greedy)
+
+
+def test_fused_block_verify_equals_the_torch_verifier_for_a_fixed_seed(monkeypatch):
+    """Same generator state and chunking: the fused kernel emits the torch tokens."""
+    from tokenspeed.runtime.sampling import block_verify as bv
+
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    bs, n = len(SLOTS), N
+    state = _state(gen)
+    slots = torch.tensor(SLOTS, device="cuda")
+    target = torch.randn(bs * n, VOCAB, device="cuda", generator=gen) * 2
+    q = torch.softmax(
+        bv.draft_logits(
+            state, slots, torch.zeros(bs, n, dtype=torch.int32, device="cuda")
+        ),
+        -1,
+    )
+    drafts = torch.multinomial(q.view(-1, VOCAB), 1, generator=gen).view(bs, n - 1)
+    candidates = torch.cat(
+        [torch.zeros(bs, 1, device="cuda", dtype=torch.long), drafts], 1
+    ).to(torch.int32)
+    temperature = torch.full((bs,), 0.8, device="cuda")
+    outs = []
+    for fused in (False, True):
+        monkeypatch.setattr(bv, "_BLOCK_VERIFY_FUSED", fused)
+        monkeypatch.setattr(bv, "_BLOCK_VERIFY_FUSED_CHUNK", 2)
+        predict = torch.zeros(bs * n, dtype=torch.int32, device="cuda")
+        index = torch.full((bs, n), -1, dtype=torch.int32, device="cuda")
+        length = torch.zeros(bs, dtype=torch.int32, device="cuda")
+        torch.manual_seed(11)
+        bv.block_verify_chain_chunked(
+            state, slots, target, candidates, temperature, predict, index, length, 2
+        )
+        outs.append((predict.clone(), index.clone(), length.clone()))
+    for want, got in zip(*outs):
+        assert torch.equal(want, got)

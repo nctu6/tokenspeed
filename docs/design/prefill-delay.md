@@ -51,7 +51,12 @@ in full plus the unscheduled rest of resident chunks, gathered with the other
 probe fields), the gate is open on every round for the ranks that want
 prefill, whatever `rounds` says. A burst or a long prompt then drains at full
 chunk size, as it does without a gate, and only a backlog below `N`, a trickle
-of small arrivals, waits for the windows. It needs both intervals.
+of small arrivals, waits for the windows. A queued prompt counts in full, before the prefix-cache match: a
+100K-token prompt that hits the cache for all but 5K tokens still adds 100K, so
+with an `N` below the prompt lengths of a cached-prefix workload (multi-turn
+agents) every queued prompt opens the gate and the windows never hold it. Round 54
+measured the other limit (`N` above every prompt, windows 6/12): 24 % fewer
+prefill forwards, no GPU-time saving, TTFT p50 243 -> 535 ms. It needs both intervals.
 
 `--prefill-backlog-decode-rounds K` bounds the backlog bypass: while it is
 open, some rank decodes and some rank's resident chunks hold at least

@@ -120,3 +120,17 @@ Results do not depend on program order: cross-program writes are
 by prefix sums. Every TP rank therefore keeps the same corpus. History row
 offsets are int64; the scalar reference in `suffix/reference.py` is the
 parity oracle of the kernel tests.
+
+## Block verification from logits (`triton/block_verify_logits.py`)
+`block_verify_from_logits` verifies a drafted chain (Sun et al., 2024) straight
+from FP32 target and draft logits, for the DSpark block verifier. Three
+launches, each request owned by one program wherever the work is not per row:
+`_block_verify_row_lse` (`logsumexp(logits / T)` of every target and draft row),
+`_block_verify_residual` (prefix ratio `p_i` and residual mass `R_i` per
+position) and `_block_verify_finish` (thresholds, accepted length, Gumbel-max
+draw from the residual, chain layout). The caller supplies the prefix coins
+`[bs, steps]` and the final-draw uniforms `[bs, V]`, so equal uniforms give the
+torch verifier's tokens; fp32 reductions may differ in the last bit. Optional
+`lengths` verify a request as a block of its first `lengths - 1` drafts (packed
+adaptive windows). Offsets into the logits are int64; `N`, `steps`, `V` are the
+only compile-time shapes. Tests: `test/ops/test_block_verify_logits.py`.

@@ -31,6 +31,17 @@ drafter recorded for the request. It accepts at least as many tokens as the
 token-wise test and keeps the target distribution. Implementation:
 `python/tokenspeed/runtime/sampling/block_verify.py`.
 
+The verification itself runs as the fused Triton op `sampling/block_verify_logits`
+(`tokenspeed_kernel/ops/sampling/triton/block_verify_logits.py`): three
+launches (row log-sum-exp of the target and draft rows, prefix ratio and
+residual mass per position, then threshold, accepted length, Gumbel-max draw of
+the residual token and chain layout per request) in place of about 25
+full-vocabulary torch passes. It draws its uniforms with `torch.rand` in the
+order the torch verifier does, so a fixed generator state and chunk give the
+same tokens, up to fp32 rounding of the reductions.
+`TOKENSPEED_DSPARK_BLOCK_VERIFY_FUSED=0` selects the torch verifier;
+`TOKENSPEED_DSPARK_BLOCK_VERIFY_FUSED_CHUNK` (default 32) is the number of
+requests per fused call (its temporaries are the draft logits only).
 Needs `--dsv41-dspark-coupled-draft` (the proposals must be samples of the
 recorded `q`) and `--sampling-backend triton_full`, no attention DP, no PD
 disaggregation.

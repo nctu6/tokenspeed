@@ -118,6 +118,52 @@ def block_speculative_sampling(
     )
 
 
+def block_verify_from_logits(
+    *,
+    predict,
+    accept_index,
+    accept_length,
+    target_logits,
+    draft_logits,
+    candidates,
+    temperature,
+    coins,
+    gumbel_uniform,
+    lengths=None,
+    index_base=0,
+):
+    """Block verification of a draft chain straight from FP32 logits.
+
+    Same rule as :func:`block_speculative_sampling` (module docstring) with the
+    target and draft laws given as logits (``softmax(logits / temperature)``),
+    and the residual / bonus token drawn by Gumbel-max from ``gumbel_uniform``.
+    The caller draws ``coins`` and ``gumbel_uniform``; equal uniforms give equal
+    outputs. Arguments are documented on the registered kernel,
+    ``triton_block_verify_logits``. CUDA only.
+    """
+    import tokenspeed_kernel.ops.sampling.triton.block_verify_logits  # noqa: F401
+
+    kernel = select_kernel(
+        "sampling",
+        "block_verify_logits",
+        format_signature(target_logits=dense_tensor_format(torch.float32)),
+        solution="triton",
+    )
+    kernel(
+        predict=predict,
+        accept_index=accept_index,
+        accept_length=accept_length,
+        target_logits=target_logits,
+        draft_logits=draft_logits,
+        candidates=candidates,
+        temperature=temperature,
+        coins=coins,
+        gumbel_uniform=gumbel_uniform,
+        lengths=lengths,
+        index_base=index_base,
+    )
+
+
 @register_kernel(
     "sampling",
     "block_verify",

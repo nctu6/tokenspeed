@@ -19,6 +19,16 @@ import torch
 # Verify on each rank's vocab shard and exchange per-request scalars (two small
 # all-gathers) instead of all-gathering full-vocab FP32 draft logits.
 _BLOCK_VERIFY_TP = os.environ.get("TOKENSPEED_DSPARK_BLOCK_VERIFY_TP", "0") == "1"
+# Fused Triton block verification (``block_verify_from_logits``): about four
+# full-vocab passes instead of about 25. It draws the same uniforms in the same
+# order as ``block_verify_chain``, so a fixed seed and chunk give the same
+# tokens up to fp32 rounding of the reductions. "0" keeps the torch verifier.
+_BLOCK_VERIFY_FUSED = os.environ.get("TOKENSPEED_DSPARK_BLOCK_VERIFY_FUSED", "1") == "1"
+# Requests per fused call: its temporaries are the draft logits only (bs x steps
+# x vocab fp32), so a chunk can be larger than the torch verifier's.
+_BLOCK_VERIFY_FUSED_CHUNK = int(
+    os.environ.get("TOKENSPEED_DSPARK_BLOCK_VERIFY_FUSED_CHUNK", "32")
+)
 
 
 @dataclass
@@ -276,6 +286,44 @@ def block_verify_chain(
     accept_length.copy_(acc.to(accept_length.dtype))
 
 
+def block_verify_chain_fused(
+    target_logits: torch.Tensor,
+    draft_logits_full: torch.Tensor,
+    candidates: torch.Tensor,
+    temperature: torch.Tensor,
+    predict: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_length: torch.Tensor,
+    lengths: torch.Tensor | None = None,
+    index_base: int = 0,
+) -> None:
+    """``block_verify_chain`` through the fused Triton kernel.
+
+    Draws ``u`` then the Gumbel uniforms exactly as ``block_verify_chain``
+    does (``torch.rand(bs, steps)``, then ``[bs, V]``), so the two agree for a
+    fixed generator state. ``accept_index`` holds ``(index_base + b) * n + j``.
+    """
+    from tokenspeed_kernel.ops.sampling.block_verify import block_verify_from_logits
+
+    bs, n = candidates.shape
+    vocab = target_logits.shape[-1]
+    coins = torch.rand(bs, n - 1, device=target_logits.device)
+    gumbel_uniform = torch.rand(bs, vocab, device=target_logits.device)
+    block_verify_from_logits(
+        predict=predict.view(-1),
+        accept_index=accept_index,
+        accept_length=accept_length,
+        target_logits=target_logits,
+        draft_logits=draft_logits_full,
+        candidates=candidates,
+        temperature=temperature,
+        coins=coins,
+        gumbel_uniform=gumbel_uniform,
+        lengths=lengths,
+        index_base=index_base,
+    )
+
+
 def block_verify_chain_chunked(
     state: DSparkBlockVerifyState,
     slots: torch.Tensor,
@@ -303,8 +351,24 @@ def block_verify_chain_chunked(
             "TOKENSPEED_DSPARK_BLOCK_VERIFY_TP does not verify packed (adaptive) "
             "windows; unset it"
         )
+    fused = _BLOCK_VERIFY_FUSED and not tp and target_logits.is_cuda
+    if fused:
+        chunk = max(chunk, _BLOCK_VERIFY_FUSED_CHUNK)
     for s in range(0, bs, chunk):
         e = min(bs, s + chunk)
+        if fused:
+            block_verify_chain_fused(
+                target_logits[s * n : e * n],
+                draft_logits(state, slots[s:e], candidates[s:e]),
+                candidates[s:e],
+                temperature[s:e],
+                pred[s:e],
+                aidx[s:e],
+                accept_length[s:e],
+                None if lengths is None else lengths[s:e],
+                index_base=s,
+            )
+            continue
         if tp:
             block_verify_chain_tp(
                 state,
