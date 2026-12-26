@@ -314,3 +314,231 @@ def verify_chain_row_decisions(
         num_warps=1,
         **extra_kwargs,
     )
+
+
+@triton.jit
+def _merge_exact_verify_kernel(
+    predict_ptr,
+    index_ptr,
+    length_ptr,
+    exact_predict_ptr,
+    exact_index_ptr,
+    exact_length_ptr,
+    slots_ptr,
+    valid_ptr,
+    temperature_ptr,
+    top_k_ptr,
+    top_p_ptr,
+    min_p_ptr,
+    WIDTH: tl.constexpr,
+    WIDTH_PAD: tl.constexpr,
+    SAMPLING_EPS: tl.constexpr,
+    TOP_K_DISABLED: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slots_ptr + row).to(tl.int64)
+    exact = (
+        (tl.load(valid_ptr + slot) == 0)
+        | (tl.load(temperature_ptr + slot) <= SAMPLING_EPS)
+        | (tl.load(top_k_ptr + slot) != TOP_K_DISABLED)
+        | (tl.load(top_p_ptr + slot) < 1.0)
+        | (tl.load(min_p_ptr + slot) > 0.0)
+    )
+    column = tl.arange(0, WIDTH_PAD)
+    mask = column < WIDTH
+    offsets = row * WIDTH + column
+    block = tl.load(predict_ptr + offsets, mask)
+    chosen = tl.load(exact_predict_ptr + offsets, mask)
+    tl.store(predict_ptr + offsets, tl.where(exact, chosen, block), mask)
+    block = tl.load(index_ptr + offsets, mask)
+    chosen = tl.load(exact_index_ptr + offsets, mask)
+    tl.store(index_ptr + offsets, tl.where(exact, chosen, block), mask)
+    length = tl.load(length_ptr + row)
+    chosen = tl.load(exact_length_ptr + row)
+    # The bonus token joins the accepted drafts here.
+    tl.store(length_ptr + row, tl.where(exact, chosen, length) + 1)
+
+
+def merge_exact_verify(
+    *,
+    predict: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_length: torch.Tensor,
+    exact_predict: torch.Tensor,
+    exact_index: torch.Tensor,
+    exact_length: torch.Tensor,
+    slots: torch.Tensor,
+    block_valid: torch.Tensor,
+    temperature_pool: torch.Tensor,
+    top_k_pool: torch.Tensor,
+    top_p_pool: torch.Tensor,
+    min_p_pool: torch.Tensor,
+    sampling_eps: float,
+    top_k_disabled: int,
+) -> None:
+    """Merge exact-match verification into block verification, then count the bonus.
+
+    A request keeps its exact-match chain (``exact_*``) when its block-verify
+    recorded q is not valid, it is greedy (temperature <= ``sampling_eps``), or
+    its target is truncated (top-k, top-p or min-p); every other request keeps
+    the block-verified chain. Afterwards ``accept_length`` counts the bonus
+    token. One launch replaces the mask arithmetic, three ``torch.where`` copies
+    and the increment.
+
+    Args:
+        predict: Int32 ``[bs * width]`` block-verified tokens, updated in place.
+        accept_index: Int32 ``[bs, width]`` block-verified indices, updated in place.
+        accept_length: Int32 ``[>= bs]`` block-verified accepted drafts, updated in place.
+        exact_predict: Int32 ``[bs * width]`` exact-match tokens.
+        exact_index: Int32 ``[bs, width]`` exact-match indices.
+        exact_length: Int32 ``[>= bs]`` exact-match accepted drafts.
+        slots: Int32/int64 ``[bs]`` request pool slots.
+        block_valid: Bool/uint8/int8/int32 ``[pool]``, nonzero where the slot's
+            recorded q belongs to its candidates.
+        temperature_pool: FP32 ``[pool]``.
+        top_k_pool: Int32 ``[pool]``.
+        top_p_pool: FP32 ``[pool]``.
+        min_p_pool: FP32 ``[pool]``.
+        sampling_eps: Temperatures at or below it are greedy.
+        top_k_disabled: The ``top_k_pool`` value that means no top-k.
+
+    Returns:
+        None. ``predict``, ``accept_index`` and ``accept_length`` are updated in place.
+
+    Raises:
+        ValueError: A tensor has another dtype, layout or device than the kernel reads.
+    """
+    bs, width = accept_index.shape
+    for name, tensor, dtype in (
+        ("predict", predict, torch.int32),
+        ("accept_index", accept_index, torch.int32),
+        ("accept_length", accept_length, torch.int32),
+        ("exact_predict", exact_predict, torch.int32),
+        ("exact_index", exact_index, torch.int32),
+        ("exact_length", exact_length, torch.int32),
+        ("temperature_pool", temperature_pool, torch.float32),
+        ("top_k_pool", top_k_pool, torch.int32),
+        ("top_p_pool", top_p_pool, torch.float32),
+        ("min_p_pool", min_p_pool, torch.float32),
+    ):
+        if tensor.dtype != dtype or not tensor.is_cuda:
+            raise ValueError(f"{name} must be a CUDA {dtype} tensor")
+        if tensor.stride(-1) != 1:
+            raise ValueError(f"{name} must have contiguous rows")
+    if block_valid.dtype not in (torch.bool, torch.uint8, torch.int8, torch.int32):
+        raise ValueError("block_valid must be a bool, uint8, int8 or int32 tensor")
+    if not block_valid.is_cuda or block_valid.stride(-1) != 1:
+        raise ValueError("block_valid must be a contiguous CUDA tensor")
+    if slots.dtype not in (torch.int32, torch.int64) or slots.shape != (bs,):
+        raise ValueError(f"slots must be an int32/int64 [{bs}] tensor")
+    if (
+        not accept_index.is_contiguous()
+        or not exact_index.is_contiguous()
+        or exact_index.shape != (bs, width)
+        or predict.shape[0] < bs * width
+        or exact_predict.shape[0] < bs * width
+        or accept_length.shape[0] < bs
+        or exact_length.shape[0] < bs
+    ):
+        raise ValueError("verification buffers do not cover the batch")
+    if bs == 0:
+        return
+    _merge_exact_verify_kernel[(bs,)](
+        predict,
+        accept_index,
+        accept_length,
+        exact_predict,
+        exact_index,
+        exact_length,
+        slots,
+        (
+            block_valid.view(torch.uint8)
+            if block_valid.dtype == torch.bool
+            else block_valid
+        ),
+        temperature_pool,
+        top_k_pool,
+        top_p_pool,
+        min_p_pool,
+        WIDTH=width,
+        WIDTH_PAD=triton.next_power_of_2(width),
+        SAMPLING_EPS=sampling_eps,
+        TOP_K_DISABLED=top_k_disabled,
+        num_warps=1,
+    )
+
+
+@triton.jit
+def _accepted_counts_kernel(
+    counts_ptr,
+    slots_ptr,
+    predict_ptr,
+    index_ptr,
+    counts_row_stride: tl.constexpr,
+    WIDTH: tl.constexpr,
+    WIDTH_PAD: tl.constexpr,
+    VOCAB: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    column = tl.arange(0, WIDTH_PAD)
+    live = column < WIDTH
+    picked = tl.load(index_ptr + row * WIDTH + column, live, other=-1).to(tl.int64)
+    accepted = live & (picked >= 0)
+    token = tl.load(predict_ptr + picked, accepted, other=0).to(tl.int64)
+    counted = accepted & (token >= 0) & (token < VOCAB)
+    slot = tl.load(slots_ptr + row).to(tl.int64)
+    tl.atomic_add(
+        counts_ptr + slot * counts_row_stride + token, 1, sem="relaxed", mask=counted
+    )
+
+
+def accumulate_accepted_counts(
+    counts: torch.Tensor,
+    slots: torch.Tensor,
+    predict: torch.Tensor,
+    accept_index: torch.Tensor,
+) -> None:
+    """``counts[slot, predict[i]] += 1`` for every accepted index ``i`` of each request.
+
+    One launch replaces the validity mask, clamp, casts, gather and the pool
+    index expansion in front of ``accumulate_counts_inplace``. Rejected
+    entries (``-1``) and token ids outside the vocabulary add nothing.
+
+    Args:
+        counts: Int32 ``[pool, vocab]`` token counts, updated in place.
+        slots: Int32/int64 ``[bs]`` request pool slots.
+        predict: Int32 ``[>= bs * width]`` verified tokens.
+        accept_index: Int32 ``[bs, width]`` flattened ``predict`` indices, ``-1`` where rejected.
+
+    Returns:
+        None. ``counts`` is updated in place.
+
+    Raises:
+        ValueError: A tensor has another dtype, layout or device than the kernel reads.
+    """
+    bs, width = accept_index.shape
+    if counts.ndim != 2 or counts.dtype != torch.int32 or not counts.is_cuda:
+        raise ValueError("counts must be a CUDA int32 [pool, vocab] tensor")
+    if predict.dtype != torch.int32 or accept_index.dtype != torch.int32:
+        raise ValueError("predict and accept_index must be int32")
+    if slots.dtype not in (torch.int32, torch.int64) or slots.shape != (bs,):
+        raise ValueError(f"slots must be an int32/int64 [{bs}] tensor")
+    if (
+        not accept_index.is_contiguous()
+        or predict.stride(0) != 1
+        or predict.shape[0] < bs * width
+    ):
+        raise ValueError("verification buffers do not cover the batch")
+    if bs == 0:
+        return
+    _accepted_counts_kernel[(bs,)](
+        counts,
+        slots,
+        predict,
+        accept_index,
+        counts_row_stride=counts.stride(0),
+        WIDTH=width,
+        WIDTH_PAD=triton.next_power_of_2(width),
+        VOCAB=counts.shape[1],
+        num_warps=1,
+    )

@@ -102,6 +102,7 @@ from tokenspeed_kernel.ops.gemm import (
     warmup_fp8_projection,
     warmup_fp8_projections,
 )
+from tokenspeed_kernel.ops.layernorm.cuda import rmsnorm_fused_parallel
 from tokenspeed_kernel.ops.moe import moe_topk
 from tokenspeed_kernel.ops.quantization import (
     quantize_fp8,
@@ -1472,12 +1473,36 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
         """Q latent, query heads and SWA row of every row, for the graph segment."""
         if hidden_states.is_cuda:
             self.rotary_emb._prepare_cache(hidden_states.device)
-        qr, swa, q_input, q_scale = self._project_qkv(
+        qr, swa, q_input, q_scale, swa_normalized = self._project_qkv(
             hidden_states, None, None, None, False
         )
         q = self._project_query(q_input, q_scale, qr, False, positions, None)
-        swa, _, _ = self._prepare_swa(swa, positions)
+        swa, _, _ = self._prepare_swa(swa, positions, swa_normalized)
         return _V41Front(qr, q, swa)
+
+    def _norms_qkv_together(self, qr: torch.Tensor, swa: torch.Tensor) -> bool:
+        """Whether one launch normalizes the Q latent and the SWA row.
+
+        True on NVIDIA when the model (not the backend's SWA write) normalizes
+        the SWA row, both norms are BF16 with one epsilon, and the rows are
+        contiguous-last-dim CUDA BF16: the two RMSNorms of every decode layer
+        then run as ``rmsnorm_fused_parallel`` (one node instead of two).
+        """
+        if not (
+            qr.shape[0] > 0
+            and qr.is_cuda
+            and qr.dtype == torch.bfloat16
+            and swa.dtype == torch.bfloat16
+            and current_platform().is_nvidia
+            and qr.stride(-1) == 1
+            and swa.stride(-1) == 1
+            and self.q_norm.variance_epsilon == self.kv_norm.variance_epsilon
+            and self.q_norm.weight.dtype == torch.bfloat16
+            and self.kv_norm.weight.dtype == torch.bfloat16
+        ):
+            return False
+        # A backend that applies the SWA norm itself must keep the raw row.
+        return self._swa_rope_args(swa)[1] is None
 
     def _project_qkv(
         self,
@@ -1501,6 +1526,7 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
                 (0, self.q_norm.weight.numel() + self.head_dim)
             )
         qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
+        swa_normalized = False
         if (
             qr.shape[0] > 0
             and qr.is_cuda
@@ -1522,10 +1548,26 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
                 override=None,
                 solution="triton",
             )
+        elif self._norms_qkv_together(qr, swa):
+            qr_out = torch.empty(qr.shape, dtype=qr.dtype, device=qr.device)
+            swa_out = torch.empty(swa.shape, dtype=swa.dtype, device=swa.device)
+            rmsnorm_fused_parallel(
+                input1=qr,
+                weight1=self.q_norm.weight,
+                output1=qr_out,
+                input2=swa,
+                weight2=self.kv_norm.weight,
+                output2=swa_out,
+                eps=self.q_norm.variance_epsilon,
+            )
+            qr = q_input = qr_out
+            swa = swa_out
+            q_scale = None
+            swa_normalized = True
         else:
             qr = q_input = _attention_norm(qr, self.q_norm) if qr.shape[0] else qr
             q_scale = None
-        return qr, swa, q_input, q_scale
+        return qr, swa, q_input, q_scale, swa_normalized
 
     def _project_query(
         self,
@@ -1599,14 +1641,20 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
             )
         return None, None
 
-    def _prepare_swa(self, swa: torch.Tensor, positions: torch.Tensor):
-        """Normalize (and rotate, when the backend does not) the SWA rows."""
+    def _prepare_swa(
+        self, swa: torch.Tensor, positions: torch.Tensor, normalized: bool = False
+    ):
+        """Normalize (and rotate, when the backend does not) the SWA rows.
+
+        ``normalized`` rows came out of ``_project_qkv``'s joint norm already.
+        """
         rope_cache, norm_weight = self._swa_rope_args(swa)
         if rope_cache is not None:
-            if norm_weight is None and swa.shape[0]:
+            if norm_weight is None and swa.shape[0] and not normalized:
                 swa = _attention_norm(swa, self.kv_norm)
         elif swa.shape[0]:
-            swa = _attention_norm(swa, self.kv_norm)
+            if not normalized:
+                swa = _attention_norm(swa, self.kv_norm)
             swa = self.rotary_emb.apply_owned(swa, positions, False)
         return swa, rope_cache, norm_weight
 
@@ -1712,12 +1760,13 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
             )
             return hidden_states[:0]
         if front is None:
-            qr, swa, q_input, q_scale = self._project_qkv(
+            qr, swa, q_input, q_scale, swa_normalized = self._project_qkv(
                 hidden_states, hidden_codes, hidden_scales, rows, fused_decode
             )
         else:
             qr = q_input = front.qr
             swa, q_scale = front.swa, None
+            swa_normalized = False
         index_q_input, index_q_scale = qr, None
         if (
             q_scale is not None
@@ -1868,7 +1917,9 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
                 q = self._project_query(
                     q_input, q_scale, qr, fused_decode, positions, mode
                 )
-                swa, swa_rope_cache, swa_norm_weight = self._prepare_swa(swa, positions)
+                swa, swa_rope_cache, swa_norm_weight = self._prepare_swa(
+                    swa, positions, swa_normalized
+                )
             else:
                 q = front.q
                 swa_rope_cache, swa_norm_weight = self._swa_rope_args(swa)

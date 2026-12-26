@@ -71,6 +71,7 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_SWA_GROUP_ID,
 )
 from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+    DSparkCandidateExchange,
     dspark_greedy_workspace,
     sample_dspark_block_greedy,
 )
@@ -201,6 +202,7 @@ class DeepseekV41DSpark(BaseDrafter):
         self.target_model: torch.nn.Module | None = None
         self.lm_head: torch.nn.Module | None = None
         self.tp_group: tuple[int, ...] | None = None
+        self.candidate_exchange: DSparkCandidateExchange | None = None
         self.block_size = int(self.model.block_size)
         validate_block_widths(
             "DSPARK", self.block_size, spec_num_steps, spec_num_tokens
@@ -586,6 +588,47 @@ class DeepseekV41DSpark(BaseDrafter):
         self.tp_group = target_model.logits_processor.tp_group
         if self.block_verify_state is not None:
             self.block_verify_state.tp_group = self.tp_group
+        self.candidate_exchange = self._prepare_candidate_exchange()
+
+    def _prepare_candidate_exchange(self) -> DSparkCandidateExchange | None:
+        """Collectively build the Lamport candidate exchange, before capture.
+
+        ``TOKENSPEED_DSPARK_CANDIDATE_GATHER=nccl`` keeps the NCCL all-gather of
+        every block step. A geometry the exchange cannot serve (one rank, an
+        unsupported world size, a non-NVIDIA platform) uses NCCL by that
+        capability check, not by catching a failure.
+        """
+        mode = os.environ.get("TOKENSPEED_DSPARK_CANDIDATE_GATHER", "lamport")
+        if mode not in ("lamport", "nccl"):
+            raise ValueError(
+                f"TOKENSPEED_DSPARK_CANDIDATE_GATHER must be lamport or nccl, got {mode!r}"
+            )
+        if self.partials is None or mode == "nccl":
+            return None
+        tp_size, max_rows, tiles = (
+            int(self.candidates.shape[1]),
+            int(self.candidates.shape[2]),
+            int(self.candidates.shape[3]),
+        )
+        if len(self.tp_group) != tp_size or not DSparkCandidateExchange.supported(
+            tp_size, max_rows, tiles
+        ):
+            logger.info(
+                "DSpark candidate gather: NCCL (tp=%d, group of %d)",
+                tp_size,
+                len(self.tp_group),
+            )
+            return None
+        exchange = DSparkCandidateExchange(
+            self.tp_group, tp_size, max_rows, tiles, self.device
+        )
+        logger.info(
+            "DSpark candidate gather: Lamport exchange (tp=%d, %d rows, %d tiles)",
+            tp_size,
+            max_rows,
+            tiles,
+        )
+        return exchange
 
     def prepare_request_state(
         self,
@@ -1210,6 +1253,7 @@ class DeepseekV41DSpark(BaseDrafter):
             self.partials,
             next_tokens[num_extends:, 1:],
             sampling,
+            self.candidate_exchange,
         )
         if self.block_verify_state is not None:
             verify_slots = self.input_buffers.req_pool_indices_buf[

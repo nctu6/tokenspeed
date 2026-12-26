@@ -119,3 +119,12 @@ the kernel with `(x, weight, eps, residual)`.
 
 Tests: `test/ops/test_layernorm.py` (both kernels, and no recompilation of the
 Triton kernels across batch sizes).
+## DeepSeek-V4.1 joint Q-latent / SWA-row norm
+On NVIDIA, `_project_qkv` of the V4.1 attention normalizes the 1280-wide Q
+latent and the 512-wide SWA row (both column slices of the wq_a + wkv output) in
+one `rmsnorm_fused_parallel` launch when the model, not the backend's SWA write,
+owns the SWA norm (`_norms_qkv_together`: BF16 rows and weights, one epsilon).
+`_prepare_swa(..., normalized=True)` then skips the second norm. The result is
+within one BF16 ulp of the two separate RMSNorms and of the FP32 reference
+(`test/ops/test_dsv41_joint_qkv_norm.py`). One node less per decode layer
+(whole bs=1 decode graph: 46 us less on H200).

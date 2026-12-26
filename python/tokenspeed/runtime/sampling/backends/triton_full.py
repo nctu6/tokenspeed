@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING
 import torch
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling.triton import (
+    accumulate_accepted_counts,
     accumulate_counts_inplace,
     apply_penalties_logit_bias_inplace,
     gumbel_sample_from_pools,
@@ -43,6 +44,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     gumbel_sample_top_k_top_p_from_pools,
     gumbel_sample_top_k_top_p_qrita_from_pools,
     gumbel_sample_top_p_parallel_from_pools,
+    merge_exact_verify,
     verify_chain_target_sampled,
 )
 
@@ -594,6 +596,46 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
         self._exact_accept_index_buf = torch.empty_like(self._accept_index_buf)
         self._exact_accept_length_buf = torch.empty_like(self._accept_length_buf)
 
+    def _merge_exact_verify(
+        self,
+        slots: torch.Tensor,
+        predict: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_length: torch.Tensor,
+        exact_predict: torch.Tensor,
+        exact_index: torch.Tensor,
+        exact_length: torch.Tensor,
+    ) -> None:
+        """Keep the exact-match chain for the requests block verification cannot
+        serve (see ``_exact_match_requests``) and count each bonus token, in one
+        launch."""
+        merge_exact_verify(
+            predict=predict,
+            accept_index=accept_index,
+            accept_length=accept_length,
+            exact_predict=exact_predict,
+            exact_index=exact_index,
+            exact_length=exact_length,
+            slots=slots,
+            block_valid=self._block_verify_state.valid,
+            temperature_pool=self._temperature_pool,
+            top_k_pool=self._top_k_pool,
+            top_p_pool=self._top_p_pool,
+            min_p_pool=self._min_p_pool,
+            sampling_eps=_SAMPLING_EPS,
+            top_k_disabled=_TOP_K_DISABLED,
+        )
+
+    def _accumulate_accepted_counts(
+        self,
+        req_pool_indices: torch.Tensor,
+        predict: torch.Tensor,
+        accept_index: torch.Tensor,
+    ) -> None:
+        accumulate_accepted_counts(
+            self._counts, req_pool_indices, predict, accept_index
+        )
+
     def _exact_match_requests(self, slots: torch.Tensor) -> torch.Tensor:
         """``[bs]`` bool: the requests whose rows verify by exact match.
 
@@ -727,35 +769,21 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
                 target_sampled=exact_sampled,
                 write_rejected_targets=False,
             )
-            exact = self._exact_match_requests(slots)
-            predict.view(bs, num_tokens_per_req).copy_(
-                torch.where(
-                    exact[:, None],
-                    exact_predict.view(bs, num_tokens_per_req),
-                    predict.view(bs, num_tokens_per_req),
-                )
+            self._merge_exact_verify(
+                slots,
+                predict,
+                accept_index,
+                accept_length,
+                exact_predict,
+                exact_index,
+                exact_length,
             )
-            accept_index.copy_(torch.where(exact[:, None], exact_index, accept_index))
-            accept_length.copy_(torch.where(exact, exact_length, accept_length))
-            accept_length += 1
             if packed_lengths is not None:
                 truncate_packed_verify(
                     predict, accept_index, accept_length, packed_lengths
                 )
             self.broadcast_verify_outputs()
-            valid = accept_index >= 0
-            safe_positions = accept_index.clamp(min=0).long()
-            accepted_tokens = predict.long().gather(0, safe_positions.view(-1))
-            pool_idx_expanded = (
-                req_pool_indices.unsqueeze(-1)
-                .expand(-1, num_tokens_per_req)
-                .reshape(-1)
-            )
-            self._accumulate_counts(
-                pool_idx_expanded,
-                accepted_tokens,
-                valid.reshape(-1).to(torch.int32),
-            )
+            self._accumulate_accepted_counts(req_pool_indices, predict, accept_index)
             return predict, accept_length
 
         offsets_pool = self._prepare_sampling_offsets(sampling_info)
@@ -780,21 +808,7 @@ class TritonFullSamplingBackend(TritonSamplingBackend):
             truncate_packed_verify(predict, accept_index, accept_length, packed_lengths)
 
         self.broadcast_verify_outputs()
-
-        valid = accept_index >= 0
-        safe_positions = accept_index.clamp(min=0).long()
-        accepted_tokens = predict.long().gather(0, safe_positions.view(-1))
-
-        pool_idx_expanded = (
-            req_pool_indices.unsqueeze(-1).expand(-1, num_tokens_per_req).reshape(-1)
-        )
-
-        self._accumulate_counts(
-            pool_idx_expanded,
-            accepted_tokens,
-            valid.reshape(-1).to(torch.int32),
-        )
-
+        self._accumulate_accepted_counts(req_pool_indices, predict, accept_index)
         if logits_for_logprobs is not None:
             self._write_logprob_outputs(
                 logits_output,

@@ -134,3 +134,20 @@ torch verifier's tokens; fp32 reductions may differ in the last bit. Optional
 `lengths` verify a request as a block of its first `lengths - 1` drafts (packed
 adaptive windows). Offsets into the logits are int64; `N`, `steps`, `V` are the
 only compile-time shapes. Tests: `test/ops/test_block_verify_logits.py`.
+## DSpark candidate exchange and the verify epilogue
+`dspark_block_greedy_step(..., replicas=tp)` writes each row's candidates `tp`
+times (`[rows, tp, tiles]`). `DSparkCandidateExchange` (runtime,
+`deepseek_v41_dspark_heads.py`) sends that buffer through
+`tokenspeed_a2a_lamport`, which gives rank `j` channel shard `j` of every row:
+the receiver gets every peer's candidates as `[tp, rows, tiles]`, an all-gather
+that preserves every bit. On H200 (4 GPUs, rows 6-96) it takes 3.4-5.6 us per
+block step where NCCL's ring all-gather takes 13-14 us. The state is built
+collectively before capture; `TOKENSPEED_DSPARK_CANDIDATE_GATHER=nccl` keeps the
+NCCL path.
+`merge_exact_verify` and `accumulate_accepted_counts` (`triton/verify.py`)
+replace the Torch ops after block verification in the Triton full sampling
+backend: the exact-match merge with the bonus-token increment (one launch for
+the request mask, three merges and the increment) and the accepted-token count
+update (one launch for the validity mask, clamp, casts, gather and pool-index
+expansion). Both are bit-equal to the Torch formulation
+(`test/ops/test_verify_exact_merge.py`).

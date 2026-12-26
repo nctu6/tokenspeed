@@ -127,6 +127,7 @@ def _block_step_kernel(
     N_TILES: tl.constexpr,
     N_TILES_PAD: tl.constexpr,
     RESOLVE_PREVIOUS: tl.constexpr,
+    REPLICAS: tl.constexpr,
 ):
     tile = tl.program_id(0)
     row_offsets = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
@@ -205,7 +206,12 @@ def _block_step_kernel(
         key = (_orderable_key(logit).to(tl.int64) << 32) | token_rank[None, :]
         key = tl.where(vocab_mask[None, :], key, _INT64_MIN)
         best = tl.maximum(best, tl.max(key, axis=1))
-    tl.store(partials_ptr + row_offsets * N_TILES + tile, best, mask=row_mask)
+    # ``REPLICAS`` copies of the winner, one per peer of a Lamport exchange
+    # that sends one channel shard to each rank (an all-gather). One copy is the
+    # plain ``[rows, N_TILES]`` buffer.
+    slot = partials_ptr + row_offsets.to(tl.int64) * (REPLICAS * N_TILES) + tile
+    for copy in tl.static_range(REPLICAS):
+        tl.store(slot + copy * N_TILES, best, mask=row_mask)
 
 
 @triton.jit
@@ -265,6 +271,7 @@ def dspark_block_greedy_step(
     partials: torch.Tensor,
     output: torch.Tensor,
     sampling: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    replicas: int = 1,
 ) -> None:
     """Score this rank's vocabulary shard for one block step.
 
@@ -284,7 +291,9 @@ def dspark_block_greedy_step(
         vocab_start: First token id of this rank's shard.
         num_valid: Shard columns that are real tokens; the rest are padding.
         partials: ``[rows, n_tiles]`` int64 destination for this rank's packed
-            candidates.
+            candidates; ``[rows, replicas, n_tiles]`` when ``replicas > 1``,
+            every replica holding the same candidates (the send buffer of an
+            all-gather done as a shard exchange).
         output: ``[rows, block]`` int32 block tokens; column ``step - 1``
             receives the previous step's winner when ``step > 0``.
         sampling: None for the greedy argmax, else ``(seeds, temperatures,
@@ -294,6 +303,7 @@ def dspark_block_greedy_step(
             Gumbel-max sample of ``logit / temperature`` with the noise
             ``tl.rand(tl.randint(seed, offset), token_id)`` that the
             verifier's pool-indexed Gumbel samplers use.
+        replicas: Copies of the candidates written per row, at least 1.
 
     Returns:
         None. ``partials`` and, for ``step > 0``, one ``output`` column are
@@ -335,8 +345,11 @@ def dspark_block_greedy_step(
         raise ValueError(f"anchor_ids must be [{rows}] int32/int64")
     n_tiles = dspark_block_candidate_tiles(local_vocab)
     tp = _check_candidates(candidates, rows, n_tiles)
-    if partials.shape != (rows, n_tiles) or partials.dtype != torch.int64:
-        raise ValueError(f"partials must be [{rows}, {n_tiles}] int64")
+    if replicas < 1:
+        raise ValueError(f"replicas must be at least 1, got {replicas}")
+    partials_shape = (rows, n_tiles) if replicas == 1 else (rows, replicas, n_tiles)
+    if partials.shape != partials_shape or partials.dtype != torch.int64:
+        raise ValueError(f"partials must be {list(partials_shape)} int64")
     if not partials.is_contiguous():
         raise ValueError("partials must be contiguous")
     # Programs read every previous candidate while others already write their
@@ -398,6 +411,7 @@ def dspark_block_greedy_step(
         N_TILES=n_tiles,
         N_TILES_PAD=triton.next_power_of_2(n_tiles),
         RESOLVE_PREVIOUS=step > 0,
+        REPLICAS=replicas,
         num_warps=4,
     )
 

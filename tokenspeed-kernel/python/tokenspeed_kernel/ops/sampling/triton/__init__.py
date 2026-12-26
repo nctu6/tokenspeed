@@ -40,6 +40,8 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
 from tokenspeed_kernel.ops.sampling.triton.spec_path import dflash2_sample_path
 from tokenspeed_kernel.ops.sampling.triton.tree_verify import verify_tree
 from tokenspeed_kernel.ops.sampling.triton.verify import (
+    accumulate_accepted_counts,
+    merge_exact_verify,
     verify_chain_row_decisions,
     verify_chain_target_sampled,
 )
@@ -93,6 +95,8 @@ __all__ = [
     "apply_penalties_logit_bias_inplace",
     "accumulate_counts_inplace",
     "selected_token_logprobs",
+    "accumulate_accepted_counts",
+    "merge_exact_verify",
     "verify_chain_row_decisions",
     "verify_chain_target_sampled",
     "single_step_sample",
