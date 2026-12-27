@@ -106,8 +106,12 @@ from tokenspeed.runtime.layers.attention.registry import register_backend
 from tokenspeed.runtime.layers.paged_attention import QueryShardGather
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 
-# Initial long-prefill thresholds; tune with query count and visible history.
-_INDEXER_PARTITION_MIN_QUERIES = 4096
+# Indexer QCP thresholds (query rows and visible compressed history rows). H200
+# TP4 at 100K cached tokens, wall clock per isolated request: 1024 new rows cut
+# 6 ms, 4096 cut 7.5 ms and 8192 cut 16 ms; 1024 rows at 32K context and a
+# 1K-token request are unchanged. Below 1024 rows the all-gather of the top-k
+# ids is not paid back.
+_INDEXER_PARTITION_MIN_QUERIES = 1024
 _INDEXER_PARTITION_MIN_HISTORY = 8192
 
 

@@ -4216,7 +4216,8 @@ def test_gpu_early_index_geometry_replays_like_in_layer_builds(monkeypatch):
         (ForwardMode.EXTEND, 2, 8192, 65536, None, True),
         (ForwardMode.EXTEND, 8, 8192, 65536, None, True),
         (ForwardMode.EXTEND, 14, 8192, 65536, None, True),
-        (ForwardMode.EXTEND, 2, 4095, 65536, None, False),
+        (ForwardMode.EXTEND, 2, 1023, 65536, None, False),
+        (ForwardMode.EXTEND, 2, 1024, 65536, None, True),
         (ForwardMode.EXTEND, 2, 8192, 4096, None, False),
         (ForwardMode.EXTEND, 3, 8192, 65536, None, False),
         (ForwardMode.EXTEND, 20, 8192, 65536, None, False),
@@ -4240,7 +4241,7 @@ def test_indexer_projection_plan_preserves_execution_boundaries(
         plan = backend.plan_indexer_queries(layer, positions, None, mode, head_group)
     assert (plan is not None) == expected
     if expected:
-        assert plan.local_rows == 1024
+        assert plan.local_rows == total // 8
         assert plan.local_slice == slice(3, total, 8)
 
 

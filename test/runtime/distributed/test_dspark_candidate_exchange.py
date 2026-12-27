@@ -69,11 +69,11 @@ def _worker_main(rank, port):
         rank=rank,
         world_size=WORLD,
     )
+    from tokenspeed.runtime.distributed.mapping import Mapping
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager as pg_manager,
     )
     from tokenspeed.runtime.utils.env import global_server_args_dict
-    from tokenspeed.runtime.distributed.mapping import Mapping
 
     group = tuple(range(WORLD))
     pg_manager.init_process_group(group)
@@ -150,7 +150,16 @@ def _worker_main(rank, port):
     candidates, partials = dspark_greedy_workspace(WORLD, MAX_ROWS, LOCAL_VOCAB, device)
     output = torch.empty(rows, BLOCK, dtype=torch.int32, device=device)
     sample_dspark_block_greedy(
-        logits, bonus, markov, lm_head, group, candidates, partials, output, None, exchange
+        logits,
+        bonus,
+        markov,
+        lm_head,
+        group,
+        candidates,
+        partials,
+        output,
+        None,
+        exchange,
     )
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()

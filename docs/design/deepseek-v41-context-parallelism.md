@@ -149,7 +149,14 @@ For TP8, enable either or both operator-level QCP paths with:
 ```
 
 Each query size is either 1 (disabled) or the attention TP size. Indexer QCP
-also requires sufficiently long query/history windows. Attention thresholds
+also requires sufficiently long query/history windows: at least 1024 query
+rows over at least 8192 visible compressed rows (32K tokens at ratio 4). The
+scoring and the top-k gather run inside the eager attention break, so the
+indexer QCP works with the breakable prefill graph; only attention QCP needs
+`--disable-prefill-graph`. The H200 launcher turns indexer QCP on
+(`INDEXER_QCP=1`). On H200 TP4 with 100K cached tokens it cut an isolated
+request's wall clock by 6 ms (2K new tokens), 7.5 ms (4K) and 16 ms (8K), and
+left 1K-token requests unchanged. Attention thresholds
 are set by `--deepseek-v41-attention-query-min-tokens` and
 `--deepseek-v41-attention-query-swa-min-tokens`.
 

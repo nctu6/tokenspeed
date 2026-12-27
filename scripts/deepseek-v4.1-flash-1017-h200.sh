@@ -125,6 +125,15 @@
 #                        (FlashMLA pads the heads to 64; on H200: 128 x 612-token
 #                        burst -12 %, RAG C=512 ITL p50 54.6 vs 57.3 ms). flashmla
 #                        keeps the padded FlashMLA kernel.
+#   INDEXER_QCP          (1) passes --deepseek-v41-indexer-query-parallel-size
+#                        TENSOR_PARALLEL_SIZE: every rank scores one interleaved
+#                        quarter (or eighth) of the query rows of a prefill chunk
+#                        with at least 1024 rows over a history of 8192+ compressed
+#                        rows (32K+ tokens) and the top-k ids are all-gathered. The
+#                        indexer scoring otherwise repeats on every rank. H200, 100K
+#                        cached tokens: 4K new tokens -7.5 ms, 8K -16 ms. Works with
+#                        the prefill graph (the scoring runs in the eager break).
+#                        0 keeps the replicated scoring.
 #   DECODE_ATTN_EXCHANGE_MIN_TOKENS (0) with DECODE_ATTN_KERNEL=flashmla only:
 #                        decode graph shapes of at least this many rows regroup
 #                        attention heads over the TP group (about -1.6 % ITL p50
@@ -199,6 +208,7 @@ PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS="${PREFILL_BACKLOG_SMALL_BATCH_DECODE_
 DECODE_ATTN_EXCHANGE_MIN_TOKENS="${DECODE_ATTN_EXCHANGE_MIN_TOKENS:-0}"
 DECODE_ATTN_KERNEL="${DECODE_ATTN_KERNEL:-h16}"
 PREFILL_ATTN_KERNEL="${PREFILL_ATTN_KERNEL:-h16}"
+INDEXER_QCP="${INDEXER_QCP:-1}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ENABLE_KVSTORE="${ENABLE_KVSTORE:-0}"
 DTYPE="${DTYPE:-bfloat16}"
@@ -386,6 +396,9 @@ if [[ "$DECODE_ATTN_EXCHANGE_MIN_TOKENS" != "0" ]]; then
 fi
 cmd+=(--deepseek-v41-decode-attention-kernel "$DECODE_ATTN_KERNEL")
 cmd+=(--deepseek-v41-prefill-attention-kernel "$PREFILL_ATTN_KERNEL")
+if [[ "$INDEXER_QCP" == "1" ]]; then
+    cmd+=(--deepseek-v41-indexer-query-parallel-size "$TENSOR_PARALLEL_SIZE")
+fi
 if [[ "$SHORT_PREFILL_FIRST" == "1" ]]; then
     cmd+=(--enable-short-prefill-first)
 fi

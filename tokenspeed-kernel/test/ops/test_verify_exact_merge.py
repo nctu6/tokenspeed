@@ -129,7 +129,11 @@ def test_accumulate_accepted_counts_matches_the_torch_formulation(bs, width):
     tokens = predict.long().gather(0, index.clamp(min=0).long().view(-1))
     pool = slots.unsqueeze(-1).expand(-1, width).reshape(-1).long()
     keep = valid.reshape(-1) & (tokens >= 0) & (tokens < VOCAB)
-    want.index_put_((pool[keep], tokens[keep]), torch.ones_like(tokens[keep], dtype=torch.int32), accumulate=True)
+    want.index_put_(
+        (pool[keep], tokens[keep]),
+        torch.ones_like(tokens[keep], dtype=torch.int32),
+        accumulate=True,
+    )
 
     accumulate_accepted_counts(counts, slots, predict, index)
     torch.testing.assert_close(counts, want, rtol=0, atol=0)
