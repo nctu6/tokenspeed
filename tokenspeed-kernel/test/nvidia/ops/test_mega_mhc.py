@@ -133,9 +133,8 @@ def test_shifted_mhc_matches_reference(tokens, hidden, iters):
 
 
 @pytest.mark.parametrize("tokens", [1536, 8192])
-def test_shifted_mhc_with_task_cost_splits_matches_reference(tokens, monkeypatch):
-    # DeepGEMM's opt-in split choice (one split per 64-token block at 8192 tokens on H200)
-    monkeypatch.setenv("DG_SM90_MHC_SPLIT_TASK_COST", "1")
+def test_shifted_mhc_with_task_cost_splits_matches_reference(tokens):
+    # DeepGEMM charges each split task one K block: one split per 64-token block at 8192 tokens on H200
     args = _inputs(tokens, 5120, 20)
     actual = try_mhc_shifted_post_pre_norm(**args)
     assert actual is not None

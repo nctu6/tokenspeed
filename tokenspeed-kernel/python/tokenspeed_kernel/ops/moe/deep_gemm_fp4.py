@@ -38,15 +38,12 @@ call is CUDA-graph safe; the kernels skip the rows past the device-side total.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 
 import torch
 from tokenspeed_kernel.ops.moe._deep_gemm.fp4_w4a8 import (
-    activate_quantize_fp8,
     activate_quantize_routes_fp8,
     combine_routes,
-    gather_quantize_fp8,
     prepare_rows,
     scatter_quantize_fp8,
 )
@@ -62,9 +59,6 @@ ISPP_ALIGNMENT = 64
 HIDDEN_ALIGNMENT = 128
 # Row blocks the GEMM is compiled for; one JIT kernel each, warmed at startup.
 BLOCK_M_CHOICES = (16, 32, 64, 128)
-# Opt-in glue that writes route rows only (``_deep_gemm/fp4_w4a8.py``); bit-identical
-# outputs, 2-6 % less MoE time on H200 but a tie in the round-63 serving A/B.
-ROUTE_ROWS_ONLY = os.environ.get("TOKENSPEED_DEEPGEMM_FP4_ROUTE_ROWS_ONLY", "0") == "1"
 # Experts packed per step at load, bounding the temporary nibble expansion.
 _PACK_CHUNK_EXPERTS = 8
 
@@ -208,12 +202,11 @@ def _moe(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
     block_m: int,
-    route_rows_only: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run both grouped GEMMs; returns ``(down, route_row)``, the unreduced routes.
 
-    ``route_rows_only`` writes the GEMM operands of route rows only (padding rows
-    are left unwritten; nothing reads their outputs).
+    Only the GEMM operands of route rows are written; padding rows are left
+    unwritten and nothing reads their outputs.
     """
     from tokenspeed_kernel.thirdparty.cuda.marlin_moe import moe_align_block_size
 
@@ -227,10 +220,7 @@ def _moe(
     layout, route_row = prepare_rows(
         sorted_ids, expert_ids, total, num_routes, block_m, rows
     )
-    if route_rows_only:
-        a, sfa = scatter_quantize_fp8(x, route_row, top_k, rows)
-    else:
-        a, sfa = gather_quantize_fp8(x, sorted_ids, total, top_k, num_routes, rows)
+    a, sfa = scatter_quantize_fp8(x, route_row, top_k, rows)
     gate_up = torch.empty(rows, 2 * state.ispp, dtype=torch.bfloat16, device=x.device)
     deep_gemm.sm90_m_grouped_fp8_fp4_gemm_contiguous(
         a,
@@ -244,12 +234,9 @@ def _moe(
         state.hidden,
         block_m,
     )
-    if route_rows_only:
-        a2, sfa2 = activate_quantize_routes_fp8(
-            gate_up, sorted_ids, total, num_routes, _swiglu_limit(w)
-        )
-    else:
-        a2, sfa2 = activate_quantize_fp8(gate_up, total, _swiglu_limit(w))
+    a2, sfa2 = activate_quantize_routes_fp8(
+        gate_up, sorted_ids, total, num_routes, _swiglu_limit(w)
+    )
     down = torch.empty(rows, state.hidden, dtype=torch.bfloat16, device=x.device)
     deep_gemm.sm90_m_grouped_fp8_fp4_gemm_contiguous(
         a2,
@@ -279,7 +266,7 @@ def deep_gemm_fp4_moe_warmup(plan: dict, w: torch.nn.Module) -> None:
     ids = ids.expand(8, state.top_k).contiguous()
     weights = torch.ones(8, state.top_k, dtype=torch.float32, device=device)
     for block_m in BLOCK_M_CHOICES:
-        down, route_row = _moe(state, w, x, ids, block_m, ROUTE_ROWS_ONLY)
+        down, route_row = _moe(state, w, x, ids, block_m)
         combine_routes(down, route_row, weights, x.shape[0])
         moe_finalize_fuse_shared(
             down,
@@ -364,7 +351,7 @@ def deep_gemm_fp4_mxfp4_moe_apply(
             return empty
         return empty, weights, topk_ids.new_empty(0, dtype=torch.int32)
     block_m = block_m_for(num_tokens, top_k, state.num_experts)
-    down, route_row = _moe(state, w, x, topk_ids, block_m, ROUTE_ROWS_ONLY)
+    down, route_row = _moe(state, w, x, topk_ids, block_m)
     if do_finalize:
         return combine_routes(down, route_row, weights, num_tokens)
     return down, weights, route_row[: num_tokens * top_k]

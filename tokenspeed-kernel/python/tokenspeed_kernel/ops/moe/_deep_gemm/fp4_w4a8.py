@@ -27,11 +27,10 @@ of each block). These kernels turn it into the GEMM operands and fold the result
 back; every one of them skips the rows past the device-side padded total, so one
 launch shape serves a CUDA graph bucket whatever the routing.
 
-Route rows only (opt-in, ``TOKENSPEED_DEEPGEMM_FP4_ROUTE_ROWS_ONLY=1``): padding
-rows are never written, since every kernel and both GEMMs are row-local and the
-combine reads only route rows. ``scatter_quantize_fp8`` quantizes each token once
-and stores it at its routes' rows, and ``activate_quantize_routes_fp8`` skips the
-padding rows. The MoE output is bit-identical to the default path.
+Only route rows are written: padding rows are never touched, since every kernel and
+both GEMMs are row-local and the combine reads only route rows. ``scatter_quantize_fp8``
+quantizes each token once and stores it at its routes' rows, and
+``activate_quantize_routes_fp8`` skips the padding rows.
 """
 
 from __future__ import annotations
@@ -70,62 +69,6 @@ def _prepare_rows_kernel(
     is_start = (rows % block_m) == 0
     expert = tl.load(expert_ids_ptr + rows // block_m, mask=live & is_start, other=-1)
     tl.store(layout_ptr + rows, expert, mask=is_start & (rows < num_rows))
-
-
-@triton.jit(do_not_specialize=["num_routes", "top_k"])
-def _gather_quantize_kernel(
-    x_ptr,
-    sorted_ids_ptr,
-    total_ptr,
-    a_ptr,
-    sfa_ptr,
-    num_routes,
-    top_k,
-    K: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    if row >= tl.load(total_ptr):
-        return
-    route = tl.load(sorted_ids_ptr + row)
-    cols = tl.arange(0, BLOCK_K)
-    mask = (cols < K) & (route < num_routes)
-    token = (route // top_k).to(tl.int64)
-    x = tl.load(x_ptr + token * K + cols, mask=mask, other=0.0).to(tl.float32)
-    scale = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-4) / 448.0
-    tl.store(a_ptr + row * K + cols, (x / scale).to(tl.float8e4nv), mask=cols < K)
-    tl.store(sfa_ptr + row, scale)
-
-
-@triton.jit
-def _activate_quantize_kernel(
-    gate_up_ptr,
-    total_ptr,
-    a_ptr,
-    sfa_ptr,
-    limit,
-    HAS_LIMIT: tl.constexpr,
-    I: tl.constexpr,
-    BLOCK_I: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    if row >= tl.load(total_ptr):
-        return
-    cols = tl.arange(0, BLOCK_I)
-    mask = cols < I
-    gate = tl.load(gate_up_ptr + row * (2 * I) + cols, mask=mask, other=0.0).to(
-        tl.float32
-    )
-    up = tl.load(gate_up_ptr + row * (2 * I) + I + cols, mask=mask, other=0.0).to(
-        tl.float32
-    )
-    if HAS_LIMIT:
-        gate = tl.minimum(gate, limit)
-        up = tl.minimum(tl.maximum(up, -limit), limit)
-    act = gate * tl.sigmoid(gate) * up
-    scale = tl.maximum(tl.max(tl.abs(act), axis=0), 1e-4) / 448.0
-    tl.store(a_ptr + row * I + cols, (act / scale).to(tl.float8e4nv), mask=mask)
-    tl.store(sfa_ptr + row, scale)
 
 
 @triton.jit
@@ -274,75 +217,6 @@ def prepare_rows(
         BLOCK=_ROWS_PER_PROGRAM,
     )
     return layout, route_row
-
-
-def gather_quantize_fp8(
-    x: torch.Tensor,
-    sorted_ids: torch.Tensor,
-    total: torch.Tensor,
-    top_k: int,
-    num_routes: int,
-    rows: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather ``x`` rows in GEMM order and quantize each to E4M3 with its own fp32 scale.
-
-    Args:
-        x: bf16 ``[tokens, K]``.
-        sorted_ids: int32 padded route ids; ``route // top_k`` is the token row.
-        total: int32 device scalar, padded row count.
-        top_k: Routes per token.
-        num_routes: The padding id (``tokens * top_k``).
-        rows: Static row capacity of the result.
-
-    Returns:
-        ``(a, scale)``: float8_e4m3fn ``[rows, K]`` (padding rows zero) and fp32 ``[rows]``;
-        rows past ``total`` are unspecified.
-    """
-    k = x.shape[1]
-    a = torch.empty(rows, k, dtype=torch.float8_e4m3fn, device=x.device)
-    scale = torch.empty(rows, dtype=torch.float32, device=x.device)
-    _gather_quantize_kernel[(rows,)](
-        x,
-        sorted_ids,
-        total,
-        a,
-        scale,
-        num_routes,
-        top_k,
-        K=k,
-        BLOCK_K=triton.next_power_of_2(k),
-    )
-    return a, scale
-
-
-def activate_quantize_fp8(
-    gate_up: torch.Tensor, total: torch.Tensor, limit: float | None
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """``silu(gate) * up`` of ``[rows, 2 * I]`` (gate columns first), quantized per row to E4M3.
-
-    Args:
-        gate_up: bf16 GEMM1 output.
-        total: int32 device scalar; rows past it are skipped.
-        limit: SwiGLU clamp (gate from above, up on both sides) or None.
-
-    Returns:
-        ``(a, scale)``: float8_e4m3fn ``[rows, I]`` and fp32 ``[rows]``.
-    """
-    rows, two_i = gate_up.shape
-    inter = two_i // 2
-    a = torch.empty(rows, inter, dtype=torch.float8_e4m3fn, device=gate_up.device)
-    scale = torch.empty(rows, dtype=torch.float32, device=gate_up.device)
-    _activate_quantize_kernel[(rows,)](
-        gate_up,
-        total,
-        a,
-        scale,
-        0.0 if limit is None else limit,
-        HAS_LIMIT=limit is not None,
-        I=inter,
-        BLOCK_I=triton.next_power_of_2(inter),
-    )
-    return a, scale
 
 
 def _head_tail(k: int) -> tuple[int, int]:
