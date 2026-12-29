@@ -39,4 +39,5 @@ NVIDIA SM100 family: the persistent kernel, with `mhc_shifted_post_pre_norm_quan
 Its split barriers can read the previous replay's partials, so it must not be captured in a CUDA graph.
 NVIDIA SM90: the BF16-output leaf only, when the installed DeepGEMM reports a Hopper kernel (`mega_mhc_supports_arch(9)`; there is no FP8 variant, Hopper consumers take BF16).
 It is two plain launches (post and TF32 projection with TMA stores, then mixes and RMSNorm per token) over per-call scratch, so `mhc_shifted_post_pre_norm_graph_safe()` is true there and the model runs it inside captured prefill segments.
+The projection is split along K over (64-token block, split) tasks; DeepGEMM picks the split count from the busiest CTA's K blocks. With `DG_SM90_MHC_SPLIT_TASK_COST=1` (opt-in) each task also costs one K block, so a full 8192-token chunk runs one split per block (304 us on H200) instead of 40 (356 us).
 Hidden width must be a multiple of 1024 and the token count at most 2**20 on both architectures.

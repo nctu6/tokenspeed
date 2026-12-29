@@ -114,8 +114,11 @@ def _reference(a):
         (64, 1024, 3),
         (65, 7168, 4),
         (257, 5120, 20),
+        (1536, 5120, 20),
         (2048, 5120, 20),
         (4097, 5120, 20),
+        # A whole prefill chunk: one split per m-block on H200
+        (8192, 5120, 20),
     ],
 )
 def test_shifted_mhc_matches_reference(tokens, hidden, iters):
@@ -127,6 +130,17 @@ def test_shifted_mhc_matches_reference(tokens, hidden, iters):
         torch.testing.assert_close(got, ref, atol=0.02, rtol=0.01)
     for name, original in before.items():
         torch.testing.assert_close(args[name], original, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("tokens", [1536, 8192])
+def test_shifted_mhc_with_task_cost_splits_matches_reference(tokens, monkeypatch):
+    # DeepGEMM's opt-in split choice (one split per 64-token block at 8192 tokens on H200)
+    monkeypatch.setenv("DG_SM90_MHC_SPLIT_TASK_COST", "1")
+    args = _inputs(tokens, 5120, 20)
+    actual = try_mhc_shifted_post_pre_norm(**args)
+    assert actual is not None
+    for got, ref in zip(actual, _reference(args), strict=True):
+        torch.testing.assert_close(got, ref, atol=0.02, rtol=0.01)
 
 
 def _group32_reference(y):

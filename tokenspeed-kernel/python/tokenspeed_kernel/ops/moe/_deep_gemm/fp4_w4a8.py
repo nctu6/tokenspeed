@@ -26,6 +26,12 @@ ids ``token * top_k + k``, padded with ``num_routes``; ``expert_ids``: the exper
 of each block). These kernels turn it into the GEMM operands and fold the result
 back; every one of them skips the rows past the device-side padded total, so one
 launch shape serves a CUDA graph bucket whatever the routing.
+
+Route rows only (opt-in, ``TOKENSPEED_DEEPGEMM_FP4_ROUTE_ROWS_ONLY=1``): padding
+rows are never written, since every kernel and both GEMMs are row-local and the
+combine reads only route rows. ``scatter_quantize_fp8`` quantizes each token once
+and stores it at its routes' rows, and ``activate_quantize_routes_fp8`` skips the
+padding rows. The MoE output is bit-identical to the default path.
 """
 
 from __future__ import annotations
@@ -119,6 +125,88 @@ def _activate_quantize_kernel(
     act = gate * tl.sigmoid(gate) * up
     scale = tl.maximum(tl.max(tl.abs(act), axis=0), 1e-4) / 448.0
     tl.store(a_ptr + row * I + cols, (act / scale).to(tl.float8e4nv), mask=mask)
+    tl.store(sfa_ptr + row, scale)
+
+
+@triton.jit
+def _scatter_quantize_kernel(
+    x_ptr,
+    route_row_ptr,
+    a_ptr,
+    sfa_ptr,
+    top_k: tl.constexpr,
+    K: tl.constexpr,
+    K_MAIN: tl.constexpr,
+    BLOCK_TAIL: tl.constexpr,
+):
+    # One token per program: quantize its row once (a power-of-two block plus the
+    # tail block, no masked-off lanes for K = 5120) and store it at each route's row.
+    token = tl.program_id(0).to(tl.int64)
+    head = tl.arange(0, K_MAIN)
+    tail = K_MAIN + tl.arange(0, BLOCK_TAIL)
+    in_tail = tail < K
+    x0 = tl.load(x_ptr + token * K + head).to(tl.float32)
+    x1 = tl.load(x_ptr + token * K + tail, mask=in_tail, other=0.0).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(x0), axis=0), tl.max(tl.abs(x1), axis=0))
+    scale = tl.maximum(amax, 1e-4) / 448.0
+    q0 = (x0 / scale).to(tl.float8e4nv)
+    q1 = (x1 / scale).to(tl.float8e4nv)
+    for k in tl.static_range(top_k):
+        row = tl.load(route_row_ptr + token * top_k + k).to(tl.int64)
+        tl.store(a_ptr + row * K + head, q0)
+        tl.store(a_ptr + row * K + tail, q1, mask=in_tail)
+        tl.store(sfa_ptr + row, scale)
+
+
+@triton.jit
+def _swiglu(gate, up, limit, HAS_LIMIT: tl.constexpr):
+    if HAS_LIMIT:
+        gate = tl.minimum(gate, limit)
+        up = tl.minimum(tl.maximum(up, -limit), limit)
+    return gate * tl.sigmoid(gate) * up
+
+
+@triton.jit(do_not_specialize=["num_routes"])
+def _activate_quantize_routes_kernel(
+    gate_up_ptr,
+    sorted_ids_ptr,
+    total_ptr,
+    a_ptr,
+    sfa_ptr,
+    num_routes,
+    limit,
+    HAS_LIMIT: tl.constexpr,
+    I: tl.constexpr,
+    I_MAIN: tl.constexpr,
+    BLOCK_TAIL: tl.constexpr,
+):
+    # Padding rows (no route) are skipped. A power-of-two block plus the tail block
+    # (512 + 64 for I = 576) instead of one 1024-wide block that masks off 44 %.
+    row = tl.program_id(0).to(tl.int64)
+    if row >= tl.load(total_ptr):
+        return
+    if tl.load(sorted_ids_ptr + row) >= num_routes:
+        return
+    head = tl.arange(0, I_MAIN)
+    tail = I_MAIN + tl.arange(0, BLOCK_TAIL)
+    in_tail = tail < I
+    base = gate_up_ptr + row * (2 * I)
+    act0 = _swiglu(
+        tl.load(base + head).to(tl.float32),
+        tl.load(base + I + head).to(tl.float32),
+        limit,
+        HAS_LIMIT,
+    )
+    act1 = _swiglu(
+        tl.load(base + tail, mask=in_tail, other=0.0).to(tl.float32),
+        tl.load(base + I + tail, mask=in_tail, other=0.0).to(tl.float32),
+        limit,
+        HAS_LIMIT,
+    )
+    amax = tl.maximum(tl.max(tl.abs(act0), axis=0), tl.max(tl.abs(act1), axis=0))
+    scale = tl.maximum(amax, 1e-4) / 448.0
+    tl.store(a_ptr + row * I + head, (act0 / scale).to(tl.float8e4nv))
+    tl.store(a_ptr + row * I + tail, (act1 / scale).to(tl.float8e4nv), mask=in_tail)
     tl.store(sfa_ptr + row, scale)
 
 
@@ -253,6 +341,92 @@ def activate_quantize_fp8(
         HAS_LIMIT=limit is not None,
         I=inter,
         BLOCK_I=triton.next_power_of_2(inter),
+    )
+    return a, scale
+
+
+def _head_tail(k: int) -> tuple[int, int]:
+    """Largest power of two <= ``k`` and the power-of-two block covering the rest."""
+    head = 1 << (k.bit_length() - 1)
+    return head, max(16, triton.next_power_of_2(max(k - head, 1)))
+
+
+def scatter_quantize_fp8(
+    x: torch.Tensor, route_row: torch.Tensor, top_k: int, rows: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize each token row of ``x`` once to E4M3 and store it at its routes' GEMM rows.
+
+    Args:
+        x: bf16 ``[tokens, K]``.
+        route_row: int32 GEMM row of each route (``token * top_k + k``) from
+            :func:`prepare_rows`.
+        top_k: Routes per token.
+        rows: Static row capacity of the result.
+
+    Returns:
+        ``(a, scale)``: float8_e4m3fn ``[rows, K]`` and fp32 ``[rows]`` (one scale per
+        token, ``max(amax, 1e-4) / 448``); only the rows that hold a route are written.
+    """
+    tokens, k = x.shape
+    a = torch.empty(rows, k, dtype=torch.float8_e4m3fn, device=x.device)
+    scale = torch.empty(rows, dtype=torch.float32, device=x.device)
+    if tokens == 0:
+        return a, scale
+    head, tail = _head_tail(k)
+    # Eight warps per token measured fastest on H200 (K = 5120)
+    _scatter_quantize_kernel[(tokens,)](
+        x,
+        route_row,
+        a,
+        scale,
+        top_k=top_k,
+        K=k,
+        K_MAIN=head,
+        BLOCK_TAIL=tail,
+        num_warps=8,
+    )
+    return a, scale
+
+
+def activate_quantize_routes_fp8(
+    gate_up: torch.Tensor,
+    sorted_ids: torch.Tensor,
+    total: torch.Tensor,
+    num_routes: int,
+    limit: float | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Route rows only: ``silu(gate) * up`` of ``[rows, 2 * I]``, quantized per row to E4M3.
+
+    Args:
+        gate_up: bf16 GEMM1 output.
+        sorted_ids: int32 padded route ids; rows holding ``num_routes`` are padding.
+        total: int32 device scalar; rows past it are skipped.
+        num_routes: The padding id (``tokens * top_k``).
+        limit: SwiGLU clamp (gate from above, up on both sides) or None.
+
+    Returns:
+        ``(a, scale)``: float8_e4m3fn ``[rows, I]`` and fp32 ``[rows]``; padding rows
+        and rows past ``total`` are not written.
+    """
+    rows, two_i = gate_up.shape
+    inter = two_i // 2
+    a = torch.empty(rows, inter, dtype=torch.float8_e4m3fn, device=gate_up.device)
+    scale = torch.empty(rows, dtype=torch.float32, device=gate_up.device)
+    head, tail = _head_tail(inter)
+    # Two warps per row measured fastest on H200 (I = 576)
+    _activate_quantize_routes_kernel[(rows,)](
+        gate_up,
+        sorted_ids,
+        total,
+        a,
+        scale,
+        num_routes,
+        0.0 if limit is None else limit,
+        HAS_LIMIT=limit is not None,
+        I=inter,
+        I_MAIN=head,
+        BLOCK_TAIL=tail,
+        num_warps=2,
     )
     return a, scale
 
