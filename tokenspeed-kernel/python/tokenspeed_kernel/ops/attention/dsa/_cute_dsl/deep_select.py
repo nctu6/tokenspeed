@@ -52,6 +52,10 @@ of 4096 entries, whose in-order tail is the row's last full round), a two-stage
 ring, and a 3072-pair candidate buffer that takes each round's hits in two
 groups of warps and compacts first whenever a group would overflow it. That is
 93 KB at the largest capacity and leaves the selected indices unchanged.
+On Hopper the same compact CTA, with a 512-candidate threshold in four groups
+(``DENSE``, 53 KB at capacity 512), serves launches with more than three waves
+of capacity-512 rows: four CTAs share an SM and one CTA's radix selects overlap
+the others' scans (see ``choose_profile``).
 
 Departures from the CUDA implementation: the main rounds stream through a
 plain three-stage ``cp.async.bulk`` shared-memory ring instead of
@@ -65,6 +69,7 @@ discards them elsewhere, so a NaN entry is never selected.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 
 import cutlass
@@ -76,36 +81,85 @@ from tokenspeed_kernel.platform import current_platform
 
 # Workstation Blackwell (SM120) allows 99 KiB of dynamic shared memory per
 # block against 227 KiB on Hopper and datacenter Blackwell, so it runs the same
-# algorithm on half-size rounds (see the constants below).
+# algorithm on half-size rounds (see ``COMPACT`` below).
 _COMPACT_SMEM = (
     current_platform().is_nvidia and current_platform().arch_version.major == 12
 )
 
-# Geometry shared with DeepSelect's FP32 configuration. The compact profile
-# halves the CTA (256 threads, 4096 entries per round), keeps two ring stages
-# and takes round hits in two groups of warps, so that the candidate buffer
-# only has to hold half a round.
-NUM_THREADS = 256 if _COMPACT_SMEM else 512
-NUM_WARPS = NUM_THREADS // 32
 ELEMS_PER_THREAD = 16
-ROUND_ELEMS = NUM_THREADS * ELEMS_PER_THREAD  # 8192 (4096 compact) per round
 SEG_ELEMS = 512  # one warp visits one segment per round
-SEGS_PER_ROUND = ROUND_ELEMS // SEG_ELEMS
 TAIL_ELEMS = 4096  # the row suffix that is always visited in order
 TAIL_SEGS = TAIL_ELEMS // SEG_ELEMS
-# Candidates accumulated before a compaction. DeepSelect uses 4096; the 64
-# fewer slots keep the max_topk=2048 configuration within Hopper's 227 KiB of
-# dynamic shared memory (survivors + candidates + ring + histograms). The
-# compact profile compacts earlier: 3072 candidate slots next to 2048
-# survivors and a two-stage ring take 93 KB.
-RECONSTRUCT_THRESHOLD = 1024 if _COMPACT_SMEM else 4032
-# Warps whose hits of one round are appended together. A group's hits must fit
-# the buffer, and a compaction runs first when they would not.
-INSERT_GROUPS = 2 if _COMPACT_SMEM else 1
-GROUP_WARPS = NUM_WARPS // INSERT_GROUPS
-# The check after a round leaves room for one more group of hits: a whole round
-# on the full profile, where it never overflows.
-INCOMING_SLOTS = 3072 if _COMPACT_SMEM else RECONSTRUCT_THRESHOLD + ROUND_ELEMS
+
+
+@dataclasses.dataclass(frozen=True)
+class Profile:
+    """CTA geometry and shared-memory budget of one compiled selector.
+
+    Attributes:
+        name: Label used in the compile cache key and in tests.
+        num_threads: Threads per CTA; each round is ``num_threads * 16``
+            entries, one 512-entry segment per warp.
+        num_stages: Rounds in the shared-memory ring; ``num_stages - 1``
+            rounds are in flight while one is filtered.
+        insert_groups: Groups of warps that append their round hits one group
+            at a time. A group's hits must fit the candidate buffer, and a
+            compaction runs first when they would not.
+        reconstruct_threshold: Candidates accumulated before a compaction.
+            DeepSelect uses 4096; the 64 fewer slots of ``WIDE`` keep the
+            max_topk=2048 configuration within Hopper's 227 KiB of dynamic
+            shared memory.
+    """
+
+    name: str
+    num_threads: int
+    num_stages: int
+    insert_groups: int
+    reconstruct_threshold: int
+
+    @property
+    def num_warps(self) -> int:
+        return self.num_threads // 32
+
+    @property
+    def round_elems(self) -> int:
+        return self.num_threads * ELEMS_PER_THREAD
+
+    @property
+    def segs_per_round(self) -> int:
+        return self.round_elems // SEG_ELEMS
+
+    @property
+    def group_warps(self) -> int:
+        return self.num_warps // self.insert_groups
+
+    @property
+    def incoming_slots(self) -> int:
+        """Candidate buffer: the threshold plus the hits of one more group
+        (a whole round when ``insert_groups`` is 1, where it never overflows)."""
+        return self.reconstruct_threshold + self.group_warps * SEG_ELEMS
+
+    def __post_init__(self):
+        assert self.segs_per_round == self.num_warps
+        assert TAIL_SEGS <= self.segs_per_round
+        assert self.num_warps % self.insert_groups == 0
+
+
+# 512 threads, 8192-entry rounds, a three-stage ring and one group: about
+# 205 KB of shared memory, so one CTA per SM. Fastest per row, and the only
+# profile whose candidate buffer gathers the clusters of a few long rows.
+WIDE = Profile("wide", 512, 3, 1, 4032)
+# Workstation Blackwell (SM120) allows 99 KiB of dynamic shared memory per
+# block, so it runs the same algorithm on half-size rounds: 256 threads, a
+# two-stage ring and two groups (93 KB at capacity 2048).
+COMPACT = Profile("compact", 256, 2, 2, 1024)
+# Same CTA as COMPACT with a 512-candidate threshold in four groups: 53 KB at
+# capacity 512, so four CTAs share an SM and one CTA's radix selects overlap the
+# others' scans. Slower per row than WIDE (a lone row takes 31 us against 20 us
+# at 55K entries) but faster once the rows outnumber the SMs.
+DENSE = Profile("dense", 256, 2, 4, 512)
+# SM120 cannot hold the wide CTA.
+DEFAULT_PROFILE = COMPACT if _COMPACT_SMEM else WIDE
 RADIX_BUCKETS = 256
 # Keys outside the bucket under refinement (or padding slots) are counted in a
 # sink slot past the real buckets, which keeps the histogram passes branch-free.
@@ -114,9 +168,6 @@ RADIX_SLOTS = RADIX_BUCKETS + 4
 # Three rotating histogram buffers let a pass clear the buffer two passes
 # ahead while the other warps may still be reading the previous one.
 NUM_HISTS = 3
-# Shared-memory ring for the main rounds: NUM_STAGES - 1 rounds are in flight
-# while one is being filtered.
-NUM_STAGES = 2 if _COMPACT_SMEM else 3
 SEG_BYTES = SEG_ELEMS * 4
 SUPPORTED_MAX_TOPK = (512, 1024, 2048)
 SUPPORTED_CLUSTER_SIZES = (1, 2, 4, 8)
@@ -128,11 +179,6 @@ PERM_MUL_PRIME = 0xB559EB75
 NEG_INF_BITS = 0xFF800000
 # A pair packs ``value_bits << 32 | index``; the placeholder is -inf at index -1.
 PLACEHOLDER_PAIR = (NEG_INF_BITS << 32) | 0xFFFFFFFF
-
-assert SEGS_PER_ROUND == NUM_WARPS
-assert TAIL_SEGS <= SEGS_PER_ROUND
-# One group of hits (512 per warp) must fit the candidate buffer.
-assert GROUP_WARPS * SEG_ELEMS <= INCOMING_SLOTS
 
 
 @cute.jit
@@ -326,12 +372,12 @@ def _key_of_pair(pair):
 
 
 @cute.jit
-def _selection_prefix(cnt_gt, cnt_eq, k, scratch, warp, lane):
+def _selection_prefix(cnt_gt, cnt_eq, k, scratch, warp, lane, num_warps):
     """CTA-wide exclusive prefix of per-thread (greater, equal) counts.
 
     Both counts are packed into one word (each stays below 2^16), scanned
     across the warp with shuffles, and carried across warps through
-    ``scratch`` (NUM_WARPS ints) and one barrier. Returns the slot at which
+    ``scratch`` (``num_warps`` ints) and one barrier. Returns the slot at which
     this thread starts writing and how many pivot-equal pairs it may still
     take.
     """
@@ -341,8 +387,8 @@ def _selection_prefix(cnt_gt, cnt_eq, k, scratch, warp, lane):
     if lane == 0:
         scratch[warp] = warp_total
     cute.arch.barrier()
-    entry = scratch[lane & (NUM_WARPS - 1)]
-    if lane >= NUM_WARPS:
+    entry = scratch[lane & (num_warps - 1)]
+    if lane >= num_warps:
         entry = cutlass.Int32(0)
     total = cute.arch.warp_redux_sync(entry, "add")
     if lane >= warp:
@@ -396,6 +442,7 @@ def _set_histogram(
     hist_buf,
     prefix,
     pass_idx,
+    num_threads,
 ):
     one = cutlass.Int32(1)
     if cutlass.const_expr(from_registers):
@@ -403,10 +450,10 @@ def _set_histogram(
             key = _distort(_sanitized_bits(vals[t]))
             cute.arch.atomic_add(hist_buf + _radix_bucket(key, prefix, pass_idx), one)
     else:
-        for t in cutlass.range_constexpr(max_topk // NUM_THREADS):
-            key = _key_of_pair(survivors[cur * max_topk + tidx + t * NUM_THREADS])
+        for t in cutlass.range_constexpr(max_topk // num_threads):
+            key = _key_of_pair(survivors[cur * max_topk + tidx + t * num_threads])
             cute.arch.atomic_add(hist_buf + _radix_bucket(key, prefix, pass_idx), one)
-        for i in range(tidx, n_incoming, NUM_THREADS):
+        for i in range(tidx, n_incoming, num_threads):
             key = _key_of_pair(incoming[i])
             cute.arch.atomic_add(hist_buf + _radix_bucket(key, prefix, pass_idx), one)
 
@@ -422,6 +469,7 @@ def _set_census(
     max_topk,
     tidx,
     pivot_key,
+    num_threads,
 ):
     """Count this thread's keys above and equal to the pivot."""
     cnt_gt = cutlass.Int32(0)
@@ -432,11 +480,11 @@ def _set_census(
             cnt_gt = cnt_gt + cutlass.Int32(key > pivot_key)
             cnt_eq = cnt_eq + cutlass.Int32(key == pivot_key)
     else:
-        for t in cutlass.range_constexpr(max_topk // NUM_THREADS):
-            key = _key_of_pair(survivors[cur * max_topk + tidx + t * NUM_THREADS])
+        for t in cutlass.range_constexpr(max_topk // num_threads):
+            key = _key_of_pair(survivors[cur * max_topk + tidx + t * num_threads])
             cnt_gt = cnt_gt + cutlass.Int32(key > pivot_key)
             cnt_eq = cnt_eq + cutlass.Int32(key == pivot_key)
-        for i in range(tidx, n_incoming, NUM_THREADS):
+        for i in range(tidx, n_incoming, num_threads):
             key = _key_of_pair(incoming[i])
             cnt_gt = cnt_gt + cutlass.Int32(key > pivot_key)
             cnt_eq = cnt_eq + cutlass.Int32(key == pivot_key)
@@ -472,6 +520,7 @@ def _set_write_back(
     dst,
     eq_quota,
     out_base,
+    num_threads,
 ):
     if cutlass.const_expr(from_registers):
         for t in cutlass.range_constexpr(ELEMS_PER_THREAD):
@@ -480,12 +529,12 @@ def _set_write_back(
                 pair, pivot_key, dst, eq_quota, survivors, out_base
             )
     else:
-        for t in cutlass.range_constexpr(max_topk // NUM_THREADS):
-            pair = survivors[cur * max_topk + tidx + t * NUM_THREADS]
+        for t in cutlass.range_constexpr(max_topk // num_threads):
+            pair = survivors[cur * max_topk + tidx + t * num_threads]
             dst, eq_quota = _emit_pair(
                 pair, pivot_key, dst, eq_quota, survivors, out_base
             )
-        for i in range(tidx, n_incoming, NUM_THREADS):
+        for i in range(tidx, n_incoming, num_threads):
             pair = incoming[i]
             dst, eq_quota = _emit_pair(
                 pair, pivot_key, dst, eq_quota, survivors, out_base
@@ -501,14 +550,15 @@ class DeepSelectTopK:
         cluster_size: CTAs cooperating on one row. One of
             ``SUPPORTED_CLUSTER_SIZES``; the gathered survivors of the
             non-leader CTAs must fit the candidate buffer.
+        profile: CTA geometry, one of ``WIDE``, ``COMPACT`` or ``DENSE``.
     """
 
-    def __init__(self, max_topk: int, cluster_size: int):
+    def __init__(self, max_topk: int, cluster_size: int, profile: Profile):
         if max_topk not in SUPPORTED_MAX_TOPK:
             raise ValueError(f"max_topk must be one of {SUPPORTED_MAX_TOPK}")
         if cluster_size not in SUPPORTED_CLUSTER_SIZES:
             raise ValueError(f"cluster_size must be one of {SUPPORTED_CLUSTER_SIZES}")
-        if (cluster_size - 1) * max_topk > INCOMING_SLOTS:
+        if (cluster_size - 1) * max_topk > profile.incoming_slots:
             raise ValueError(
                 f"cluster_size {cluster_size} cannot gather {max_topk} survivors per CTA"
             )
@@ -519,7 +569,8 @@ class DeepSelectTopK:
             raise ValueError(f"max_topk must not exceed {TAIL_ELEMS}")
         self.max_topk = max_topk
         self.cluster_size = cluster_size
-        assert max_topk % NUM_THREADS == 0
+        self.profile = profile
+        assert max_topk % profile.num_threads == 0
 
     # ------------------------------------------------------------------
     # Radix select over a CTA-wide set of (index, value) pairs
@@ -551,7 +602,7 @@ class DeepSelectTopK:
         Ends with a CTA barrier.
         """
         max_topk = cutlass.const_expr(self.max_topk)
-        for i in range(tidx, 2 * RADIX_SLOTS, NUM_THREADS):
+        for i in range(tidx, 2 * RADIX_SLOTS, self.profile.num_threads):
             hist[i] = cutlass.Int32(0)  # buffers 0 and 1; buffer 2 is cleared by pass 0
         cute.arch.barrier()
 
@@ -560,7 +611,7 @@ class DeepSelectTopK:
         # keys go to the sink, so no pass branches per key. Warp 0 locates the
         # pivot bucket and publishes it through ``scalars``; the histogram
         # written two passes later is cleared meanwhile.
-        scalars = hist.iterator + NUM_HISTS * RADIX_SLOTS + NUM_WARPS
+        scalars = hist.iterator + NUM_HISTS * RADIX_SLOTS + self.profile.num_warps
         prefix = cutlass.Uint32(0)
         remaining = k
         whole = cutlass.Int32(0)
@@ -581,9 +632,10 @@ class DeepSelectTopK:
                     hist_buf,
                     prefix,
                     pass_idx,
+                    self.profile.num_threads,
                 )
                 if cutlass.const_expr(pass_idx + 2 < 4):
-                    for i in range(tidx, RADIX_SLOTS, NUM_THREADS):
+                    for i in range(tidx, RADIX_SLOTS, self.profile.num_threads):
                         hist[((pass_idx + 2) % NUM_HISTS) * RADIX_SLOTS + i] = (
                             cutlass.Int32(0)
                         )
@@ -618,9 +670,16 @@ class DeepSelectTopK:
             max_topk,
             tidx,
             pivot_key,
+            self.profile.num_threads,
         )
         dst, eq_quota = _selection_prefix(
-            cnt_gt, cnt_eq, k, hist.iterator + NUM_HISTS * RADIX_SLOTS, warp, lane
+            cnt_gt,
+            cnt_eq,
+            k,
+            hist.iterator + NUM_HISTS * RADIX_SLOTS,
+            warp,
+            lane,
+            self.profile.num_warps,
         )
         _set_write_back(
             from_registers,
@@ -639,6 +698,7 @@ class DeepSelectTopK:
             dst,
             eq_quota,
             out_base,
+            self.profile.num_threads,
         )
         cute.arch.barrier()
         return _undistort(pivot_key)
@@ -740,7 +800,9 @@ class DeepSelectTopK:
             bar = full_bars + stage
             if is_active:
                 src = row_base + cutlass.Int64(cutlass.Int32(seg)) * SEG_BYTES
-                dst = ring.iterator + (stage * ROUND_ELEMS + warp * SEG_ELEMS)
+                dst = ring.iterator + (
+                    stage * self.profile.round_elems + warp * SEG_ELEMS
+                )
                 # Order this warp's earlier generic reads of the slot before the
                 # async-proxy write that refills it.
                 cute.arch.fence_view_async_shared()
@@ -788,31 +850,37 @@ class DeepSelectTopK:
         )
         incoming = smem.allocate_tensor(
             element_type=cutlass.Uint64,
-            layout=cute.make_layout((INCOMING_SLOTS,)),
+            layout=cute.make_layout((self.profile.incoming_slots,)),
             byte_alignment=16,
         )
         ring = smem.allocate_tensor(
             element_type=cutlass.Float32,
-            layout=cute.make_layout((NUM_STAGES * ROUND_ELEMS,)),
+            layout=cute.make_layout(
+                (self.profile.num_stages * self.profile.round_elems,)
+            ),
             byte_alignment=128,
         )
         hist = smem.allocate_tensor(
             element_type=cutlass.Int32,
-            layout=cute.make_layout((NUM_HISTS * RADIX_SLOTS + NUM_WARPS + 4,)),
+            layout=cute.make_layout(
+                (NUM_HISTS * RADIX_SLOTS + self.profile.num_warps + 4,)
+            ),
             byte_alignment=16,
         )
         warp_cnt = smem.allocate_tensor(
             element_type=cutlass.Int32,
-            layout=cute.make_layout((2 * NUM_WARPS,)),
+            layout=cute.make_layout((2 * self.profile.num_warps,)),
             byte_alignment=16,
         )
-        full_bars = smem.allocate_array(cutlass.Int64, NUM_STAGES, byte_alignment=8)
+        full_bars = smem.allocate_array(
+            cutlass.Int64, self.profile.num_stages, byte_alignment=8
+        )
 
         if end <= topk:
             # Shortcut: the whole row is selected, in order; slots past the
             # end and NaN entries yield the (-1, -inf) placeholder.
             if rank == 0:
-                for i in range(tidx, topk, NUM_THREADS):
+                for i in range(tidx, topk, self.profile.num_threads):
                     index = cutlass.Int32(-1)
                     value = _bits_f32(cutlass.Uint32(NEG_INF_BITS))
                     if i < end:
@@ -876,19 +944,19 @@ class DeepSelectTopK:
         placeholder = cutlass.Uint64(PLACEHOLDER_PAIR)
         neg_inf = _bits_f32(cutlass.Uint32(NEG_INF_BITS))
 
-        for i in range(tidx, 2 * max_topk, NUM_THREADS):
+        for i in range(tidx, 2 * max_topk, self.profile.num_threads):
             survivors[i] = placeholder
         if tidx == 0:
-            for stage in cutlass.range_constexpr(NUM_STAGES):
-                cute.arch.mbarrier_init(full_bars + stage, NUM_WARPS)
+            for stage in cutlass.range_constexpr(self.profile.num_stages):
+                cute.arch.mbarrier_init(full_bars + stage, self.profile.num_warps)
             cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
 
         # ---- Partition the row: an in-order tail and permuted segments ----
         num_segs = (end + cutlass.Int32(SEG_ELEMS - 1)) // cutlass.Int32(SEG_ELEMS)
         num_perm_segs = cutlass.Int32(0)
-        if num_segs > SEGS_PER_ROUND:
-            if cutlass.const_expr(TAIL_SEGS == SEGS_PER_ROUND):
+        if num_segs > self.profile.segs_per_round:
+            if cutlass.const_expr(TAIL_SEGS == self.profile.segs_per_round):
                 # The init window is the tail alone, so the tail is the row's
                 # last full round: it then holds at least max_topk real entries.
                 num_perm_segs = num_segs - cutlass.Int32(TAIL_SEGS)
@@ -906,9 +974,11 @@ class DeepSelectTopK:
         total_padded = tail_padded + num_perm_elems
         perm_len = cutlass.Uint32(cutlass.max(num_perm_segs, cutlass.Int32(1)))
         perm_mul = cutlass.Uint32(PERM_MUL_PRIME) % perm_len
-        # Advancing one round moves every warp SEGS_PER_ROUND positions along
+        # Advancing one round moves every warp self.profile.segs_per_round positions along
         # the pseudo-random order, i.e. by this fixed stride modulo perm_len.
-        round_stride = (cutlass.Uint32(SEGS_PER_ROUND) * perm_mul) % perm_len
+        round_stride = (
+            cutlass.Uint32(self.profile.segs_per_round) * perm_mul
+        ) % perm_len
 
         # This CTA's share of the padded row is [lo, hi); the tail belongs to
         # rank 0 alone, so the boundaries are clamped into the permuted part.
@@ -925,10 +995,11 @@ class DeepSelectTopK:
         local_tail_segs = local_tail_padded // SEG_ELEMS
         local_elems_padded = local_tail_padded + local_perm_segs * SEG_ELEMS
         local_rounds = (
-            local_elems_padded + cutlass.Int32(ROUND_ELEMS - 1)
-        ) // cutlass.Int32(ROUND_ELEMS)
+            local_elems_padded + cutlass.Int32(self.profile.round_elems - 1)
+        ) // cutlass.Int32(self.profile.round_elems)
         init_perm_segs = cutlass.min(
-            local_perm_segs, cutlass.Int32(SEGS_PER_ROUND) - local_tail_segs
+            local_perm_segs,
+            cutlass.Int32(self.profile.segs_per_round) - local_tail_segs,
         )
         main_rounds = cutlass.max(local_rounds - 1, cutlass.Int32(0))
 
@@ -993,12 +1064,12 @@ class DeepSelectTopK:
         first_linear = local_start_seg + init_perm_segs + warp
         seg = _permuted_segment(first_linear, perm_len, perm_mul)
         issue_seg = seg
-        for r in cutlass.range_constexpr(NUM_STAGES - 1):
+        for r in cutlass.range_constexpr(self.profile.num_stages - 1):
             if r < main_rounds:
                 self._issue_round(
                     cutlass.Int32(r),
                     issue_seg,
-                    first_linear + r * SEGS_PER_ROUND < local_end_seg,
+                    first_linear + r * self.profile.segs_per_round < local_end_seg,
                     row_base,
                     ring,
                     full_bars,
@@ -1008,13 +1079,14 @@ class DeepSelectTopK:
                 issue_seg = _advance_perm(issue_seg, round_stride, perm_len)
         threshold = _bits_f32(threshold_bits)
         for m in range(main_rounds):
-            if m + (NUM_STAGES - 1) < main_rounds:
+            if m + (self.profile.num_stages - 1) < main_rounds:
                 # The stage being refilled was consumed by this warp in round
                 # m - 1, and only this warp ever touches its slot of it.
                 self._issue_round(
-                    (m + (NUM_STAGES - 1)) % NUM_STAGES,
+                    (m + (self.profile.num_stages - 1)) % self.profile.num_stages,
                     issue_seg,
-                    first_linear + (m + (NUM_STAGES - 1)) * SEGS_PER_ROUND
+                    first_linear
+                    + (m + (self.profile.num_stages - 1)) * self.profile.segs_per_round
                     < local_end_seg,
                     row_base,
                     ring,
@@ -1023,11 +1095,13 @@ class DeepSelectTopK:
                     lane,
                 )
                 issue_seg = _advance_perm(issue_seg, round_stride, perm_len)
-            active = first_linear + m * SEGS_PER_ROUND < local_end_seg
+            active = first_linear + m * self.profile.segs_per_round < local_end_seg
             seg_base = cutlass.Int32(seg) * SEG_ELEMS
-            stage = m % NUM_STAGES
-            cute.arch.mbarrier_wait(full_bars + stage, (m // NUM_STAGES) & 1)
-            slot = stage * ROUND_ELEMS + warp * SEG_ELEMS + lane * 4
+            stage = m % self.profile.num_stages
+            cute.arch.mbarrier_wait(
+                full_bars + stage, (m // self.profile.num_stages) & 1
+            )
+            slot = stage * self.profile.round_elems + warp * SEG_ELEMS + lane * 4
             for j in cutlass.range_constexpr(4):
                 for c in cutlass.range_constexpr(4):
                     vals[4 * j + c] = ring[slot + 128 * j + c]
@@ -1044,23 +1118,25 @@ class DeepSelectTopK:
             # One barrier per round: the count exchange alternates between two
             # slots, so a warp racing ahead into the next round cannot clobber
             # a count a slower warp is still reading.
-            parity_base = (m & 1) * NUM_WARPS
+            parity_base = (m & 1) * self.profile.num_warps
             if lane == 0:
                 warp_cnt[parity_base + warp] = warp_total
             cute.arch.barrier()
-            counts = warp_cnt[parity_base + (lane & (NUM_WARPS - 1))]
-            if lane >= NUM_WARPS:
+            counts = warp_cnt[parity_base + (lane & (self.profile.num_warps - 1))]
+            if lane >= self.profile.num_warps:
                 counts = cutlass.Int32(0)
             # The round's hits are appended group by group (a single group on
             # the full profile). A group that would overflow the buffer first
             # compacts it; the hits were found against the older threshold,
             # which only admits extra candidates.
-            for g in cutlass.range_constexpr(INSERT_GROUPS):
+            for g in cutlass.range_constexpr(self.profile.insert_groups):
                 entry = counts
-                if (lane < g * GROUP_WARPS) | (lane >= (g + 1) * GROUP_WARPS):
+                if (lane < g * self.profile.group_warps) | (
+                    lane >= (g + 1) * self.profile.group_warps
+                ):
                     entry = cutlass.Int32(0)
                 group_total = cute.arch.warp_redux_sync(entry, "add")
-                if num_incomers + group_total > INCOMING_SLOTS:
+                if num_incomers + group_total > self.profile.incoming_slots:
                     threshold_bits = self._reconstruct(
                         survivors,
                         cur,
@@ -1083,7 +1159,9 @@ class DeepSelectTopK:
                     + lane_inclusive
                     - n_hits
                 )
-                if (warp >= g * GROUP_WARPS) & (warp < (g + 1) * GROUP_WARPS):
+                if (warp >= g * self.profile.group_warps) & (
+                    warp < (g + 1) * self.profile.group_warps
+                ):
                     # Hits are rare, so walking the set bits (re-reading the
                     # value from the ring, since the bit index is dynamic)
                     # beats touching all 16 entries again.
@@ -1102,7 +1180,9 @@ class DeepSelectTopK:
                         dst = dst + 1
                 num_incomers = num_incomers + group_total
             seg = _advance_perm(seg, round_stride, perm_len)
-            if (num_incomers >= RECONSTRUCT_THRESHOLD) & (m + 1 < main_rounds):
+            if (num_incomers >= self.profile.reconstruct_threshold) & (
+                m + 1 < main_rounds
+            ):
                 threshold_bits = self._reconstruct(
                     survivors, cur, incoming, num_incomers, topk, hist, tidx, warp, lane
                 )
@@ -1125,7 +1205,7 @@ class DeepSelectTopK:
             cute.arch.cluster_wait()
             if rank != 0:
                 gather_base = (rank - 1) * max_topk
-                for i in range(tidx, max_topk, NUM_THREADS):
+                for i in range(tidx, max_topk, self.profile.num_threads):
                     remote = _map_shared_cluster(
                         incoming.iterator + (gather_base + i), cutlass.Int32(0)
                     )
@@ -1147,7 +1227,7 @@ class DeepSelectTopK:
                 cur = cur ^ 1
 
         if rank == 0:
-            for i in range(tidx, topk, NUM_THREADS):
+            for i in range(tidx, topk, self.profile.num_threads):
                 pair = survivors[cur * max_topk + i]
                 index = _pair_index(pair)
                 if index >= 0:
@@ -1172,7 +1252,7 @@ class DeepSelectTopK:
         num_rows = scores.shape[0]
         self.kernel(scores, ends, out, values, bases).launch(
             grid=(cluster_size, num_rows, 1),
-            block=(NUM_THREADS, 1, 1),
+            block=(self.profile.num_threads, 1, 1),
             cluster=(
                 (cluster_size, 1, 1) if cutlass.const_expr(cluster_size > 1) else None
             ),
@@ -1201,12 +1281,16 @@ def capacity_for(topk: int) -> int:
 def cluster_sizes_for(capacity: int) -> tuple[int, ...]:
     """Cluster sizes whose gathered survivors fit the candidate buffer."""
     return tuple(
-        c for c in SUPPORTED_CLUSTER_SIZES if (c - 1) * capacity <= INCOMING_SLOTS
+        c
+        for c in SUPPORTED_CLUSTER_SIZES
+        if (c - 1) * capacity <= DEFAULT_PROFILE.incoming_slots
     )
 
 
 @functools.cache
-def compiled_selector(capacity: int, cluster_size: int, device_index: int):
+def compiled_selector(
+    capacity: int, cluster_size: int, profile: Profile, device_index: int
+):
     """Compile (once per configuration and device) the selector.
 
     The compiled callable takes ``(scores, ends, indices, values, bases)`` as torch
@@ -1236,7 +1320,7 @@ def compiled_selector(capacity: int, cluster_size: int, device_index: int):
     # cute.compile targets the current device, not the operands'.
     with torch.cuda.device(device_index):
         return cute.compile(
-            DeepSelectTopK(capacity, cluster_size),
+            DeepSelectTopK(capacity, cluster_size, profile),
             scores,
             ends,
             indices,
@@ -1269,7 +1353,9 @@ def warmup(capacities: tuple[int, ...], device: torch.device) -> None:
                 f"capacity must be one of {SUPPORTED_MAX_TOPK}, got {capacity}"
             )
         for cluster_size in cluster_sizes_for(capacity):
-            compiled_selector(capacity, cluster_size, device_index)
+            compiled_selector(capacity, cluster_size, DEFAULT_PROFILE, device_index)
+        if DENSE_ROWS_PER_SM is not None and capacity == DENSE_CAPACITY:
+            compiled_selector(capacity, 1, DENSE, device_index)
 
 
 # Rows below this width finish in a couple of rounds; the cluster gather and
@@ -1277,6 +1363,45 @@ def warmup(capacities: tuple[int, ...], device: torch.device) -> None:
 # same 32768 entries on both profiles (measured on an RTX PRO 6000: a 2-CTA
 # split loses below it and gains 10-20% from 64K entries on).
 CLUSTER_MIN_WIDTH = 32768
+
+
+# Rows per SM above which single-CTA rows of capacity DENSE_CAPACITY run on
+# the DENSE profile (never on SM120, which already runs the compact CTA). A
+# WIDE row takes 20 us and one runs per SM; DENSE overlaps the radix selects of
+# four rows per SM, which pays once the rows outnumber the SMs about three
+# times (H200, 132 SMs, topk 512; full rows of 55K entries: 512 rows 72 us WIDE
+# vs 48 us DENSE, 25K 54 vs 34, 100K 96 vs 69; rows of 4K-131K entries: 512
+# rows 84 vs 70, 384 rows 68 vs 63, but 288 rows 53 vs 57 and 192 rows 41 vs
+# 57). It loses at the larger capacities, whose survivor buffers cut it to
+# fewer CTAs per SM (topk 1024: 82 vs 87 us, 2048: 94 vs 122 us).
+DENSE_ROWS_PER_SM = None if _COMPACT_SMEM else 3
+DENSE_CAPACITY = 512
+
+
+def choose_profile(
+    rows: int, cluster_size: int, capacity: int, sm_count: int
+) -> Profile:
+    """CTA profile for a launch of ``rows`` rows.
+
+    Args:
+        rows: Rows of the launch.
+        cluster_size: CTAs per row, as chosen by :func:`choose_cluster_size`.
+        capacity: Compiled survivor capacity.
+        sm_count: Streaming multiprocessors of the device.
+
+    Returns:
+        ``DENSE`` when rows are single-CTA, ``capacity`` is ``DENSE_CAPACITY``
+        and the rows outnumber ``DENSE_ROWS_PER_SM`` waves of SMs, otherwise
+        ``DEFAULT_PROFILE``.
+    """
+    if (
+        DENSE_ROWS_PER_SM is not None
+        and cluster_size == 1
+        and capacity == DENSE_CAPACITY
+        and rows > DENSE_ROWS_PER_SM * sm_count
+    ):
+        return DENSE
+    return DEFAULT_PROFILE
 
 
 def choose_cluster_size(rows: int, width: int, capacity: int, sm_count: int) -> int:
@@ -1408,10 +1533,16 @@ def deepselect_topk(
         raise ValueError("index_base must be a contiguous int32 [rows] tensor")
     if rows == 0:
         return indices, values
-    compiled_selector(capacity, cluster_size, device.index)(
+    profile = choose_profile(rows, cluster_size, capacity, _sm_count(device.index))
+    compiled_selector(capacity, cluster_size, profile, device.index)(
         scores, ends, indices, values, index_base
     )
     return indices, values
+
+
+@functools.cache
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 def _is_dense(

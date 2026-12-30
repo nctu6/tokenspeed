@@ -329,3 +329,87 @@ def test_rejects_unaligned_rows():
         _select(aligned, full, 2048, 8)
     with pytest.raises(ValueError, match="capacity"):
         deep_select.deepselect_topk(aligned, full, 600, capacity=512, cluster_size=1)
+
+
+def _many_rows():
+    """Rows that outnumber the SMs enough for the dense profile."""
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    return (deep_select.DENSE_ROWS_PER_SM or 0) * sm_count + 9
+
+
+def test_profile_choice_follows_rows_and_cluster():
+    dense_rows = deep_select.DENSE_ROWS_PER_SM
+    if dense_rows is None:
+        pytest.skip("the compact CTA is already the only profile")
+    sm = 132
+    wide = deep_select.DEFAULT_PROFILE
+    choose = deep_select.choose_profile
+    assert choose(dense_rows * sm, 1, 512, sm) is wide
+    assert choose(dense_rows * sm + 1, 1, 512, sm) is deep_select.DENSE
+    assert choose(dense_rows * sm + 1, 2, 512, sm) is wide
+    assert choose(dense_rows * sm + 1, 1, 1024, sm) is wide
+
+
+@pytest.mark.parametrize("topk", [512, 1024, 2048])
+@pytest.mark.parametrize("width", [4096, 8193, 40000, 131072 + 777])
+@pytest.mark.parametrize("distribution", ["randn", "ties", "ascending", "masked"])
+def test_many_rows_select_the_top_values(width, topk, distribution):
+    # More rows than DENSE_ROWS_PER_SM waves of SMs: the launch runs on the dense profile.
+    rows = _many_rows()
+    generator = torch.Generator(device="cuda").manual_seed(width + topk)
+    scores = _scores(rows, width, distribution, generator)
+    ends = torch.randint(
+        1, width + 1, (rows,), dtype=torch.int32, device="cuda", generator=generator
+    )
+    ends[::5] = width
+    indices, values = _select(scores, ends, topk, 1)
+    torch.cuda.synchronize()
+    for row in range(0, rows, 7):
+        _check_row(scores[row], int(ends[row]), topk, indices[row], values[row])
+    full = ends == width
+    reference = torch.topk(scores[full], topk, dim=1).values
+    chosen = values[full].sort(dim=1, descending=True).values
+    torch.testing.assert_close(chosen, reference, atol=0, rtol=0, equal_nan=True)
+
+
+def test_many_rows_nan_entries_are_never_selected():
+    rows = _many_rows()
+    width = 20000
+    scores = _scores(
+        rows, width, "randn", torch.Generator(device="cuda").manual_seed(3)
+    )
+    scores[:, 5::97] = torch.nan
+    ends = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+    indices, values = _select(scores, ends, 512, 1)
+    torch.cuda.synchronize()
+    assert not torch.isnan(values).any()
+    finite = torch.nan_to_num(scores, nan=-torch.inf)
+    reference = torch.topk(finite, 512, dim=1).values
+    torch.testing.assert_close(
+        values.sort(dim=1, descending=True).values, reference, atol=0, rtol=0
+    )
+
+
+def test_many_rows_replay_in_a_cuda_graph_and_reuse_the_warmed_binary():
+    deep_select.warmup((512,), torch.device("cuda"))
+    misses = deep_select.compiled_selector.cache_info().misses
+    rows = _many_rows()
+    width = 30000
+    scores = _scores(
+        rows, width, "randn", torch.Generator(device="cuda").manual_seed(8)
+    )
+    ends = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+    indices = torch.empty((rows, 512), dtype=torch.int32, device="cuda")
+    values = torch.empty((rows, 512), dtype=torch.float32, device="cuda")
+    _select(scores, ends, 512, 1, indices=indices, values=values)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _select(scores, ends, 512, 1, indices=indices, values=values)
+    values.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    reference = torch.topk(scores, 512, dim=1).values
+    torch.testing.assert_close(
+        values.sort(dim=1, descending=True).values, reference, atol=0, rtol=0
+    )
+    assert deep_select.compiled_selector.cache_info().misses == misses

@@ -465,6 +465,15 @@ so clusters are limited to pairs (quads at 1024 and below). An RTX PRO 6000
 selects 2048 of one 4K row in 4.2 us and of one 128K row in 43 us (pair), against
 41 and 198 us for the Triton radix select.
 
+Each geometry is a `Profile` (`WIDE`, `COMPACT`, `DENSE`) passed to the
+compiled selector. On Hopper, `choose_profile` switches launches of more than
+three waves of single-CTA, capacity-512 rows (V4.1's prefill tiles of 512
+query rows) to `DENSE`: the compact CTA with a 512-candidate threshold in four
+insert groups, 53 KB, so four CTAs share an SM and one CTA's radix selects
+overlap the others' scans. On an H200, 512 rows of 55K entries take 48 us
+instead of 72 us; below three waves, and at capacities 1024 and 2048, `WIDE`
+stays faster.
+
 ## DSA indexers on SM120
 
 DeepGEMM's SM120 MQA-logits kernels serve both indexers; what differs is the

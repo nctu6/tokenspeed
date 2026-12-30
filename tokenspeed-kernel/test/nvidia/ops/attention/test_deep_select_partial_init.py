@@ -64,15 +64,10 @@ def compact_selector():
     sys.modules[name] = module
     try:
         spec.loader.exec_module(module)
-        module.NUM_THREADS = 128
-        module.NUM_WARPS = 4
-        module.ROUND_ELEMS = 2048
-        module.SEGS_PER_ROUND = 4
         module.TAIL_ELEMS = 2048
         module.TAIL_SEGS = 4
-        module.RECONSTRUCT_THRESHOLD = 1024
-        module.INCOMING_SLOTS = 3072
-        module.NUM_STAGES = 2
+        module.DEFAULT_PROFILE = module.Profile("tiny", 128, 2, 1, 1024)
+        module.DENSE_ROWS_PER_SM = None
         yield module
     finally:
         del sys.modules[name]
