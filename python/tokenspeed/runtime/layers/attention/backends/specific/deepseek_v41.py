@@ -291,6 +291,10 @@ class V41PrefillBatch:
     swa_indices: torch.Tensor
     # [queries] first workspace row of each query's owner history.
     history_base: torch.Tensor
+    # One request with local queries and slice rows: (old SWA prefix row in the
+    # gathered prefixes, workspace row, count) and the same for the step rows.
+    # Both copies are contiguous, so no row index tensors are built or applied.
+    single: tuple[int, int, int, int, int, int] | None = None
 
 
 @dataclass
@@ -452,6 +456,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # same owner skip that gather; any global write or other batch, and
         # every layout reset, clears it.
         self._prefill_kv_batch: V41PrefillBatch | None = None
+        # Last prefill_indices result and the inputs it joined: layers that share a
+        # selection and a batch share it.
+        self._prefill_indices_memo: tuple | None = None
         self._local_decode_selections: dict[tuple, tuple] = {}
         self._partitioned_index_layers: set[int] = set()
 
@@ -500,6 +507,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._swa_plans.clear()
         self._prefill_layouts.clear()
         self._prefill_kv_batch = None
+        self._prefill_indices_memo = None
         self._prefill_spans = ()
         self._decoder_view = None
         self._prefill_query_shard = None
@@ -647,6 +655,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             self._swa_plans.clear()
             self._prefill_layouts.clear()
             self._prefill_kv_batch = None
+            self._prefill_indices_memo = None
         meta = self._decode_view(bs, num_tokens)
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
             copy_page_tables,
@@ -835,6 +844,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._swa_plans.clear()
         self._prefill_layouts.clear()
         self._prefill_kv_batch = None
+        self._prefill_indices_memo = None
         self._prepared_selections.clear()
         self._prepared_swa_writes.clear()
         self._index_geometry.clear()
@@ -2592,6 +2602,17 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     offset,
                 )
             )
+        single = None
+        if len(used) == 1 and isinstance(used[0][3], slice):
+            _, prefix_offset, prefix_count, current, _, _, s = used[0]
+            single = (
+                prefix_offset,
+                s,
+                prefix_count,
+                current.start,
+                s + prefix_count,
+                current.stop - current.start,
+            )
         return V41PrefillBatch(
             swa_start,
             history_rows,
@@ -2603,6 +2624,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             current_target,
             torch.where(local >= 0, local + offset[:, None], local),
             base,
+            single,
         )
 
     def _prefill_rows(self, rows) -> torch.Tensor:
@@ -3231,13 +3253,40 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # Quantize current rows exactly as cache storage, without publishing them
         # until every request has read its old sliding prefix.
         layout = self._prefill_layout(plan, owner, forward_mode)
-        prefixes = dsv41.cache_gather(cache, layout.prefix_slots, self.swa_format, None)
-        if swa_rope_cache is None:
-            current = dsv41.cache_unpack(
-                dsv41.cache_pack(swa_kv, self.swa_format, None), self.swa_format, None
-            )
-        else:
-            current = torch.empty_like(swa_kv)
+        # One request whose old prefix and step rows fill a contiguous run of the
+        # workspace: the gather and the SWA scatter write their rows there
+        # directly, so no staging tensors or workspace copies are issued.
+        in_place = None
+        if (
+            swa_rope_cache is not None
+            and key_rows is None
+            and len(layout.batches) == 1
+            and layout.batches[0].single is not None
+        ):
+            p_src, p_dst, p_count, c_src, c_dst, c_count = layout.batches[0].single
+            if (
+                p_src == 0
+                and p_count == layout.prefix_slots.numel()
+                and c_src == 0
+                and c_count == swa_kv.shape[0]
+            ):
+                in_place = (
+                    self._prefill_kv[: layout.batches[0].kv_rows],
+                    p_dst,
+                    p_count,
+                    c_dst,
+                    c_count,
+                )
+        prefixes = current = None
+        if in_place is not None:
+            workspace, p_dst, p_count, c_dst, c_count = in_place
+            if p_count:
+                dsv41.cache_gather(
+                    cache,
+                    layout.prefix_slots,
+                    self.swa_format,
+                    workspace[p_dst : p_dst + p_count],
+                )
             dsv41.swa_rope_scatter(
                 swa_kv,
                 source_positions,
@@ -3245,10 +3294,36 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 cache,
                 locations,
                 self.swa_format,
-                current,
+                workspace[c_dst : c_dst + c_count],
                 swa_norm_weight,
                 swa_norm_eps,
             )
+            del workspace
+        else:
+            prefixes = (
+                dsv41.cache_gather(cache, layout.prefix_slots, self.swa_format, None)
+                if layout.prefix_slots.numel()
+                else swa_kv[:0]
+            )
+            if swa_rope_cache is None:
+                current = dsv41.cache_unpack(
+                    dsv41.cache_pack(swa_kv, self.swa_format, None),
+                    self.swa_format,
+                    None,
+                )
+            else:
+                current = torch.empty_like(swa_kv)
+                dsv41.swa_rope_scatter(
+                    swa_kv,
+                    source_positions,
+                    swa_rope_cache,
+                    cache,
+                    locations,
+                    self.swa_format,
+                    current,
+                    swa_norm_weight,
+                    swa_norm_eps,
+                )
         logical_rows = None
         if owner >= 0:
             record = self.sparse_topk.prefill
@@ -3295,18 +3370,31 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             # Mark the workspace as holding this batch only once its histories
             # are complete.
             self._prefill_kv_batch = None
-            if batch.prefix_target.numel():
-                workspace.index_copy_(
-                    0,
-                    batch.prefix_target,
-                    prefixes.index_select(0, batch.prefix_source),
-                )
-            if batch.current_target.numel():
-                workspace.index_copy_(
-                    0,
-                    batch.current_target,
-                    current.index_select(0, batch.current_source),
-                )
+            if in_place is not None:
+                pass
+            elif batch.single is not None:
+                p_src, p_dst, p_count, c_src, c_dst, c_count = batch.single
+                if p_count:
+                    workspace[p_dst : p_dst + p_count].copy_(
+                        prefixes[p_src : p_src + p_count]
+                    )
+                if c_count:
+                    workspace[c_dst : c_dst + c_count].copy_(
+                        current[c_src : c_src + c_count]
+                    )
+            else:
+                if batch.prefix_target.numel():
+                    workspace.index_copy_(
+                        0,
+                        batch.prefix_target,
+                        prefixes.index_select(0, batch.prefix_source),
+                    )
+                if batch.current_target.numel():
+                    workspace.index_copy_(
+                        0,
+                        batch.current_target,
+                        current.index_select(0, batch.current_source),
+                    )
             if history_slots is not None and not reuse:
                 dsv41.cache_gather(
                     global_cache,
@@ -3341,17 +3429,31 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 continue
             # [SWA rows | selected history rows shifted to the request's
             # history in the workspace], built as int32 in one kernel.
-            indices = (
-                dsv41.prefill_indices(
-                    batch.swa_indices,
-                    logical_rows,
-                    global_slots,
-                    rows,
-                    batch.history_base,
-                )
-                if owner >= 0
-                else batch.swa_indices
-            )
+            if owner < 0:
+                indices = batch.swa_indices
+            else:
+                memo = self._prefill_indices_memo
+                if (
+                    memo is not None
+                    and memo[0] is logical_rows
+                    and memo[1] is global_slots
+                    and memo[2] is batch
+                ):
+                    indices = memo[3]
+                else:
+                    indices = dsv41.prefill_indices(
+                        batch.swa_indices,
+                        logical_rows,
+                        global_slots,
+                        rows,
+                        batch.history_base,
+                    )
+                    self._prefill_indices_memo = (
+                        logical_rows,
+                        global_slots,
+                        batch,
+                        indices,
+                    )
             # Row subsets do not provide a writable output view; copy their
             # compact result back explicitly after native execution. The fused
             # kernel takes no destination, so its result always copies back.

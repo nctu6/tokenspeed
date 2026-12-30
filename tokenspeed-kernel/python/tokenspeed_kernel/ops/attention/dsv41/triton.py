@@ -22,6 +22,10 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import libdevice, tl, triton
+from tokenspeed_kernel.ops.attention.dsv41._validated import (
+    PlanCache,
+    tensor_signature,
+)
 from tokenspeed_kernel.ops.attention.mla._triton.page_table import resolve_group_slot
 from tokenspeed_kernel.ops.layernorm.triton import reference_rmsnorm_row
 from tokenspeed_kernel.ops.quantization._triton_mxfp4 import (
@@ -382,7 +386,10 @@ def _output(out, shape, dtype, device):
     return out
 
 
-def _pack(rows, cache, slots, cache_format):
+def _pack_plan(rows, cache, slots, cache_format, check_cache):
+    """Validate one pack/scatter signature; returns its derived launch constants."""
+    if check_cache:
+        _cache(cache, cache_format)
     dim, group, values, _, quantized = _layout(cache_format)
     if (
         rows.ndim != 2
@@ -393,6 +400,28 @@ def _pack(rows, cache, slots, cache_format):
     _same_device(rows, (cache, slots))
     if slots is not None:
         _integers(slots, (rows.shape[0],), "slots")
+    return dim, group, values, quantized, _scale_bytes(cache_format)
+
+
+# Validated signatures of ``_pack`` and ``_gather`` (see ``_validated``).
+_PACK_PLANS: PlanCache = PlanCache()
+_GATHER_PLANS: PlanCache = PlanCache()
+
+
+def _pack(rows, cache, slots, cache_format, check_cache):
+    key = (
+        cache_format,
+        check_cache,
+        tensor_signature(rows),
+        tensor_signature(cache),
+        tensor_signature(slots),
+    )
+    plan = _PACK_PLANS.plans.get(key)
+    if plan is None:
+        plan = _PACK_PLANS.store(
+            key, _pack_plan(rows, cache, slots, cache_format, check_cache)
+        )
+    dim, group, values, quantized, scale_bytes = plan
     if rows.shape[0]:
         _pack_kernel[(rows.shape[0],)](
             rows,
@@ -407,7 +436,7 @@ def _pack(rows, cache, slots, cache_format):
             GROUP=group,
             VALUES=values,
             QUANTIZED=quantized,
-            SCALE_BYTES=_scale_bytes(cache_format),
+            SCALE_BYTES=scale_bytes,
             FORMAT=cache_format,
             SCATTER=slots is not None,
             num_warps=4,
@@ -415,16 +444,40 @@ def _pack(rows, cache, slots, cache_format):
         )
 
 
-def _gather(cache, slots, cache_format, out):
+def _gather_plan(cache, slots, cache_format, out, check_cache):
+    """Validate one gather signature; returns its constants and output spec."""
+    if check_cache:
+        _cache(cache, cache_format)
     dim, group, values, _, quantized = _layout(cache_format)
     _same_device(cache, (slots, out))
     shape = (*slots.shape, dim) if slots is not None else (cache.shape[0], dim)
     dtype = torch.bfloat16 if out is None else out.dtype
     if dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("dequantized output must be BF16 or FP32")
-    out = _output(out, shape, dtype, cache.device)
+    if out is not None:
+        _output(out, shape, dtype, cache.device)
     if slots is not None:
         _integers(slots, slots.shape, "slots")
+    return dim, group, values, quantized, _scale_bytes(cache_format), shape, dtype
+
+
+def _gather(cache, slots, cache_format, out, check_cache):
+    key = (
+        cache_format,
+        check_cache,
+        tensor_signature(cache),
+        tensor_signature(slots),
+        tensor_signature(out),
+    )
+    plan = _GATHER_PLANS.plans.get(key)
+    if plan is None:
+        plan = _GATHER_PLANS.store(
+            key, _gather_plan(cache, slots, cache_format, out, check_cache)
+        )
+    dim, group, values, quantized, scale_bytes, shape, dtype = plan
+    if out is None:
+        out = torch.empty(shape, dtype=dtype, device=cache.device)
+    if slots is not None:
         slots = slots.contiguous()
     rows = out.numel() // dim
     if rows:
@@ -441,7 +494,7 @@ def _gather(cache, slots, cache_format, out):
             GROUP=group,
             VALUES=values,
             QUANTIZED=quantized,
-            SCALE_BYTES=_scale_bytes(cache_format),
+            SCALE_BYTES=scale_bytes,
             FORMAT=cache_format,
             GATHER=slots is not None,
             num_warps=4,
@@ -461,7 +514,7 @@ def _gather(cache, slots, cache_format, out):
 def cache_pack(rows, cache_format, out):
     width = _layout(cache_format)[3]
     out = _output(out, (rows.shape[0], width), torch.uint8, rows.device)
-    _pack(rows, out.unsqueeze(1), None, cache_format)
+    _pack(rows, out.unsqueeze(1), None, cache_format, False)
     return out
 
 
@@ -481,7 +534,7 @@ def cache_unpack(packed, cache_format, out):
         or packed.shape[1] != _layout(cache_format)[3]
     ):
         raise ValueError("packed must be a uint8 row matrix of the specified format")
-    return _gather(packed.unsqueeze(1), None, cache_format, out)
+    return _gather(packed.unsqueeze(1), None, cache_format, out, False)
 
 
 @register_kernel(
@@ -494,8 +547,7 @@ def cache_unpack(packed, cache_format, out):
     priority=Priority.PORTABLE,
 )
 def cache_scatter(rows, cache, slots, cache_format):
-    _cache(cache, cache_format)
-    _pack(rows, cache, slots, cache_format)
+    _pack(rows, cache, slots, cache_format, True)
 
 
 @register_kernel(
@@ -508,8 +560,7 @@ def cache_scatter(rows, cache, slots, cache_format):
     priority=Priority.PORTABLE,
 )
 def cache_gather(cache, slots, cache_format, out):
-    _cache(cache, cache_format)
-    return _gather(cache, slots, cache_format, out)
+    return _gather(cache, slots, cache_format, out, True)
 
 
 @triton.jit
@@ -1773,6 +1824,43 @@ def _swa_rope_insert(
     )
 
 
+def _swa_scatter_plan(
+    values, positions, cos_sin_cache, cache, slots, cache_format, out, norm_weight, eps
+):
+    """Validate one SWA scatter signature; returns its derived launch constants."""
+    if cache_format not in _PAGED_FORMATS["swa"].values():
+        raise ValueError(f"{cache_format!r} is not a SWA row format")
+    dim, group, value_bytes, row_bytes, quantized = _layout(cache_format)
+    _cache(cache, cache_format)
+    _same_device(values, (positions, cos_sin_cache, cache, slots, out, norm_weight))
+    if norm_weight is not None and (
+        norm_weight.shape != (512,) or not norm_weight.is_contiguous() or eps <= 0
+    ):
+        raise ValueError(
+            "SWA normalization requires contiguous [512] weights and positive epsilon"
+        )
+    if values.dtype != torch.bfloat16 or values.ndim != 2 or values.shape[1] != 512:
+        raise ValueError("SWA values must be BF16 [tokens,512]")
+    _integers(positions, values.shape[:1], "positions")
+    _integers(slots, values.shape[:1], "slots")
+    if (
+        cos_sin_cache.ndim != 2
+        or cos_sin_cache.shape[1] != 64
+        or cos_sin_cache.dtype != torch.float32
+        or cos_sin_cache.stride(1) != 1
+    ):
+        raise ValueError("SWA RoPE table must be FP32 [positions,64]")
+    if cache.stride(1) != row_bytes or cache.stride(2) != 1:
+        raise ValueError("Fused SWA requires contiguous page bytes")
+    if out is not None:
+        _output(out, values.shape, torch.bfloat16, values.device)
+    return group, value_bytes, row_bytes, _scale_bytes(cache_format)
+
+
+# Validated signatures of the SWA scatter (see ``_validated``).
+_SWA_SCATTER_PLANS: PlanCache = PlanCache()
+
+
 @register_kernel(
     "attention",
     "dsv41_swa_rope_scatter",
@@ -1794,32 +1882,34 @@ def triton_dsv41_swa_rope_scatter(
     norm_weight,
     norm_eps,
 ):
-    if cache_format not in _PAGED_FORMATS["swa"].values():
-        raise ValueError(f"{cache_format!r} is not a SWA row format")
-    dim, group, value_bytes, row_bytes, quantized = _layout(cache_format)
-    _cache(cache, cache_format)
-    _same_device(values, (positions, cos_sin_cache, cache, slots, out, norm_weight))
-    if norm_weight is not None and (
-        norm_weight.shape != (512,) or not norm_weight.is_contiguous() or norm_eps <= 0
-    ):
-        raise ValueError(
-            "SWA normalization requires contiguous [512] weights and positive epsilon"
+    key = (
+        cache_format,
+        norm_eps > 0,
+        tensor_signature(values),
+        tensor_signature(positions),
+        tensor_signature(cos_sin_cache),
+        tensor_signature(cache),
+        tensor_signature(slots),
+        tensor_signature(out),
+        tensor_signature(norm_weight),
+    )
+    plan = _SWA_SCATTER_PLANS.plans.get(key)
+    if plan is None:
+        plan = _SWA_SCATTER_PLANS.store(
+            key,
+            _swa_scatter_plan(
+                values,
+                positions,
+                cos_sin_cache,
+                cache,
+                slots,
+                cache_format,
+                out,
+                norm_weight,
+                norm_eps,
+            ),
         )
-    if values.dtype != torch.bfloat16 or values.ndim != 2 or values.shape[1] != 512:
-        raise ValueError("SWA values must be BF16 [tokens,512]")
-    _integers(positions, values.shape[:1], "positions")
-    _integers(slots, values.shape[:1], "slots")
-    if (
-        cos_sin_cache.ndim != 2
-        or cos_sin_cache.shape[1] != 64
-        or cos_sin_cache.dtype != torch.float32
-        or cos_sin_cache.stride(1) != 1
-    ):
-        raise ValueError("SWA RoPE table must be FP32 [positions,64]")
-    if cache.stride(1) != row_bytes or cache.stride(2) != 1:
-        raise ValueError("Fused SWA requires contiguous page bytes")
-    if out is not None:
-        _output(out, values.shape, torch.bfloat16, values.device)
+    group, value_bytes, row_bytes, scale_bytes = plan
     page_size = 64
     cache = cache.as_strided(
         (cache.shape[0], page_size * row_bytes), (cache.stride(0), 1)
@@ -1849,7 +1939,7 @@ def triton_dsv41_swa_rope_scatter(
         cos_sin_cache.shape[0],
         group,
         value_bytes,
-        _scale_bytes(cache_format),
+        scale_bytes,
         out is not None,
         num_warps=4,
         enable_fp_fusion=False,

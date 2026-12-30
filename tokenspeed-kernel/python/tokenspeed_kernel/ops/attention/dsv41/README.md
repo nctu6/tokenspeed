@@ -181,3 +181,24 @@ rather than four list lengths. On H200 (`[T, 128 + 512]` lists, us, against
 padded FlashMLA): 1024 rows 49-63 vs 205; 4096 rows 267-474 vs 758; 8192 rows
 559-1217 vs 1490, from fully shared to independent selections. Tolerance against
 a float32 reference is 0.2-0.4 % of the largest output value.
+
+# Host cost of the per-layer launchers
+
+A prefill attention break launches about ten small operators per layer on the
+host thread, so on a small extend (up to about 1K new tokens) the forward is
+bound by Python and launch time, not by the GPU. Measured per call on the idle
+host (CPU timing of the async launch): one Triton launch of `_swa_rope_insert`
+costs 19 us, the registry lookup 2.7 us (`dense_format_signature` is cached),
+and the argument checks plus argument preparation about 20 us.
+
+- `_validated.py` keeps the *result* of a successful validation under the
+  call's tensor signature (dtype, device, shape, strides) and the non-tensor
+  arguments the checks read. `swa_rope_scatter`, `cache_gather` and
+  `cache_scatter` use it. A repeated signature pays one dict lookup (about 4 us
+  for the key); a signature that fails validation raises on every call and is
+  never stored, so a new bad signature still fails explicitly. Operators whose
+  checks cost less than building their key (`prefill_indices`, the 16-head
+  prefill leaf) validate on every call.
+- `cache_gather` and `swa_rope_scatter` accept a contiguous slice of a larger
+  buffer as `out`, so the attention break writes the old SWA prefix and the step
+  rows straight into their rows of the prefill KV workspace.
