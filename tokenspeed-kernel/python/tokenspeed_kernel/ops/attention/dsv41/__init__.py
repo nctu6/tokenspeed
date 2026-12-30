@@ -59,7 +59,7 @@ from tokenspeed_kernel.ops.attention.dsv41._metadata import index_logit_rows
 from tokenspeed_kernel.ops.attention.mla._triton.page_table import bounded_group_slots
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import dense_format_signature
 
 __all__ = [
     "IndexKeyInput",
@@ -122,7 +122,7 @@ def _kernel(mode: str, x: torch.Tensor):
     return select_kernel(
         "attention",
         "dsv41_" + mode,
-        format_signature(x=dense_tensor_format(x.dtype)),
+        dense_format_signature(("x",), (x.dtype,)),
         features=None,
         platform=None,
         traits=None,
@@ -527,7 +527,7 @@ def selected_attention(
     kernel = select_kernel(
         "attention",
         "dsv41_selected_attention",
-        format_signature(x=dense_tensor_format(q.dtype)),
+        dense_format_signature(("x",), (q.dtype,)),
         features=None,
         platform=None,
         traits={"flashmla_eligible": native},
@@ -577,7 +577,7 @@ def selected_attention_rope(
         kernel = select_kernel(
             "attention",
             "dsv41_selected_attention_rope",
-            format_signature(x=dense_tensor_format(q.dtype)),
+            dense_format_signature(("x",), (q.dtype,)),
             features=None,
             platform=None,
             traits={},
@@ -642,7 +642,7 @@ def selected_attention_h16(
     kernel = select_kernel(
         "attention",
         "dsv41_selected_attention_h16",
-        format_signature(x=dense_tensor_format(q.dtype)),
+        dense_format_signature(("x",), (q.dtype,)),
         features=None,
         platform=None,
         traits={},
@@ -682,7 +682,7 @@ def selected_prefill_h16(
     kernel = select_kernel(
         "attention",
         "dsv41_selected_prefill_h16",
-        format_signature(x=dense_tensor_format(q.dtype)),
+        dense_format_signature(("x",), (q.dtype,)),
         features=None,
         platform=None,
         traits={},
@@ -949,7 +949,7 @@ def index_topk(
     kernel = select_kernel(
         "attention",
         "dsv41_index_topk",
-        format_signature(x=dense_tensor_format(query_values.dtype)),
+        dense_format_signature(("x",), (query_values.dtype,)),
         features=None,
         platform=None,
         traits=_index_topk_traits(
@@ -1148,7 +1148,7 @@ def prepare_index_topk(
     if not isinstance(index_metadata, IndexMetadata):
         raise TypeError("index_metadata must come from new_index_metadata")
     index_metadata.validate(page_table, visible_lens)
-    signature = format_signature(x=dense_tensor_format(query_dtype))
+    signature = dense_format_signature(("x",), (query_dtype,))
     traits = _index_topk_traits(
         query_heads,
         index_cache.is_cuda,
@@ -1260,7 +1260,7 @@ def rope_inplace(
     kernel = select_kernel(
         "attention",
         "dsv41_rope_inplace",
-        format_signature(values=dense_tensor_format(values.dtype)),
+        dense_format_signature(("values",), (values.dtype,)),
         traits={},
         solution=solution,
     )
@@ -1317,7 +1317,7 @@ def rope_weights_inplace(
     kernel = select_kernel(
         "attention",
         "dsv41_rope_weights_inplace",
-        format_signature(values=dense_tensor_format(values.dtype)),
+        dense_format_signature(("values",), (values.dtype,)),
         traits={},
         solution=solution,
     )
@@ -1352,7 +1352,7 @@ def rope_pad_query(
     kernel = select_kernel(
         "attention",
         "dsv41_rope_pad_query",
-        format_signature(values=dense_tensor_format(values.dtype)),
+        dense_format_signature(("values",), (values.dtype,)),
         traits={},
         solution=solution,
     )
