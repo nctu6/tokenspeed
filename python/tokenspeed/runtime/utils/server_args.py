@@ -860,6 +860,9 @@ class ServerArgs:
     speculative_num_draft_tokens: int | None = None
     enable_dsv41_adaptive_dspark: bool = False
     dsv41_dspark_min_batch_size: int = 32
+    # Replay the draft blocks of a MIXED round's decode rows from CUDA graphs
+    # (one per decode-ladder batch up to 64) instead of launching them eagerly.
+    dsv41_dspark_mixed_draft_graph: bool = False
     dsv41_dspark_max_step_fraction: float | None = None
     # V4.1 DSpark sampled proposals. Coupled draft: each block step is drawn
     # with the verifier's own Gumbel noise instead of greedily, so a draft
@@ -1995,6 +1998,21 @@ class ServerArgs:
             moe_tp_ep_size=self.mapping.moe.tp_ep_size,
             enable_mixed_batch=self.enable_mixed_batch,
         )
+        if self.dsv41_dspark_mixed_draft_graph:
+            if not self.enable_mixed_batch:
+                raise ValueError(
+                    "--dsv41-dspark-mixed-draft-graph needs --enable-mixed-batch: "
+                    "only a mixed round replays these graphs"
+                )
+            if self.speculative_algorithm != "DSPARK" or self.enforce_eager:
+                raise ValueError(
+                    "--dsv41-dspark-mixed-draft-graph needs DSPARK speculation "
+                    "and CUDA graphs"
+                )
+            if self.mapping.attn.has_dp:
+                raise ValueError(
+                    "--dsv41-dspark-mixed-draft-graph does not support attention DP"
+                )
         if self.mapping.moe.has_tp and self.mapping.moe.has_ep:
             raise ValueError("MoE TP and EP cannot be both > 1")
         self._validate_decode_tp_layouts()
@@ -5284,6 +5302,16 @@ class ServerArgs:
             help="Adapt DeepSeek V4.1 DSpark verification capacity using confidence "
             "and calibrated step costs. Requires the greedy or flashinfer sampling "
             "backend and CUDA graphs.",
+        )
+        parser.add_argument(
+            "--dsv41-dspark-mixed-draft-graph",
+            action="store_true",
+            default=ServerArgs.dsv41_dspark_mixed_draft_graph,
+            help="Record the DSpark draft blocks of a mixed prefill+decode "
+            "round's decode rows (up to 64 of them) as CUDA graphs captured "
+            "with the decode graphs, so a mixed round does not launch the "
+            "draft eagerly. Requires --enable-mixed-batch, DeepSeek V4.1 DSpark "
+            "and CUDA graphs.",
         )
         parser.add_argument(
             "--dsv41-dspark-min-batch-size",

@@ -112,6 +112,36 @@ def test_adaptive_dspark_rejects_synthetic_acceptance():
             prepare_server_args(argv + ["--synthetic-acceptance-length", length])
 
 
+def test_dspark_mixed_draft_graph_cli_reaches_runtime_and_needs_mixed_batches():
+    original = global_server_args_dict.copy()
+    argv = [
+        "--model",
+        "x",
+        "--speculative-algorithm",
+        "DSPARK",
+        "--sampling-backend",
+        "greedy",
+        "--grammar-backend",
+        "none",
+    ]
+    try:
+        args = prepare_server_args(
+            argv + ["--enable-mixed-batch", "--dsv41-dspark-mixed-draft-graph"]
+        )
+        global_server_args_dict_update(args)
+        assert global_server_args_dict["dsv41_dspark_mixed_draft_graph"] is True
+        args = prepare_server_args(["--model", "x"])
+        global_server_args_dict_update(args)
+        assert global_server_args_dict["dsv41_dspark_mixed_draft_graph"] is False
+        with pytest.raises(ValueError, match="needs --enable-mixed-batch"):
+            prepare_server_args(
+                argv + ["--disable-mixed-batch", "--dsv41-dspark-mixed-draft-graph"]
+            )
+    finally:
+        global_server_args_dict.clear()
+        global_server_args_dict.update(original)
+
+
 def test_adaptive_dspark_cli_reaches_runtime_and_resets():
     original = global_server_args_dict.copy()
     try:

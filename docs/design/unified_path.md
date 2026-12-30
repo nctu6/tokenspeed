@@ -1783,7 +1783,13 @@ verified. A chain drafter's first step reuses the target's MIXED metadata
 steps over every request. The target's MIXED forward replays the breakable
 prefill graph as without speculation (its attention breaks read the live
 split), the drafter's MIXED steps run eager, and `--mixed-prefill-token-budget`
-bounds the round's prompt tokens. The
+bounds the round's prompt tokens. A V4.1 DSpark block draft, which reads the
+target's metadata only through the window slots of its decode rows, can instead
+replay a CUDA graph (`--dsv41-dspark-mixed-draft-graph`): one graph per decode
+batch up to 64, recorded with the decode graphs, fed from static buffers that
+hold the round's bonus tokens, anchors, window slots and pool slots (padding rows
+carry no history and the sentinel slot). A round with more decode rows, or with
+attention DP, drafts eagerly. The
 Qwen4-Exp root invokes its attention child, then PLE for decode and QSA for
 decode/mixed, excluding leading extends from QSA acceptance. Mixed rounds
 retain PLE's direct state writes. Each consumer commits once; stateless

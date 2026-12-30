@@ -1073,31 +1073,36 @@ def _assert_drafter_run_writes_rows_and_drafts(adapter, windows, pool):
     from tokenspeed.runtime.sampling.block_verify import DSparkBlockVerifyState
 
     local_vocab = int(adapter.model.markov_projection.num_embeddings_per_partition)
+    # Slot 8 is the padding slot (the sentinel row of a real pool).
     drafter.block_verify_state = DSparkBlockVerifyState(
-        pool=torch.zeros(4, width - 1, local_vocab, device="cuda:0"),
+        pool=torch.zeros(9, width - 1, local_vocab, device="cuda:0"),
         embedding=adapter.model.markov_head.embedding.weight,
         projection=adapter.model.markov_projection.weight,
         num_valid=local_vocab,
         tp_size=1,
         tp_group=None,
-        valid=torch.ones(4, dtype=torch.int32, device="cuda:0"),
+        valid=torch.ones(9, dtype=torch.int32, device="cuda:0"),
     )
     drafter.block_verify_state.valid[3] = 0
     ib.req_pool_indices_buf[:2].copy_(torch.tensor([2, 3]))
     windows.zero_()
-    next_tokens = drafter.run(
-        base_ctx=ctx,
-        logits_output=SimpleNamespace(hidden_states=hidden),
-        output_tokens=output_tokens,
-        accept_lengths=accept_lengths,
-    )
+
+    def run_round():
+        return drafter.run(
+            base_ctx=ctx,
+            logits_output=SimpleNamespace(hidden_states=hidden),
+            output_tokens=output_tokens,
+            accept_lengths=accept_lengths,
+        )
+
+    next_tokens = run_round()
     assert next_tokens.shape == (2, width)
     assert torch.isfinite(next_tokens.float()).all()
     # The extend row proposes nothing beyond its bonus; the decode row does.
     assert (next_tokens[0] == output_tokens[0]).all()
     assert next_tokens[1, 0] == output_tokens[1 + 3]
     # Its next verify sees the bonus repeated, not samples of a recorded q.
-    assert drafter.block_verify_state.valid.tolist() == [1, 1, 0, 1]
+    assert drafter.block_verify_state.valid[:4].tolist() == [1, 1, 0, 1]
     assert drafter.block_verify_state.pool[3].count_nonzero() > 0
     assert drafter.block_verify_state.pool[2].count_nonzero() == 0
     assert seen["start_pos"].tolist() == [303]
@@ -1114,6 +1119,36 @@ def _assert_drafter_run_writes_rows_and_drafts(adapter, windows, pool):
     )
     dropped = _paged_slots(torch.arange(198, 200, device="cuda:0"), 64)
     assert windows[:, dropped // 64, dropped % 64].count_nonzero() == 0
+    # The same round drafted from a graph recorded for two decode rows (one
+    # live row, one padding row) proposes the same tokens and leaves the same
+    # block-verification record, and nothing lands in the padding slot's twin
+    # of a live request.
+    eager_tokens = next_tokens.clone()
+    eager_record = drafter.block_verify_state.pool[:4].clone()
+    eager_valid = drafter.block_verify_state.valid[:4].clone()
+    assert drafter._round_pool is pool
+    drafter.mixed_draft_graph = True
+    drafter.capture_round_graphs(
+        2, stream=torch.cuda.Stream(), pool=torch.cuda.graph_pool_handle()
+    )
+    assert list(drafter._mixed_draft_graphs) == [2]
+    drafter.block_verify_state.pool.zero_()
+    drafter.block_verify_state.valid.fill_(1)
+    drafter.block_verify_state.valid[3] = 0
+    windows.zero_()
+    graph_tokens = run_round()
+    torch.testing.assert_close(graph_tokens, eager_tokens, rtol=0, atol=0)
+    torch.testing.assert_close(
+        drafter.block_verify_state.pool[:4], eager_record, rtol=0, atol=0
+    )
+    assert torch.equal(drafter.block_verify_state.valid[:4], eager_valid)
+    # A pure decode round (no leading extend) drafts inside its decode graph,
+    # never from this one.
+    assert drafter._mixed_draft_graph_batch(ctx, 1) == 2
+    ctx.num_extends = 0
+    assert drafter._mixed_draft_graph_batch(ctx, 1) is None
+    ctx.num_extends = 1
+    assert drafter._mixed_draft_graph_batch(ctx, 3) is None
 
 
 @pytest.mark.parametrize("checkpoint_source", ["temporary", "reference"])

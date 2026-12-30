@@ -152,6 +152,29 @@ COUPLED_TEMPERATURE_SCALE = float(
 )
 
 
+# Largest decode-row count a MIXED round's draft graph pads to. Above it the
+# draft is bound by the GPU (about 2 ms), not by the launches (about 13 ms
+# eager), so a graph would save little; the decode ladder's sizes up to this
+# one are captured, so no graph is recorded while serving.
+MIXED_DRAFT_GRAPH_MAX_BATCH = 64
+
+
+@dataclass
+class _MixedDraftStage:
+    """Static inputs and outputs of the MIXED-round draft graphs.
+    Every graph reads and writes the leading rows of these tensors, so a replay
+    stages a round's decode rows here and copies the proposals back. Rows past
+    the live count carry the sentinel slot and no history: they draft nothing a
+    request reads.
+    """
+
+    tokens: torch.Tensor
+    start_pos: torch.Tensor
+    history_slots: torch.Tensor
+    slots: torch.Tensor
+    state_slots: torch.Tensor
+
+
 @dataclass
 class _VerifyBudgetBuffers:
     scores: torch.Tensor
@@ -261,6 +284,16 @@ class DeepseekV41DSpark(BaseDrafter):
         self._confidence_admission_ids: list[int | None] = []
         self._verify_candidates: torch.Tensor | None = None
         self._graph_query_tokens: int | None = None
+        self.mixed_draft_graph: bool = global_server_args_dict[
+            "dsv41_dspark_mixed_draft_graph"
+        ]
+        self._mixed_draft_stage: _MixedDraftStage | None = None
+        self._mixed_draft_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        # The attention backend and cache pool of the latest draft round: the
+        # drafter is built before the pool, so the graphs recorded right after
+        # a decode graph take them from the round that capture just ran.
+        self._round_backend = None
+        self._round_pool = None
         self._verify_layout_counts: tuple[int, ...] | None = None
         self._verify_rows: torch.Tensor | None = None
         self._verify_indptr: torch.Tensor | None = None
@@ -828,6 +861,8 @@ class DeepseekV41DSpark(BaseDrafter):
     def capture_round_graphs(
         self, graph_bs: int, *, stream: torch.cuda.Stream, pool: tuple[int, int]
     ) -> None:
+        if self.mixed_draft_graph and graph_bs <= MIXED_DRAFT_GRAPH_MAX_BATCH:
+            self._capture_mixed_draft_graph(graph_bs, stream=stream, pool=pool)
         if self.verify_budget_policy is None or graph_bs < self.adaptive_min_batch_size:
             return
         if graph_bs in self._verify_budget_buffers:
@@ -1066,6 +1101,7 @@ class DeepseekV41DSpark(BaseDrafter):
         self._verify_policy_ms = None
         self._verify_budget_graphs.clear()
         self._verify_budget_buffers.clear()
+        self._mixed_draft_graphs.clear()
 
     def prepare_verify_budget_layout(
         self, scores: torch.Tensor, *, batch_size: int, query_capacity: int
@@ -1144,24 +1180,15 @@ class DeepseekV41DSpark(BaseDrafter):
             _PendingVerifyFeedback(event, host, contexts, snapshot)
         )
 
-    def _draft_decode_rows(
-        self,
-        base_ctx: ForwardContext,
-        start_pos: torch.Tensor,
-        next_tokens: torch.Tensor,
-    ) -> None:
+    def _draft_context(
+        self, base_ctx: ForwardContext, num_decodes: int
+    ) -> ForwardContext:
+        """The decode-shaped context of ``num_decodes`` draft blocks."""
         num_extends = base_ctx.num_extends
-        num_decodes = base_ctx.bs - num_extends
         global_num_decodes = base_ctx.global_num_decodes
-        if global_num_decodes is None and base_ctx.global_bs is not None:
-            raise RuntimeError("DSpark attention DP requires per-rank decode counts")
-        if num_decodes == 0 and not any(global_num_decodes or []):
-            return
-        backend = base_ctx.attn_backend
-        pool = base_ctx.token_to_kv_pool
-        draft_ctx = ForwardContext(
-            attn_backend=backend,
-            token_to_kv_pool=pool,
+        return ForwardContext(
+            attn_backend=base_ctx.attn_backend,
+            token_to_kv_pool=base_ctx.token_to_kv_pool,
             bs=num_decodes,
             num_extends=0,
             output_layout=ForwardOutputLayout(0, 0, num_decodes, self.block_size),
@@ -1180,6 +1207,23 @@ class DeepseekV41DSpark(BaseDrafter):
             global_num_decodes=global_num_decodes,
             all_decode_or_idle=base_ctx.all_decode_or_idle,
         )
+
+    def _draft_decode_rows(
+        self,
+        base_ctx: ForwardContext,
+        start_pos: torch.Tensor,
+        next_tokens: torch.Tensor,
+    ) -> None:
+        num_extends = base_ctx.num_extends
+        num_decodes = base_ctx.bs - num_extends
+        global_num_decodes = base_ctx.global_num_decodes
+        if global_num_decodes is None and base_ctx.global_bs is not None:
+            raise RuntimeError("DSpark attention DP requires per-rank decode counts")
+        if num_decodes == 0 and not any(global_num_decodes or []):
+            return
+        backend = base_ctx.attn_backend
+        self._round_backend, self._round_pool = backend, base_ctx.token_to_kv_pool
+        draft_ctx = self._draft_context(base_ctx, num_decodes)
         if num_decodes == 0:
             # A prefill-only rank still joins the peers' draft MoE collectives.
             draft_ctx.forward_mode = ForwardMode.IDLE
@@ -1201,7 +1245,76 @@ class DeepseekV41DSpark(BaseDrafter):
                 )
             ),
         )
-        bonus = next_tokens[num_extends:, 0]
+        ib = self.input_buffers
+        slots = ib.req_pool_indices_buf[num_extends : num_extends + num_decodes]
+        state_slots = ib.state_write_req_pool_indices_buf[num_extends : base_ctx.bs]
+        graph_bs = self._mixed_draft_graph_batch(base_ctx, num_decodes)
+        if graph_bs is None:
+            self._draft_block(
+                draft_ctx,
+                start_pos,
+                history_slots,
+                slots,
+                state_slots,
+                next_tokens[num_extends:],
+            )
+            return
+        # A MIXED round replays the graph of the smallest captured decode batch
+        # that holds its decode rows: stage the rows, replay, copy the
+        # proposals back. Padding rows draft from no history into the sentinel
+        # slot, the rows a padded decode graph carries too.
+        stage = self._mixed_draft_stage
+        rows = slice(0, num_decodes)
+        padding = slice(num_decodes, graph_bs)
+        stage.tokens[rows].copy_(next_tokens[num_extends : num_extends + num_decodes])
+        stage.tokens[padding].zero_()
+        stage.start_pos[rows].copy_(start_pos)
+        stage.start_pos[padding].zero_()
+        stage.history_slots[rows].copy_(history_slots)
+        stage.history_slots[padding].fill_(-1)
+        stage.slots[rows].copy_(slots)
+        stage.slots[padding].fill_(ib.state_write_padding_pool_index)
+        stage.state_slots[rows].copy_(state_slots)
+        stage.state_slots[padding].fill_(ib.state_write_padding_pool_index)
+        self._mixed_draft_graphs[graph_bs].replay()
+        next_tokens[num_extends : num_extends + num_decodes, 1:].copy_(
+            stage.tokens[rows, 1:]
+        )
+
+    def _mixed_draft_graph_batch(
+        self, base_ctx: ForwardContext, num_decodes: int
+    ) -> int | None:
+        """The captured batch a MIXED round's ``num_decodes`` draft blocks replay,
+        or None when this round drafts eagerly (a pure decode round drafts inside
+        its decode graph)."""
+        if (
+            not self._mixed_draft_graphs
+            or base_ctx.num_extends == 0
+            or base_ctx.global_bs is not None
+        ):
+            return None
+        return next(
+            (bs for bs in sorted(self._mixed_draft_graphs) if bs >= num_decodes),
+            None,
+        )
+
+    def _draft_block(
+        self,
+        draft_ctx: ForwardContext,
+        start_pos: torch.Tensor,
+        history_slots: torch.Tensor,
+        slots: torch.Tensor,
+        state_slots: torch.Tensor,
+        tokens: torch.Tensor,
+    ) -> None:
+        """Draft one block per row: ``tokens`` ``[n, block_size]`` holds each
+        row's bonus token in column 0 and receives the proposals in columns 1:.
+        ``slots`` are the rows' request pool slots and ``state_slots`` their
+        state-write slots. Every operand is a tensor, so a graph records it.
+        """
+        num_decodes = tokens.shape[0]
+        pool = draft_ctx.token_to_kv_pool
+        bonus = tokens[:, 0]
         capture = (
             None
             if self.confidence_features is None
@@ -1231,9 +1344,6 @@ class DeepseekV41DSpark(BaseDrafter):
             # the next verify's row s samples that position with the stream
             # keyed by (seed, position), because its offset is the committed
             # length (start_pos + 1) plus one plus s.
-            slots = self.input_buffers.req_pool_indices_buf[
-                num_extends : num_extends + num_decodes
-            ]
             sampling = (
                 self.coupled_pools.seed.index_select(0, slots),
                 coupled_draft_temperatures(
@@ -1251,26 +1361,93 @@ class DeepseekV41DSpark(BaseDrafter):
             self.tp_group,
             self.candidates,
             self.partials,
-            next_tokens[num_extends:, 1:],
+            tokens[:, 1:],
             sampling,
             self.candidate_exchange,
         )
         if self.block_verify_state is not None:
-            verify_slots = self.input_buffers.req_pool_indices_buf[
-                num_extends : num_extends + num_decodes
-            ]
             self.block_verify_state.pool.index_copy_(
-                0, verify_slots, local_logits[:, : self.spec_num_tokens - 1]
+                0, slots, local_logits[:, : self.spec_num_tokens - 1]
             )
-            self.block_verify_state.valid.index_fill_(0, verify_slots, 1)
+            self.block_verify_state.valid.index_fill_(0, slots, 1)
         if capture is not None:
-            scores = self.model.confidence_logits(
-                capture, next_tokens[num_extends:, :-1]
+            scores = self.model.confidence_logits(capture, tokens[:, :-1])
+            self.confidence_scores.index_copy_(0, state_slots, scores)
+
+    def _capture_mixed_draft_graph(
+        self,
+        graph_bs: int,
+        *,
+        stream: torch.cuda.Stream,
+        pool: tuple[int, int],
+    ) -> None:
+        """Record the draft blocks of a MIXED round's ``graph_bs`` decode rows."""
+        if graph_bs in self._mixed_draft_graphs:
+            return
+        if self._mixed_draft_stage is None:
+            top = MIXED_DRAFT_GRAPH_MAX_BATCH
+            device = self.device
+            self._mixed_draft_stage = _MixedDraftStage(
+                tokens=torch.zeros(
+                    (top, self.spec_num_tokens), dtype=torch.int32, device=device
+                ),
+                start_pos=torch.zeros(top, dtype=torch.int64, device=device),
+                history_slots=torch.full(
+                    (top, 128), -1, dtype=torch.int32, device=device
+                ),
+                slots=torch.full(
+                    (top,),
+                    self.input_buffers.state_write_padding_pool_index,
+                    dtype=torch.int64,
+                    device=device,
+                ),
+                state_slots=torch.full(
+                    (top,),
+                    self.input_buffers.state_write_padding_pool_index,
+                    dtype=torch.int64,
+                    device=device,
+                ),
             )
-            slots = self.input_buffers.state_write_req_pool_indices_buf[
-                num_extends : base_ctx.bs
-            ]
-            self.confidence_scores.index_copy_(0, slots, scores)
+        stage = self._mixed_draft_stage
+        if self._round_pool is None:
+            raise RuntimeError(
+                "mixed draft graphs are recorded after a decode graph's draft round"
+            )
+        # The decode graph's context for this batch: no attention DP (a MIXED
+        # round replays only without it), every rank decoding.
+        draft_ctx = self._draft_context(
+            ForwardContext(
+                attn_backend=self._round_backend,
+                token_to_kv_pool=self._round_pool,
+                bs=graph_bs,
+                num_extends=0,
+                output_layout=ForwardOutputLayout(0, 0, graph_bs, self.block_size),
+                input_num_tokens=graph_bs * self.block_size,
+                forward_mode=ForwardMode.DECODE,
+                all_decode_or_idle=True,
+            ),
+            graph_bs,
+        )
+
+        def run() -> None:
+            self._draft_block(
+                draft_ctx,
+                stage.start_pos[:graph_bs],
+                stage.history_slots[:graph_bs],
+                stage.slots[:graph_bs],
+                stage.state_slots[:graph_bs],
+                stage.tokens[:graph_bs],
+            )
+
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                run()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=pool, stream=stream):
+            run()
+        self._mixed_draft_graphs[graph_bs] = graph
 
     @nvtx_range("drafter:dspark", color="purple")
     def run(
