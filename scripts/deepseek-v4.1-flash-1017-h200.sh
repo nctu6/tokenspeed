@@ -111,6 +111,19 @@
 #                        prompt yields that many decode-only rounds instead of
 #                        PREFILL_BACKLOG_DECODE_ROUNDS. Needs
 #                        PREFILL_BACKLOG_DECODE_ROUNDS >= 1.
+#   MIXED_PREFILL_TOKEN_BUDGET (0 = off) N > 0 passes --enable-mixed-batch
+#                        --mixed-prefill-token-budget N, and with ENABLE_DSPARK=1
+#                        also --dsv41-dspark-mixed-draft-graph: a round with
+#                        decodes also carries up to N prompt tokens, so the
+#                        decoders no longer wait for a separate extend forward.
+#                        N = 8192 (the chunk size) on H200, production flags, one
+#                        pair of arms (tokenspeed_h200.md, round 68): AgentX
+#                        no-delay C=32 +5.3 %, C=64 +7.8 %, RAG C=64 +6.8 %, RAG
+#                        C=256 +20 %, ITL p99 -19 %, C=1 and C=8 tie; but TTFT p50
+#                        +10-30 % (a small chunk beside decodes is a host-bound
+#                        mixed forward) and AgentX full C=8 -7.8 %. Smaller
+#                        budgets lose (1024: C=32 -40 %; 2048: -10 %). Off by
+#                        default because of those two regressions.
 #   DECODE_ATTN_KERNEL   (h16) h16 runs DeepGEMM's SM90 16-head sparse decode
 #                        kernel on the unpadded 16 local heads of each TP rank
 #                        (FlashMLA pads them to 64 and does 4x the MMA work; at
@@ -209,6 +222,7 @@ DECODE_ATTN_EXCHANGE_MIN_TOKENS="${DECODE_ATTN_EXCHANGE_MIN_TOKENS:-0}"
 DECODE_ATTN_KERNEL="${DECODE_ATTN_KERNEL:-h16}"
 PREFILL_ATTN_KERNEL="${PREFILL_ATTN_KERNEL:-h16}"
 INDEXER_QCP="${INDEXER_QCP:-1}"
+MIXED_PREFILL_TOKEN_BUDGET="${MIXED_PREFILL_TOKEN_BUDGET:-0}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ENABLE_KVSTORE="${ENABLE_KVSTORE:-0}"
 DTYPE="${DTYPE:-bfloat16}"
@@ -255,6 +269,10 @@ if [[ ! "$PREFILL_BACKLOG_DECODE_ROUNDS" =~ ^[0-9]+$ ]]; then
 fi
 if [[ "$PREFILL_BACKLOG_DECODE_ROUNDS" != "0" && "$PREFILL_GATE" != "1" ]]; then
     echo "ERROR: PREFILL_BACKLOG_DECODE_ROUNDS needs PREFILL_GATE=1." >&2
+    exit 1
+fi
+if [[ ! "$MIXED_PREFILL_TOKEN_BUDGET" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: MIXED_PREFILL_TOKEN_BUDGET must be a non-negative integer." >&2
     exit 1
 fi
 for _flag in PREFILL_BACKLOG_SMALL_BATCH_REQUESTS PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS; do
@@ -414,6 +432,12 @@ if [[ "$PREFILL_GATE" == "1" ]]; then
                 --prefill-backlog-small-batch-decode-rounds
                 "$PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS")
         fi
+    fi
+fi
+if [[ "$MIXED_PREFILL_TOKEN_BUDGET" != "0" ]]; then
+    cmd+=(--enable-mixed-batch --mixed-prefill-token-budget "$MIXED_PREFILL_TOKEN_BUDGET")
+    if [[ "$ENABLE_DSPARK" == "1" ]]; then
+        cmd+=(--dsv41-dspark-mixed-draft-graph)
     fi
 fi
 if [[ -n "$GPU_MEMORY_UTILIZATION" ]]; then

@@ -592,6 +592,38 @@ def test_h200_script_lets_graph_captures_reuse_cross_stream_blocks(tmp_path):
     assert (tmp_path / "alloc_conf").read_text().strip() == "max_split_size_mb:64"
 
 
+def test_h200_script_mixed_prefill_budget_is_opt_in(tmp_path):
+    out = _v41_flash_h200_run(tmp_path)
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    for flag in (
+        "--enable-mixed-batch",
+        "--mixed-prefill-token-budget",
+        "--dsv41-dspark-mixed-draft-graph",
+    ):
+        assert flag not in argv
+    out = _v41_flash_h200_run(tmp_path, MIXED_PREFILL_TOKEN_BUDGET="8192")
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert "--enable-mixed-batch" in argv
+    assert _flag(argv, "--mixed-prefill-token-budget") == "8192"
+    assert "--dsv41-dspark-mixed-draft-graph" in argv
+    out = _v41_flash_h200_run(
+        tmp_path,
+        MIXED_PREFILL_TOKEN_BUDGET="4096",
+        ENABLE_DSPARK="0",
+        ADAPTIVE_DSPARK="0",
+        DSPARK_DRAFT_SAMPLING="greedy",
+    )
+    assert out.returncode == 0, out.stderr
+    argv = out.stdout.splitlines()
+    assert _flag(argv, "--mixed-prefill-token-budget") == "4096"
+    assert "--dsv41-dspark-mixed-draft-graph" not in argv
+    out = _v41_flash_h200_run(tmp_path, MIXED_PREFILL_TOKEN_BUDGET="many")
+    assert out.returncode != 0
+    assert "MIXED_PREFILL_TOKEN_BUDGET must be a non-negative integer" in out.stderr
+
+
 def test_h200_script_respects_overrides_and_extra_args(tmp_path):
     out = _v41_flash_h200_run(
         tmp_path,

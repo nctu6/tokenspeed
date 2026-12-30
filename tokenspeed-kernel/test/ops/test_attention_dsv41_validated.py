@@ -140,9 +140,7 @@ class TestGpuLaunchers:
         )
         staged[first : first + prefix_rows].copy_(prefixes)
         staged[first + prefix_rows : first + prefix_rows + 48].copy_(current)
-        dsv41.cache_gather(
-            cache, old, FORMAT, direct[first : first + prefix_rows]
-        )
+        dsv41.cache_gather(cache, old, FORMAT, direct[first : first + prefix_rows])
         dsv41.swa_rope_scatter(
             values,
             positions,
