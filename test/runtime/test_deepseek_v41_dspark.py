@@ -1974,6 +1974,8 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     drafter._cached_verify_profiles = ()
     drafter._verify_calibrations = ()
     drafter._verify_policy_ms = None
+    drafter.mixed_draft_graph = False
+    drafter._mixed_draft_graphs = {}
     drafter.device = "cuda"
     drafter.spec_num_tokens = 6
     drafter.block_size = 5
