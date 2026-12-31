@@ -2624,7 +2624,8 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
                 return request->IsAnyOf<fsm::Prefilling, fsm::Submitted>() && prefillAllowed(*request, build);
             });
         const std::int64_t min_prefill = config_.mixed_min_prefill_tokens;
-        if (has_local_prefill && min_prefill > 0 && pendingPrefillTokens(build, candidates, min_prefill) < min_prefill) {
+        if (has_local_prefill && min_prefill > 0 &&
+            pendingPrefillTokens(build, candidates, min_prefill) < min_prefill) {
             mix_round = false;
         }
         if (mix_round) {

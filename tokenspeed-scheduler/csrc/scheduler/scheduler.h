@@ -776,8 +776,7 @@ private:
     // Prompt tokens the local-prefill phases could schedule this round, counted
     // until |limit| is reached (mixed_min_prefill_tokens): resident chunks'
     // unscheduled remainders and the unmatched tokens of the Submitted prompts.
-    std::int64_t pendingPrefillTokens(const PlanBuild& build, std::span<Request* const> candidates,
-                                      std::int64_t limit);
+    std::int64_t pendingPrefillTokens(const PlanBuild& build, std::span<Request* const> candidates, std::int64_t limit);
     std::int32_t prefillBudgetFor(const Request& request, const PlanBuild& build) const;
 
     SchedulerConfig config_;
