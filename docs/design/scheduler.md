@@ -1734,7 +1734,11 @@ non-mixed path: the prefill phases run alone and the decodes take the next
 round (or the same round if no prefill scheduled). A mixed forward of a small
 chunk is host-bound (the decode rows run the eager attention break), while a
 large chunk is GPU-bound and shares the weight reads with the decodes. The
-decision is one scheduler-side comparison, so every rank sees the same round.
+decision is one comparison in the scheduler that builds the round. Under
+attention-DP each rank's scheduler makes it for its own batch: an extend-only
+round on one rank beside a mixed round on another is a shape mixed mode already
+produces when a rank has no decodes, and the prefill gate's vote still decides
+`allow_prefill` first (`prefill-delay.md`).
 The count is an estimate: admission can still schedule fewer tokens (capacity,
 batch size), and a capacity-retraction grant that admits a prompt after the
 decode batch was skipped may still join decodes already built.
