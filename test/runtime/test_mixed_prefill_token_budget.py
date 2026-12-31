@@ -78,7 +78,9 @@ def test_budget_rejects_unusable_combinations(extra: list[str], message: str) ->
         prepare_server_args(BASE + extra)
 
 
-def _config(*, budget: int, mixed: bool, max_scheduled_tokens: int = 64):
+def _config(
+    *, budget: int, mixed: bool, min_prefill: int = 0, max_scheduled_tokens: int = 64
+):
     config = make_config(
         num_device_pages=32,
         max_scheduled_tokens=max_scheduled_tokens,
@@ -96,6 +98,7 @@ def _config(*, budget: int, mixed: bool, max_scheduled_tokens: int = 64):
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
         mixed_prefill_token_budget=budget,
+        mixed_min_prefill_tokens=min_prefill,
         enable_mixed_prefill_decode=mixed,
         storage_config=None,
     )
@@ -114,3 +117,51 @@ def test_scheduler_config_rejects_a_budget_it_cannot_honor(
 ) -> None:
     with pytest.raises(ValueError, match="mixed_prefill_token_budget"):
         ts.Scheduler(_config(budget=budget, mixed=mixed))
+
+
+def test_min_prefill_tokens_defaults_to_mixing_every_round() -> None:
+    assert prepare_server_args(BASE).mixed_min_prefill_tokens == 0
+
+
+def test_min_prefill_tokens_parses_beside_the_budget() -> None:
+    args = prepare_server_args(
+        BASE
+        + ["--mixed-prefill-token-budget", "4096", "--mixed-min-prefill-tokens", "2048"]
+    )
+    assert args.mixed_min_prefill_tokens == 2048
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--mixed-min-prefill-tokens", "-1"], "non-negative"),
+        (["--mixed-min-prefill-tokens", "1024"], "needs --mixed-prefill-token-budget"),
+        (
+            [
+                "--mixed-prefill-token-budget",
+                "1024",
+                "--mixed-min-prefill-tokens",
+                "2048",
+            ],
+            "needs --mixed-prefill-token-budget",
+        ),
+    ],
+)
+def test_min_prefill_tokens_rejects_unusable_combinations(
+    extra: list[str], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        prepare_server_args(BASE + extra)
+
+
+def test_make_config_carries_min_prefill_tokens_to_the_scheduler_config() -> None:
+    assert _config(budget=48, mixed=True, min_prefill=16).mixed_min_prefill_tokens == 16
+    assert _config(budget=48, mixed=True).mixed_min_prefill_tokens == 0
+
+
+@pytest.mark.parametrize(("budget", "min_prefill"), [(48, -1), (0, 16), (48, 49)])
+def test_scheduler_config_rejects_a_min_prefill_it_cannot_honor(
+    budget: int, min_prefill: int
+) -> None:
+    with pytest.raises(ValueError, match="mixed_min_prefill_tokens"):
+        ts.Scheduler(_config(budget=budget, mixed=True, min_prefill=min_prefill))

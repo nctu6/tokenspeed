@@ -2211,6 +2211,32 @@ void Scheduler::capPrefillBesideDecodes(PlanBuild& build) const {
         std::max({static_cast<std::int32_t>(share), mixed_prefill_floor_, build.pending_prefill_reserve});
     build.token_budget = std::min(build.token_budget, cap);
 }
+std::int64_t Scheduler::pendingPrefillTokens(const PlanBuild& build, std::span<Request* const> candidates,
+                                             std::int64_t limit) {
+    ProfileSpan profile_span{"Scheduler::pendingPrefillTokens"};
+    std::int64_t pending = 0;
+    for (Request* request : candidates) {
+        if (pending >= limit) {
+            break;
+        }
+        if (build.Scheduled(*request) || !prefillAllowed(*request, build)) {
+            continue;
+        }
+        if (request->Is<fsm::Prefilling>()) {
+            pending += std::max(request->UnscheduledPrefillSize(), 0);
+        } else if (request->Is<fsm::Submitted>()) {
+            // The ranking probe of the short-first phase: a hit's pages are
+            // not claimed, and admission probes again.
+            const auto match = matchPrefixAtAdmission(request);
+            if (match.waits_for_eviction_store) {
+                continue;
+            }
+            const auto hit_tokens = std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
+            pending += std::max(request->PrefillSize() - hit_tokens + coordinator_.ReplayTokens(hit_tokens), 0);
+        }
+    }
+    return pending;
+}
 // The chunk budget one prefill may take this round. With decodes in the round
 // (mixed mode), a prefill that still has more than mixed_long_chunk_ tokens
 // to go is held to that many: the decode rows wait for the whole forward, so
@@ -2585,7 +2611,11 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
     const bool new_prompts_sealed = scheduleReadmission(feedback, build, candidates);
     const bool interval_owes_decodes =
         prefill_min_rounds_left_ > 0 || (prefill_deferral_rounds_left_ > 0 && !prefillDeferralExhausted(candidates));
-    if (config_.enable_mixed_prefill_decode) {
+    // Mixed mode carries the decodes beside the prefill work; with
+    // mixed_min_prefill_tokens a round whose prefill work is smaller runs it
+    // alone, like outside mixed mode, and the decodes take the next round.
+    bool mix_round = config_.enable_mixed_prefill_decode;
+    if (mix_round) {
         // The decode batch's prefill reserve exists to protect a prefill that
         // may ride beside it; with the delay gate closed no prefill can, so
         // the decodes take the whole budget.
@@ -2593,13 +2623,19 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
             !interval_owes_decodes && std::ranges::any_of(candidates, [this, &build](const Request* request) {
                 return request->IsAnyOf<fsm::Prefilling, fsm::Submitted>() && prefillAllowed(*request, build);
             });
-        build.pending_prefill_reserve = has_local_prefill ? MinPrefillChunkTokens(coordinator_) : 0;
-        scheduleDecodeBatch(feedback, build, candidates);
-        capPrefillBesideDecodes(build);
-    } else if (interval_owes_decodes) {
+        const std::int64_t min_prefill = config_.mixed_min_prefill_tokens;
+        if (has_local_prefill && min_prefill > 0 && pendingPrefillTokens(build, candidates, min_prefill) < min_prefill) {
+            mix_round = false;
+        }
+        if (mix_round) {
+            build.pending_prefill_reserve = has_local_prefill ? MinPrefillChunkTokens(coordinator_) : 0;
+            scheduleDecodeBatch(feedback, build, candidates);
+            capPrefillBesideDecodes(build);
+        }
+    }
+    if (!mix_round && interval_owes_decodes) {
         scheduleDecodeBatch(feedback, build, candidates);
     }
-
     const bool prefill_phases_skipped = interval_owes_decodes && build.pushed_decode;
     if (build.options.allow_prefill && !prefill_phases_skipped) {
         // Resident chunks are held back with the fresh prompts: a chunk that

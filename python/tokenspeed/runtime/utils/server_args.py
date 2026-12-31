@@ -550,6 +550,7 @@ class ServerArgs:
     # (capped by --chunked-prefill-size) when mixed batches are on by default,
     # 0 otherwise; an explicit value, 0 included, is kept.
     mixed_prefill_token_budget: int | None = None
+    mixed_min_prefill_tokens: int = 0
     # None resolves to on exactly when mixed batches are on by default without
     # speculation (the validated aggregated paths), off otherwise. The explicit
     # enable and disable flags win. See docs/design/scheduler.md.
@@ -3531,6 +3532,15 @@ class ServerArgs:
                 "a prefill engine runs no decodes and a decode engine no local "
                 "prefill rounds"
             )
+        if self.mixed_min_prefill_tokens < 0:
+            raise ValueError("--mixed-min-prefill-tokens must be non-negative")
+        if self.mixed_min_prefill_tokens > self.mixed_prefill_token_budget:
+            raise ValueError(
+                "--mixed-min-prefill-tokens needs --mixed-prefill-token-budget "
+                "of at least that many tokens: a mixed round never carries more "
+                f"prompt tokens than the budget ({self.mixed_min_prefill_tokens} "
+                f"> {self.mixed_prefill_token_budget})"
+            )
         if self.mixed_prefill_token_budget > self.chunked_prefill_size:
             raise ValueError(
                 "--mixed-prefill-token-budget must not exceed "
@@ -4184,6 +4194,20 @@ class ServerArgs:
             "(Gemma 3 and 4 without speculation); 0 otherwise. An explicit "
             "value implies --enable-mixed-batch and must not exceed "
             "--chunked-prefill-size. Aggregated serving only.",
+        )
+        parser.add_argument(
+            "--mixed-min-prefill-tokens",
+            type=int,
+            default=ServerArgs.mixed_min_prefill_tokens,
+            metavar="N",
+            help="Mixed batches: a round carries the running decodes beside "
+            "its prefill work only when that work is at least N prompt tokens "
+            "(resident chunks' remainders and the prompts' unmatched tokens). "
+            "A smaller prefill round runs alone and the decodes take the next "
+            "round: a small chunk beside the decodes is a host-bound mixed "
+            "forward, a large one is GPU-bound. Needs an explicit "
+            "--mixed-prefill-token-budget of at least N. 0 (the default) mixes "
+            "every round. Aggregated serving only.",
         )
         parser.add_argument(
             "--enable-state-checkpoint-in-forward",

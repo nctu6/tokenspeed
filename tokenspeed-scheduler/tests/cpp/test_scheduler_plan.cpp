@@ -554,6 +554,108 @@ TEST_F(MixedPrefillBudgetSuite, ALongPromptAdvancesEveryRoundBesideTheDecodes) {
         SendForwardDone("long");
     }
 }
+// mixed_min_prefill_tokens: a round carries the decodes beside its prefill work
+// only when that work is at least the threshold; a smaller prefill round runs
+// alone and the decodes take the next round.
+class MixedMinPrefillSuite : public MixedPrefillBudgetSuite {
+protected:
+    static constexpr std::int32_t kMinPrefill = 24;
+    static constexpr std::int32_t kNotInPlan = -1;  // TokensOf for a request the plan does not carry
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg = MixedPrefillBudgetSuite::MakeConfig();
+        cfg.mixed_min_prefill_tokens = kMinPrefill;
+        return cfg;
+    }
+};
+TEST_F(MixedMinPrefillSuite, ASmallPromptRunsAloneAndTheDecodesTakeTheNextRound) {
+    StartDecodes({"d0", "d1", "d2"});
+    Submit(MakeRequestSpec("small", /*num_pages=*/4, /*start=*/1000));
+    const auto first = PlanOnce();
+    EXPECT_GT(TokensOf(first, "small"), 0);
+    EXPECT_LT(TokensOf(first, "small"), kMinPrefill);
+    for (const char* id : {"d0", "d1", "d2"}) {
+        EXPECT_EQ(TokensOf(first, id), kNotInPlan) << id << " waits: the prompt is below the mixing threshold";
+    }
+    SendForwardDone("small", {7});
+    const auto second = PlanOnce();
+    for (const char* id : {"d0", "d1", "d2"}) {
+        EXPECT_EQ(TokensOf(second, id), 1) << id << " runs once the prompt's round is over";
+    }
+}
+TEST_F(MixedMinPrefillSuite, ALargePromptRidesBesideTheDecodes) {
+    StartDecodes({"d0", "d1", "d2"});
+    Submit(MakeRequestSpec("large", /*num_pages=*/100, /*start=*/1000));
+    const auto plan = PlanOnce();
+    EXPECT_GE(TokensOf(plan, "large"), kMinPrefill);
+    EXPECT_LE(TokensOf(plan, "large"), kBudget);
+    for (const char* id : {"d0", "d1", "d2"}) {
+        EXPECT_EQ(TokensOf(plan, id), 1) << id;
+    }
+}
+TEST_F(MixedMinPrefillSuite, SeveralSmallPromptsTogetherReachTheThreshold) {
+    StartDecodes({"d0", "d1", "d2"});
+    for (int i = 0; i < 4; ++i) {
+        Submit(MakeRequestSpec("p" + std::to_string(i), /*num_pages=*/4, /*start=*/1000 + i * 100));
+    }
+    const auto plan = PlanOnce();
+    std::int32_t prompt_tokens = 0;
+    for (int i = 0; i < 4; ++i) {
+        prompt_tokens += TokensOf(plan, "p" + std::to_string(i));
+    }
+    EXPECT_GE(prompt_tokens, kMinPrefill);
+    for (const char* id : {"d0", "d1", "d2"}) {
+        EXPECT_EQ(TokensOf(plan, id), 1) << id;
+    }
+}
+TEST_F(MixedMinPrefillSuite, ALongPromptsSmallTailRunsAlone) {
+    StartDecodes({"d0", "d1", "d2"});
+    // 60 tokens: one mixed chunk of the 48-token budget, then a 12-token tail.
+    Submit(MakeRequestSpec("tail", /*num_pages=*/30, /*start=*/1000));
+    const auto first = PlanOnce();
+    EXPECT_EQ(TokensOf(first, "tail"), kBudget);
+    EXPECT_EQ(TokensOf(first, "d0"), 1);
+    for (const char* id : {"d0", "d1", "d2"}) {
+        SendForwardDone(id, {7});
+    }
+    SendForwardDone("tail");
+    const auto second = PlanOnce();
+    EXPECT_GT(TokensOf(second, "tail"), 0);
+    EXPECT_LT(TokensOf(second, "tail"), kMinPrefill);
+    EXPECT_EQ(TokensOf(second, "d0"), kNotInPlan) << "the 12-token tail is below the threshold";
+}
+TEST(SchedulerConstructionTest, ChecksTheMixedMinPrefillTokens) {
+    const auto config = [](std::int32_t budget, std::int32_t min_prefill) {
+        SchedulerConfig cfg{};
+        cfg.role = Role::kFused;
+        cfg.prefix_granularity = 2;
+        cfg.max_scheduled_tokens = 64;
+        cfg.max_batch_size = 8;
+        cfg.max_resident_requests = cfg.max_batch_size;
+        cfg.device_allocator.total_pages = 32;
+        cfg.disable_l2_cache = true;
+        cfg.cache_groups.push_back(CacheGroupConfig{
+            .group_id = "full_attention",
+            .block_granularity = cfg.prefix_granularity,
+            .total_pages = 32,
+        });
+        SetTestSnapshotPool(cfg);
+        cfg.enable_mixed_prefill_decode = true;
+        cfg.mixed_prefill_token_budget = budget;
+        cfg.mixed_min_prefill_tokens = min_prefill;
+        return WithHostPackingFromDevice(cfg);
+    };
+    EXPECT_NO_THROW(config(48, 0).Validate());
+    EXPECT_NO_THROW(config(48, 48).Validate());
+    // Negative, no explicit budget, or above the budget.
+    for (const auto& cfg : {config(48, -1), config(0, 16), config(48, 49)}) {
+        try {
+            cfg.Validate();
+            ADD_FAILURE() << "mixed_min_prefill_tokens " << cfg.mixed_min_prefill_tokens << " was accepted";
+        } catch (const std::invalid_argument& error) {
+            EXPECT_NE(std::string{error.what()}.find("mixed_min_prefill_tokens"), std::string::npos) << error.what();
+        }
+    }
+}
 // Speculative decoding: every decode of a mixed round carries its whole verify
 // window (decode_input_tokens), and the prompt tokens beside those windows
 // stay within mixed_prefill_token_budget.

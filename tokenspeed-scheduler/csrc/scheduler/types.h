@@ -119,6 +119,15 @@ struct SchedulerConfig {
     // sizes (docs/design/scheduler.md section 3.3). 0 leaves the bound to the
     // decode-count-aware default (TOKENSPEED_MIXED_* knobs).
     std::int32_t mixed_prefill_token_budget{0};
+    // Fused role, mixed mode with an explicit mixed_prefill_token_budget only:
+    // a round carries decodes beside its prefill work only when that work is
+    // at least this many prompt tokens (resident chunks' remainders and the
+    // prompts' unmatched tokens together, counted before the round is built).
+    // A smaller prefill round runs alone, as outside mixed mode, and the
+    // decodes take the next round: a small chunk beside the decodes costs a
+    // host-bound mixed forward, while a large one is GPU-bound and shares the
+    // weight reads (docs/design/scheduler.md section 3.3). 0 mixes every round.
+    std::int32_t mixed_min_prefill_tokens{0};
     // Fused role only: decode rounds owed after a local prefill round
     // (docs/design/scheduler.md §3.3). 0 is off.
     std::int32_t prefill_decode_interval{0};

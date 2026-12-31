@@ -227,6 +227,16 @@ void SchedulerConfig::Validate() const {
             "Scheduler: mixed_prefill_token_budget (--mixed-prefill-token-budget) must not exceed "
             "max_scheduled_tokens (--chunked-prefill-size)");
     }
+    if (mixed_min_prefill_tokens < 0) {
+        throw std::invalid_argument("Scheduler: mixed_min_prefill_tokens (--mixed-min-prefill-tokens) must be >= 0");
+    }
+    if (mixed_min_prefill_tokens != 0 &&
+        (mixed_prefill_token_budget == 0 || mixed_min_prefill_tokens > mixed_prefill_token_budget)) {
+        throw std::invalid_argument(
+            "Scheduler: mixed_min_prefill_tokens (--mixed-min-prefill-tokens) needs an explicit "
+            "mixed_prefill_token_budget (--mixed-prefill-token-budget) of at least that many tokens: a mixed round "
+            "never carries more prompt tokens than the budget");
+    }
     if (HasHostCache() || HasSnapshotPool()) {
         if (host_group_packing.size() != cache_groups.size()) {
             throw std::invalid_argument("Scheduler: Host pools require explicit packing for every cache group");

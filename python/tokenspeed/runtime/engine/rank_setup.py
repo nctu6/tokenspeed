@@ -311,6 +311,7 @@ def scheduler_config_from_args(
         prefill_decode_interval=server_args.prefill_decode_interval,
         prefill_decode_min_interval=server_args.prefill_decode_min_interval,
         mixed_prefill_token_budget=server_args.mixed_prefill_token_budget,
+        mixed_min_prefill_tokens=server_args.mixed_min_prefill_tokens,
         enable_short_prefill_first=server_args.enable_short_prefill_first,
         defer_partial_prefill_after_complete=server_args.defer_partial_prefill_after_complete,
         state_checkpoint_in_forward=server_args.writes_state_checkpoints_in_forward,

@@ -131,6 +131,7 @@ def make_config(
     prefill_decode_interval: int,
     prefill_decode_min_interval: int,
     mixed_prefill_token_budget: int,
+    mixed_min_prefill_tokens: int,
     debug_force_retraction_interval: int = 0,
     enable_kv_cache_events: bool = False,
     decode_input_tokens: int = 1,
@@ -216,6 +217,11 @@ def make_config(
             most prompt tokens a round that also carries decodes may schedule;
             0 keeps the decode-count-aware bound. Fused role with mixed
             batches only.
+        mixed_min_prefill_tokens: ``--mixed-min-prefill-tokens``: a round
+            carries decodes beside its prefill work only when that work is at
+            least this many prompt tokens; a smaller prefill round runs alone.
+            0 mixes every round. Needs an explicit
+            ``mixed_prefill_token_budget`` of at least this many tokens.
         prefix_replay_tokens: Prompt tail recomputed after a prefix hit.
         state_checkpoint_in_forward:
             ``--enable-state-checkpoint-in-forward``: the prefill forward that
@@ -339,6 +345,9 @@ def make_config(
     if mixed_prefill_token_budget:
         # Set only when on, for the same reason.
         cfg.mixed_prefill_token_budget = mixed_prefill_token_budget
+    if mixed_min_prefill_tokens:
+        # Set only when on, for the same reason.
+        cfg.mixed_min_prefill_tokens = mixed_min_prefill_tokens
     if enable_short_prefill_first:
         # Older scheduler wheels retain FIFO and reject an explicit opt-in.
         cfg.enable_short_prefill_first = True

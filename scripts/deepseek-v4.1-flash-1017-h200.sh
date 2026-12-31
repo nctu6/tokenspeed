@@ -111,6 +111,11 @@
 #                        prompt yields that many decode-only rounds instead of
 #                        PREFILL_BACKLOG_DECODE_ROUNDS. Needs
 #                        PREFILL_BACKLOG_DECODE_ROUNDS >= 1.
+#   MIXED_MIN_PREFILL_TOKENS (0 = every round mixes) M > 0 passes
+#                        --mixed-min-prefill-tokens M: a round carries the decodes
+#                        only when its prefill work is at least M prompt tokens;
+#                        a smaller prefill round runs alone. Needs
+#                        MIXED_PREFILL_TOKEN_BUDGET >= M.
 #   MIXED_PREFILL_TOKEN_BUDGET (0 = off) N > 0 passes --enable-mixed-batch
 #                        --mixed-prefill-token-budget N, and with ENABLE_DSPARK=1
 #                        also --dsv41-dspark-mixed-draft-graph: a round with
@@ -223,6 +228,7 @@ DECODE_ATTN_KERNEL="${DECODE_ATTN_KERNEL:-h16}"
 PREFILL_ATTN_KERNEL="${PREFILL_ATTN_KERNEL:-h16}"
 INDEXER_QCP="${INDEXER_QCP:-1}"
 MIXED_PREFILL_TOKEN_BUDGET="${MIXED_PREFILL_TOKEN_BUDGET:-0}"
+MIXED_MIN_PREFILL_TOKENS="${MIXED_MIN_PREFILL_TOKENS:-0}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ENABLE_KVSTORE="${ENABLE_KVSTORE:-0}"
 DTYPE="${DTYPE:-bfloat16}"
@@ -273,6 +279,14 @@ if [[ "$PREFILL_BACKLOG_DECODE_ROUNDS" != "0" && "$PREFILL_GATE" != "1" ]]; then
 fi
 if [[ ! "$MIXED_PREFILL_TOKEN_BUDGET" =~ ^[0-9]+$ ]]; then
     echo "ERROR: MIXED_PREFILL_TOKEN_BUDGET must be a non-negative integer." >&2
+    exit 1
+fi
+if [[ ! "$MIXED_MIN_PREFILL_TOKENS" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: MIXED_MIN_PREFILL_TOKENS must be a non-negative integer." >&2
+    exit 1
+fi
+if [[ "$MIXED_MIN_PREFILL_TOKENS" != "0" && "$MIXED_PREFILL_TOKEN_BUDGET" == "0" ]]; then
+    echo "ERROR: MIXED_MIN_PREFILL_TOKENS needs MIXED_PREFILL_TOKEN_BUDGET > 0." >&2
     exit 1
 fi
 for _flag in PREFILL_BACKLOG_SMALL_BATCH_REQUESTS PREFILL_BACKLOG_SMALL_BATCH_DECODE_ROUNDS; do
@@ -436,6 +450,9 @@ if [[ "$PREFILL_GATE" == "1" ]]; then
 fi
 if [[ "$MIXED_PREFILL_TOKEN_BUDGET" != "0" ]]; then
     cmd+=(--enable-mixed-batch --mixed-prefill-token-budget "$MIXED_PREFILL_TOKEN_BUDGET")
+    if [[ "$MIXED_MIN_PREFILL_TOKENS" != "0" ]]; then
+        cmd+=(--mixed-min-prefill-tokens "$MIXED_MIN_PREFILL_TOKENS")
+    fi
     if [[ "$ENABLE_DSPARK" == "1" ]]; then
         cmd+=(--dsv41-dspark-mixed-draft-graph)
     fi

@@ -182,6 +182,7 @@ def test_make_config_requires_and_maps_the_host_write_policy():
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
         mixed_prefill_token_budget=0,
+        mixed_min_prefill_tokens=0,
     )
     # Keyword-only and required, with or without a Host tier.
     with pytest.raises(TypeError, match="host_write_policy"):
@@ -1348,6 +1349,7 @@ def test_make_config_sets_the_prefill_chunk_yield_only_when_on():
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
         mixed_prefill_token_budget=0,
+        mixed_min_prefill_tokens=0,
     )
     assert make_config(**fields).prefill_chunk_yield_tokens == 0
     assert (

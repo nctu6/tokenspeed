@@ -1723,6 +1723,21 @@ the forward of a mixed round carries `N` plus one token per decode (more
 under speculation), and it replays a prefill graph only if that total fits
 the largest prefill-graph bucket (`--prefill-graph-max-tokens`, 1024 by
 default on SM12x); a larger round runs eager.
+**Mixed minimum prefill** (`mixed_min_prefill_tokens` `M`,
+`--mixed-min-prefill-tokens`; fused role, needs an explicit
+`mixed_prefill_token_budget` of at least `M`; `0` mixes every round). Before
+the decode batch is built, the round counts the prompt tokens its local-prefill
+phases could schedule (`pendingPrefillTokens`: resident chunks' unscheduled
+remainders plus, for each Submitted prompt, the tokens its admission probe
+leaves unmatched, and a hit's replay tail). Below `M` the round takes the
+non-mixed path: the prefill phases run alone and the decodes take the next
+round (or the same round if no prefill scheduled). A mixed forward of a small
+chunk is host-bound (the decode rows run the eager attention break), while a
+large chunk is GPU-bound and shares the weight reads with the decodes. The
+decision is one scheduler-side comparison, so every rank sees the same round.
+The count is an estimate: admission can still schedule fewer tokens (capacity,
+batch size), and a capacity-retraction grant that admits a prompt after the
+decode batch was skipped may still join decodes already built.
 **Phases, non-mixed:** after the restore, the prefill phases run first and
 alone; decodes get the round only when no prefill scheduled. No prefill
 reserve is needed — scheduling order is the capacity priority.
