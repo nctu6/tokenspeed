@@ -464,6 +464,11 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # Last prefill_indices result and the inputs it joined: layers that share a
         # selection and a batch share it.
         self._prefill_indices_memo: tuple | None = None
+        # Global write slots of an extend forward per (group, forward mode):
+        # the compressor plan hands every layer of a group the same position
+        # and request tensors, so the slots (and the replay write floor) are
+        # resolved once per forward. Cleared with the prefill layouts.
+        self._global_write_slots: dict[tuple, tuple] = {}
         self._local_decode_selections: dict[tuple, tuple] = {}
         self._partitioned_index_layers: set[int] = set()
         # Decode-row attention graphs of a MIXED round (capture_mixed_decode_graphs)
@@ -523,6 +528,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prefill_layouts.clear()
         self._prefill_kv_batch = None
         self._prefill_indices_memo = None
+        self._global_write_slots.clear()
         self._prefill_spans = ()
         self._decoder_view = None
         self._prefill_query_shard = None
@@ -671,6 +677,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             self._prefill_layouts.clear()
             self._prefill_kv_batch = None
             self._prefill_indices_memo = None
+        self._global_write_slots.clear()
         meta = self._decode_view(bs, num_tokens)
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
             copy_page_tables,
@@ -861,6 +868,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prefill_layouts.clear()
         self._prefill_kv_batch = None
         self._prefill_indices_memo = None
+        self._global_write_slots.clear()
         self._prepared_selections.clear()
         self._prepared_swa_writes.clear()
         self._index_geometry.clear()
@@ -1652,17 +1660,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             raise ValueError(
                 "global main/index rows must have matching positions and dimensions"
             )
-        slots = self.cache_slots(gid, positions, request_indices, forward_mode)
-        floor = self.query_metadata(forward_mode).global_write_floor
-        if floor is not None:
-            # A replayed row's global rows already sit in the shared pages the
-            # prefix hit claimed: skip every row whose last covered position
-            # lies below the request's write floor (a negative slot is skipped
-            # by the scatter kernels).
-            below = (positions >= 0) & (
-                positions + (ratio - 1) < floor[request_indices.clamp_min(0)]
-            )
-            slots = slots.masked_fill(below, -1)
+        slots = self._global_write_slots_for(
+            gid, ratio, positions, request_indices, forward_mode
+        )
         if main_rope_cache is None:
             dsv41.cache_scatter(
                 main_kv, self.cache_pool.global_kv(owner), slots, self.global_format
@@ -1701,6 +1701,42 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         dsv41.cache_scatter(
             index_k, self.cache_pool.index_k(owner), slots, self.index_format
         )
+
+    def _global_write_slots_for(
+        self, gid, ratio, positions, request_indices, forward_mode
+    ) -> torch.Tensor:
+        """Physical slots the owner's global rows write to, floor-masked.
+
+        An eager extend forward shares these across the layers of a group (they
+        hand over the same position and request tensors); decode writes run
+        inside captured graphs, which must own their slots, so they resolve
+        every call.
+        """
+        memoize = (
+            forward_mode.is_extend() and not torch.cuda.is_current_stream_capturing()
+        )
+        if memoize:
+            held = self._global_write_slots.get((gid, forward_mode))
+            if held is not None and held[0] is positions and held[1] is request_indices:
+                return held[2]
+        slots = self.cache_slots(gid, positions, request_indices, forward_mode)
+        floor = self.query_metadata(forward_mode).global_write_floor
+        if floor is not None:
+            # A replayed row's global rows already sit in the shared pages the
+            # prefix hit claimed: skip every row whose last covered position
+            # lies below the request's write floor (a negative slot is skipped
+            # by the scatter kernels).
+            below = (positions >= 0) & (
+                positions + (ratio - 1) < floor[request_indices.clamp_min(0)]
+            )
+            slots = slots.masked_fill(below, -1)
+        if memoize:
+            self._global_write_slots[(gid, forward_mode)] = (
+                positions,
+                request_indices,
+                slots,
+            )
+        return slots
 
     def _selection_rows(self, record, positions, requests):
         if positions is record.positions and requests is record.request_indices:

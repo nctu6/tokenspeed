@@ -406,7 +406,7 @@ def _bytewise_gather(cache, slots):
 
 
 @pytest.mark.parametrize("width", [1, 3, 17, 80])
-def test_gather_index_fp8_matches_advanced_indexing(width):
+def test_gather_dense_index_fp8_matches_byte_copy(width):
     pages = 40
     # Random bytes, including NaN and denormal scale patterns: the gather is a
     # byte copy, never a float conversion.
@@ -421,7 +421,7 @@ def test_gather_index_fp8_matches_advanced_indexing(width):
     )[:1, ::2]  # fmt: skip
     capacity = width * 64
     slots = _reference_slots(table, capacity, pages)
-    values, scales = impl._gather_index_fp8(cache, slots)
+    values, scales = kernels.gather_dense_index_fp8(cache, table[0], capacity)
     want_values, want_scales = _bytewise_gather(cache, slots)
     assert values.dtype == torch.float8_e4m3fn and scales.dtype == torch.float32
     assert torch.equal(values.view(torch.uint8), want_values.view(torch.uint8))
@@ -454,7 +454,7 @@ def test_fused_glue_kernels_do_not_recompile_per_batch():
         cache = torch.zeros((pages, 2, 64, 132), dtype=torch.uint8, device=DEVICE)
         cache = cache[:, 1] if pad else cache[:, 0]
         table = torch.arange(width * stride, dtype=torch.int32, device=DEVICE)
-        impl._gather_index_fp8(cache, table[::stride].to(torch.int64) % pages * 64)
+        kernels.gather_dense_index_fp8(cache, table[::stride] % pages, width * 64)
         lengths = torch.arange(n + pad, dtype=torch.int32, device=DEVICE)[pad:]
         rows = torch.randint(0, pages, (n, width * stride), device=DEVICE)
         kernels.safe_metadata(rows[:, ::stride], lengths, pages, width * 64, 64)
@@ -468,6 +468,7 @@ def test_fused_glue_kernels_do_not_recompile_per_batch():
     run(1, 1, 1, 1, 0)
     with assert_no_triton_compile(
         kernels._dense_ranges,
+        kernels._gather_dense_index_fp8,
         kernels._safe_metadata,
         kernels._candidate_scores_kernel,
     ):

@@ -761,6 +761,52 @@ def test_write_global_masks_rows_below_the_replay_floor(monkeypatch):
     assert seen["global"].tolist() == [-1]
 
 
+def test_write_global_slots_are_resolved_again_by_the_next_forward(monkeypatch):
+    """The layers of a group share one forward's write slots; a new forward
+    resolves them from its own block tables even for the same row tensors."""
+    from tokenspeed_kernel.ops.attention import dsv41
+
+    backend = _backend("cpu", 2)
+    tables = _tables("cpu")
+    seen = []
+    monkeypatch.setattr(
+        dsv41,
+        "cache_scatter",
+        lambda rows, cache, slots, fmt: seen.append((fmt, slots.clone())),
+    )
+
+    def write(meta):
+        rows = meta.positions.numel()
+        backend.write_global(
+            20,
+            torch.zeros(rows, 512),
+            torch.zeros(rows, 128),
+            meta.positions,
+            meta.request_indices,
+            ForwardMode.EXTEND,
+            main_rope_cache=None,
+        )
+
+    meta = _extend(backend, tables, [8, 3], [0, 0], [0, 0], [8, 3])
+    expected = backend.cache_slots(
+        R1, meta.positions, meta.request_indices, ForwardMode.EXTEND
+    )
+    write(meta)
+    write(meta)
+    assert [fmt for fmt, _ in seen] == ["global", "index"] * 2
+    assert all(torch.equal(slots, expected) for _, slots in seen)
+    moved = {gid: table.clone() for gid, table in tables.items()}
+    moved[R1][:, :4] += 3
+    _extend(backend, moved, [8, 3], [0, 0], [0, 0], [8, 3])
+    seen.clear()
+    write(meta)
+    shifted = backend.cache_slots(
+        R1, meta.positions, meta.request_indices, ForwardMode.EXTEND
+    )
+    assert not torch.equal(shifted, expected)
+    assert all(torch.equal(slots, shifted) for _, slots in seen)
+
+
 def test_decoder_view_is_the_identity_for_decode_and_complete_short_chunks():
     backend = _backend("cpu", 2)
     tables = _tables("cpu")

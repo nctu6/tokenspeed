@@ -619,11 +619,23 @@ def scrub_padding_tail(num_real_tokens: int, *tensors: BreakOutput) -> None:
     launch thread); a no-op on unpadded forwards, and ``None`` tensors are
     skipped.
     """
+    tails = []
+    _collect_padding_tails(num_real_tokens, tensors, tails)
+    if len(tails) == 1:
+        tails[0].zero_()
+    elif tails:
+        # One multi-tensor launch for a tuple break output's leaves.
+        torch._foreach_zero_(tails)
+
+
+def _collect_padding_tails(
+    num_real_tokens: int, tensors: tuple[BreakOutput, ...], tails: list[torch.Tensor]
+) -> None:
     for t in tensors:
         if type(t) is tuple:
-            scrub_padding_tail(num_real_tokens, *t)
+            _collect_padding_tails(num_real_tokens, t, tails)
         elif t is not None and t.ndim > 0 and num_real_tokens < t.shape[0]:
-            t[num_real_tokens:].zero_()
+            tails.append(t[num_real_tokens:])
 
 
 def slice_to_real_tokens(num_real_tokens: int, *tensors: torch.Tensor | None):
@@ -717,5 +729,18 @@ def _land_tuple(dst: tuple[BreakOutput, ...], result: BreakOutput) -> None:
         )
         for destination, source in pairs
     ]
+    targets, copies = [], []
     for (destination, _), source in zip(pairs, sources, strict=True):
-        _land_in(destination, source)
+        if source is destination:
+            continue
+        targets.append(
+            destination
+            if source.shape == destination.shape
+            else destination.narrow(0, 0, source.shape[0])
+        )
+        copies.append(source)
+    if len(copies) == 1:
+        targets[0].copy_(copies[0])
+    elif copies:
+        # One multi-tensor launch for all leaves.
+        torch._foreach_copy_(targets, copies)

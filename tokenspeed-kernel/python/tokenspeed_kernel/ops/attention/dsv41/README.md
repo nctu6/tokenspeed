@@ -106,6 +106,12 @@ the raw rows with `masked_candidate_scores`, which applies the cleaner's mask
 (past `visible`, past capacity, invalid page) during the gather and is
 bit-identical to `candidate_scores(clean_logits(...))`. After a 128K cached
 prefix this removes about 4 ms per 8K-token chunk (61 copies of 75 us).
+The dense pass reads the request's history keys through its page-table row with
+one launch (`gather_dense_index_fp8`: E4M3 bytes and FP32 scales in logical
+order, zeros for a page id outside the cache) and takes the clamped lengths
+and starts the scorer needs from one `dense_ranges` launch. Together they cut a
+512-row call over an 8K-row history from 890 to 452 us of host time (the
+previous form computed slots and gathered with about 30 torch ops).
 
 # DeepSeek V4.1 16-head sparse decode (SM90)
 `dsv41_selected_attention_h16` (`deep_gemm_h16.py`, `dsv41.selected_attention_h16`)

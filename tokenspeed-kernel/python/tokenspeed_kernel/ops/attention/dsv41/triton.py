@@ -3258,40 +3258,105 @@ def mask_invalid_table_pages(values, lengths, table, pages, page_size):
     return values
 
 
+@triton.jit(do_not_specialize=["CAP", "NP", "T0", "C0", "K0", "S0"])
+def _gather_dense_index_fp8(
+    CACHE, TABLE, K, S, CAP, NP, T0, C0, K0, S0, ROWS: tl.constexpr
+):
+    # Program p copies logical index rows [p * ROWS, p * ROWS + ROWS) of one
+    # request's history: E4M3 bytes planar at the page start, FP32 scales after
+    # them. A row whose page id is outside [0, NP) reads nothing and yields zeros.
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    inside = rows < CAP
+    page = tl.load(TABLE + (rows // 64) * T0, inside, other=-1).to(tl.int64)
+    live = inside & (page >= 0) & (page < NP)
+    base = CACHE + page * C0 + (rows % 64) * 128
+    d = tl.arange(0, 128)
+    values = tl.load(base[:, None] + d[None, :], live[:, None], other=0)
+    tl.store(K + rows[:, None] * K0 + d[None, :], values, inside[:, None])
+    scale_base = CACHE + page * C0 + 64 * 128 + (rows % 64) * 4
+    word = tl.zeros((ROWS,), dtype=tl.int32)
+    for byte in tl.static_range(4):
+        word |= tl.load(scale_base + byte, live, other=0).to(tl.int32) << (8 * byte)
+    tl.store(S + rows * S0, word.to(tl.float32, bitcast=True), inside)
+
+
+def gather_dense_index_fp8(cache, table, capacity):
+    """Gather one request's FP8 index history in logical order.
+
+    Args:
+        cache: uint8 [pages, 64, 132] ``index_v4`` field (strided pages).
+        table: integer [>= ceil(capacity / 64)] page ids of the history; an id
+            outside [0, pages) is a hole.
+        capacity: History rows to gather (a multiple of 64).
+
+    Returns:
+        (E4M3 [capacity, 128], FP32 [capacity]) -- zeros for hole rows.
+    """
+    if cache.dtype != torch.uint8 or cache.ndim != 3 or cache.shape[1:] != (64, 132):
+        raise ValueError("index_v4 cache must be uint8 [pages, 64, 132]")
+    if cache.stride(1) != 132 or cache.stride(2) != 1:
+        raise ValueError("index_v4 pages must hold contiguous rows")
+    if table.ndim != 1 or table.numel() * 64 < capacity:
+        raise ValueError("page table does not cover the requested history")
+    keys = torch.empty((capacity, 128), dtype=torch.float8_e4m3fn, device=cache.device)
+    scales = torch.empty(capacity, dtype=torch.float32, device=cache.device)
+    if capacity:
+        _gather_dense_index_fp8[(triton.cdiv(capacity, 16),)](
+            cache,
+            table,
+            keys.view(torch.uint8),
+            scales,
+            capacity,
+            cache.shape[0],
+            table.stride(0),
+            cache.stride(0),
+            keys.stride(0),
+            scales.stride(0),
+            16,
+            num_warps=4,
+        )
+    return keys, scales
+
+
 @triton.jit(
     do_not_specialize=["L0", "O0", "N", "CAP"],
 )
-def _dense_ranges(L, OFFSET, START, END, L0, O0, N, CAP, B: tl.constexpr):
+def _dense_ranges(
+    L, OFFSET, START, END, L0, O0, N, CAP, B: tl.constexpr, HAS_OFFSET: tl.constexpr
+):
     row = tl.program_id(0) * B + tl.arange(0, B)
     length = tl.load(L + row * L0, row < N, other=0)
-    origin = tl.load(OFFSET + row * O0, row < N, other=0)
-    begin = tl.maximum(origin, 0).to(tl.int32)
+    if HAS_OFFSET:
+        origin = tl.load(OFFSET + row * O0, row < N, other=0)
+        begin = tl.maximum(origin, 0).to(tl.int32)
+    else:
+        begin = tl.zeros((B,), dtype=tl.int32)
     span = tl.minimum(tl.maximum(length, 0), CAP).to(tl.int32)
     tl.store(START + row, begin, row < N)
     tl.store(END + row, begin + span, row < N)
 
 
 def dense_ranges(lengths, capacity, offsets=None):
-    """Exclusive [start, end) into packed keys; offsets default to 0 (one history)."""
+    """Exclusive [start, end) into packed keys; offsets default to 0 (one history).
+
+    Without offsets ``ends`` is ``lengths`` clamped to [0, capacity] as int32.
+    """
     starts = torch.empty(lengths.shape, dtype=torch.int32, device=lengths.device)
     ends = torch.empty_like(starts)
     if lengths.numel():
-        packed = offsets
-        packed_stride = 0
-        if packed is None:
-            packed = torch.zeros(1, dtype=torch.int32, device=lengths.device)
-        else:
-            packed_stride = packed.stride(0)
+        # Without offsets the pointer is never read: pass any tensor.
+        packed = lengths if offsets is None else offsets
         _dense_ranges[(triton.cdiv(lengths.numel(), 256),)](
             lengths,
             packed,
             starts,
             ends,
             lengths.stride(0),
-            packed_stride,
+            packed.stride(0) if offsets is not None else 0,
             lengths.numel(),
             capacity,
             256,
+            offsets is not None,
             num_warps=4,
         )
     return starts, ends

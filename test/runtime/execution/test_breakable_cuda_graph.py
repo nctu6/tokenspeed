@@ -412,6 +412,23 @@ class TestBreakableCudaGraph:
         scrub_padding_tail(4, t3)
         assert bool((t3 == 1).all())
 
+    def test_tuple_handoff_lands_and_scrubs_leaves_of_different_dtypes(self):
+        # A tuple break output lands its leading rows in every leaf and zeros
+        # every leaf's padded tail, whatever each leaf's dtype and width.
+        dst = (
+            torch.full((6, 3), 9.0, device=self.dev, dtype=torch.float32),
+            (torch.full((6,), 7, device=self.dev, dtype=torch.int32), None),
+        )
+        result = (
+            torch.arange(12, device=self.dev, dtype=torch.float32).view(4, 3),
+            (torch.arange(4, device=self.dev, dtype=torch.int32) + 1, None),
+        )
+        break_here(lambda: result, dst)
+        scrub_padding_tail(4, dst)
+        assert torch.equal(dst[0][:4], result[0]) and bool((dst[0][4:] == 0).all())
+        assert torch.equal(dst[1][0][:4], result[1][0])
+        assert bool((dst[1][0][4:] == 0).all())
+
     def test_slice_to_real_tokens(self):
         """Leading [:num_real] per tensor in order; None and unpadded pass through."""
         a = torch.arange(6, device=self.dev)

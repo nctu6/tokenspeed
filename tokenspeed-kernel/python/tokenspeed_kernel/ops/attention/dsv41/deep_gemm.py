@@ -64,6 +64,7 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     clean_logits_for_selection,
     dense_ranges,
     finish_write_selection,
+    gather_dense_index_fp8,
     mask_invalid_pages,
     mask_invalid_table_pages,
     masked_candidate_scores,
@@ -849,18 +850,6 @@ def _index_planes(cache):
     )
 
 
-def _gather_index_fp8(cache, slots):
-    """Read the selected physical slots as (E4M3 values, FP32 scales)."""
-    values, scales = _index_planes(cache)
-    live = (slots >= 0) & (slots < cache.shape[0] * 64)
-    safe = slots.clamp_min(0)
-    pages, rows = safe // 64, safe % 64
-    gathered = values[pages, rows]
-    gathered = torch.where(live[:, None], gathered, torch.zeros_like(gathered))
-    row_scales = torch.where(live, scales[pages, rows], torch.zeros_like(live).float())
-    return gathered.view(torch.float8_e4m3fn).contiguous(), row_scales.contiguous()
-
-
 def _selectable_in_place(logits):
     """DeepSelect can read these FP32 rows directly (its stride/base contract)."""
     alignment = row_select.SCORE_ALIGNMENT
@@ -889,8 +878,12 @@ def _hopper_dense_scores(
     clean,
     in_place=False,
     candidates=None,
+    ranges=None,
 ):
     """FP32 logits of one request's history, cleaned for their consumer.
+
+    ``ranges`` is the ``dense_ranges(lengths, capacity)`` pair when the caller
+    already has it (``lengths`` are then its clamped ends).
 
     ``in_place`` masks invalid pages in the DeepGEMM rows instead of copying
     them, for a consumer that reads only [0, end) of each row. ``candidates``
@@ -898,7 +891,7 @@ def _hopper_dense_scores(
     as ``clean_logits`` would mask them, and returns that compact
     [rows, blocks * 8] score matrix: no cleaned copy is written either way.
     """
-    starts, ends = dense_ranges(lengths, capacity)
+    starts, ends = dense_ranges(lengths, capacity) if ranges is None else ranges
     logits = _hopper_api(queries[0]).fp8_fp4_mqa_logits(
         q=(queries[0], None),
         kv=keys,
@@ -1414,12 +1407,8 @@ def hopper_index_topk(
     queries, folded = quantize_index_queries(index_q, weights)
     keys = None
     if dense:
-        logical = torch.arange(capacity, dtype=torch.int64, device=index_q.device)
-        pages = page_table[0, logical // 64]
-        slots = (pages.to(torch.int64) * 64 + logical % 64).masked_fill(
-            (pages < 0) | (pages >= index_cache.shape[0]), -1
-        )
-        keys = _gather_index_fp8(index_cache, slots)
+        # One launch reads the request's history through its page-table row.
+        keys = gather_dense_index_fp8(index_cache, page_table[0], capacity)
     # A Reindex pass reads only its candidate pool, so scoring the whole
     # history and discarding the rest is pure waste. DeepGEMM has no sm90
     # sparse kernel, so the pool is scored by the CuTe DSL one. A pass that
@@ -1442,7 +1431,14 @@ def hopper_index_topk(
     )
     for begin in range(0, n, tile):
         end = min(begin + tile, n)
-        visible = visible_lens[begin:end].clamp(0, capacity).to(torch.int32)
+        if dense:
+            # One launch gives the clamped lengths and the (all-zero) starts
+            # the dense scorer takes; the clamped lengths are its ends.
+            ranges = dense_ranges(visible_lens[begin:end], capacity)
+            visible = ranges[1]
+        else:
+            ranges = None
+            visible = visible_lens[begin:end].clamp(0, capacity).to(torch.int32)
         packed = (queries[begin:end],)
         if sparse:
             _native_select(
@@ -1488,6 +1484,7 @@ def hopper_index_topk(
                     capacity,
                     clean=True,
                     candidates=candidate_blocks[begin:end],
+                    ranges=ranges,
                 ),
             )
             continue
@@ -1504,6 +1501,7 @@ def hopper_index_topk(
                 # Only the plain row selector consumes these logits, and it
                 # stops at each row's end: no cleaned copy is needed.
                 in_place=candidate_blocks is None and not candidate_topk,
+                ranges=ranges,
             )
         else:
             logits = _hopper_paged_scores(
