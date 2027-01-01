@@ -135,6 +135,13 @@
 #                        DECODE attention in each attention break, which cuts
 #                        the mixed forward's host launch time. Needs
 #                        MIXED_PREFILL_TOKEN_BUDGET > 0.
+#   MIXED_BACKLOG_DECODE_ROUNDS (unset = off) N >= 0 passes
+#                        --prefill-backlog-mixed-decode-rounds N: with mixed rounds,
+#                        the decode-only rounds that follow a prefill round of a
+#                        draining long prompt, replacing PREFILL_BACKLOG_DECODE_ROUNDS
+#                        and the small-batch rounds (0 = none: a mixed round already
+#                        steps every decode). Needs MIXED_PREFILL_TOKEN_BUDGET > 0
+#                        and PREFILL_BACKLOG_DECODE_ROUNDS >= 1.
 #   DECODE_ATTN_KERNEL   (h16) h16 runs DeepGEMM's SM90 16-head sparse decode
 #                        kernel on the unpadded 16 local heads of each TP rank
 #                        (FlashMLA pads them to 64 and does 4x the MMA work; at
@@ -236,6 +243,7 @@ INDEXER_QCP="${INDEXER_QCP:-1}"
 MIXED_PREFILL_TOKEN_BUDGET="${MIXED_PREFILL_TOKEN_BUDGET:-0}"
 MIXED_MIN_PREFILL_TOKENS="${MIXED_MIN_PREFILL_TOKENS:-0}"
 MIXED_DECODE_GRAPH="${MIXED_DECODE_GRAPH:-0}"
+MIXED_BACKLOG_DECODE_ROUNDS="${MIXED_BACKLOG_DECODE_ROUNDS:-}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ENABLE_KVSTORE="${ENABLE_KVSTORE:-0}"
 DTYPE="${DTYPE:-bfloat16}"
@@ -291,6 +299,16 @@ fi
 if [[ ! "$MIXED_MIN_PREFILL_TOKENS" =~ ^[0-9]+$ ]]; then
     echo "ERROR: MIXED_MIN_PREFILL_TOKENS must be a non-negative integer." >&2
     exit 1
+fi
+if [[ -n "$MIXED_BACKLOG_DECODE_ROUNDS" ]]; then
+    if [[ ! "$MIXED_BACKLOG_DECODE_ROUNDS" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: MIXED_BACKLOG_DECODE_ROUNDS must be a non-negative integer." >&2
+        exit 1
+    fi
+    if [[ "$MIXED_PREFILL_TOKEN_BUDGET" == "0" || "$PREFILL_BACKLOG_DECODE_ROUNDS" == "0" ]]; then
+        echo "ERROR: MIXED_BACKLOG_DECODE_ROUNDS needs MIXED_PREFILL_TOKEN_BUDGET > 0 and PREFILL_BACKLOG_DECODE_ROUNDS >= 1." >&2
+        exit 1
+    fi
 fi
 if [[ "$MIXED_DECODE_GRAPH" != "0" && "$MIXED_DECODE_GRAPH" != "1" ]]; then
     echo "ERROR: MIXED_DECODE_GRAPH must be 0 or 1." >&2
@@ -473,6 +491,9 @@ if [[ "$MIXED_PREFILL_TOKEN_BUDGET" != "0" ]]; then
     fi
     if [[ "$MIXED_DECODE_GRAPH" == "1" ]]; then
         cmd+=(--dsv41-mixed-decode-graph)
+    fi
+    if [[ -n "$MIXED_BACKLOG_DECODE_ROUNDS" ]]; then
+        cmd+=(--prefill-backlog-mixed-decode-rounds "$MIXED_BACKLOG_DECODE_ROUNDS")
     fi
 fi
 if [[ -n "$GPU_MEMORY_UTILIZATION" ]]; then

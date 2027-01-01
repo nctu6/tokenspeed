@@ -551,7 +551,8 @@ class HostConfig:
             is planned every round (or None), the decode-only rounds that
             follow a prefill round of a draining backlog (or None) and the
             small-batch request count and decode rounds that replace them
-            below that count (or None); None plans prefill every round
+            below that count (or None) and the mixed-batch decode rounds that
+            replace both (or None); None plans prefill every round
             (``ServerArgs.prefill_delay``).
     """
 
@@ -624,6 +625,7 @@ class HostConfig:
             int,
             int,
             bool,
+            int | None,
             int | None,
             int | None,
             int | None,

@@ -80,6 +80,14 @@ prompt, and each of them feels every chunk in its inter-token tail, so a longer
 decode run between chunks (`S > K`) buys tail latency for the few; a large batch
 loses more to a slow-draining prompt and keeps the short `K`. The two flags
 are set together and need `--prefill-backlog-decode-rounds`.
+`--prefill-backlog-mixed-decode-rounds M` replaces `K` and `S` when the
+scheduler mixes decodes into prefill rounds (`--enable-mixed-batch`). The
+decode-only rounds exist because a prefill-only round gives the decoding
+requests no step; a mixed round steps every decode beside its chunk, so the
+rounds after it only delay the draining prompt and the prompts queued behind
+it (each decode-only round is an extra 18-25 ms before the next chunk). `M = 0`
+runs the chunks of a draining prompt back to back, each with its decode rows.
+It needs `--prefill-backlog-decode-rounds` and is off by default.
 `--prefill-gate-min-decode-requests N` adds a second bypass: while every
 rank decodes fewer than `N` requests (`PrefillGateProbe::decode_requests`: first
 decodes and decoding requests, gathered with the other probe fields), the gate

@@ -267,7 +267,7 @@ def test_server_args_refuse_a_prefill_decode_interval_it_cannot_honor(flags, err
         (["--prefill-decode-interval", "64"], None, 64),
         (
             ["--prefill-attempt-interval", "4", "--prefill-any-attempt-interval", "64"],
-            (4, 64, False, None, None, None, None, None),
+            (4, 64, False, None, None, None, None, None, None),
             0,
         ),
         (
@@ -278,7 +278,7 @@ def test_server_args_refuse_a_prefill_decode_interval_it_cannot_honor(flags, err
                 "64",
                 "--prefill-single-round",
             ],
-            (4, 64, True, None, None, None, None, None),
+            (4, 64, True, None, None, None, None, None, None),
             0,
         ),
         (
@@ -291,7 +291,7 @@ def test_server_args_refuse_a_prefill_decode_interval_it_cannot_honor(flags, err
                 "--prefill-open-backlog-tokens",
                 "8192",
             ],
-            (3, 6, True, 8192, None, None, None, None),
+            (3, 6, True, 8192, None, None, None, None, None),
             0,
         ),
         (
@@ -306,7 +306,7 @@ def test_server_args_refuse_a_prefill_decode_interval_it_cannot_honor(flags, err
                 "--prefill-gate-min-decode-requests",
                 "32",
             ],
-            (2, 4, True, 4096, 32, None, None, None),
+            (2, 4, True, 4096, 32, None, None, None, None),
             0,
         ),
         (
@@ -323,7 +323,7 @@ def test_server_args_refuse_a_prefill_decode_interval_it_cannot_honor(flags, err
                 "--prefill-backlog-decode-rounds",
                 "3",
             ],
-            (2, 4, True, 4096, 32, 3, None, None),
+            (2, 4, True, 4096, 32, 3, None, None, None),
             0,
         ),
         (
@@ -342,7 +342,24 @@ def test_server_args_refuse_a_prefill_decode_interval_it_cannot_honor(flags, err
                 "--prefill-backlog-small-batch-decode-rounds",
                 "3",
             ],
-            (2, 4, True, 4096, None, 2, 24, 3),
+            (2, 4, True, 4096, None, 2, 24, 3, None),
+            0,
+        ),
+        (
+            [
+                "--prefill-attempt-interval",
+                "2",
+                "--prefill-any-attempt-interval",
+                "4",
+                "--prefill-open-backlog-tokens",
+                "4096",
+                "--prefill-backlog-decode-rounds",
+                "2",
+                "--enable-mixed-batch",
+                "--prefill-backlog-mixed-decode-rounds",
+                "0",
+            ],
+            (2, 4, False, 4096, None, 2, None, None, 0),
             0,
         ),
     ],
@@ -538,6 +555,53 @@ _SMALL_BATCH_GATE = [
     ],
 )
 def test_prefill_backlog_small_batch_rounds_are_validated(flags, message):
+    with pytest.raises(ValueError, match=message):
+        prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
+
+
+@pytest.mark.parametrize(
+    "flags,message",
+    [
+        (
+            [
+                *_SMALL_BATCH_GATE,
+                "--prefill-backlog-decode-rounds",
+                "2",
+                "--enable-mixed-batch",
+                "--prefill-backlog-mixed-decode-rounds",
+                "-1",
+            ],
+            "--prefill-backlog-mixed-decode-rounds must be >= 0",
+        ),
+        (
+            [
+                *_SMALL_BATCH_GATE,
+                "--enable-mixed-batch",
+                "--prefill-backlog-mixed-decode-rounds",
+                "1",
+            ],
+            "--prefill-backlog-mixed-decode-rounds requires "
+            "--prefill-backlog-decode-rounds",
+        ),
+        (
+            [
+                *_SMALL_BATCH_GATE,
+                "--prefill-backlog-decode-rounds",
+                "2",
+                "--disable-mixed-batch",
+                "--prefill-backlog-mixed-decode-rounds",
+                "1",
+            ],
+            "--prefill-backlog-mixed-decode-rounds requires --enable-mixed-batch",
+        ),
+        (
+            ["--enable-mixed-batch", "--prefill-backlog-mixed-decode-rounds", "1"],
+            "--prefill-backlog-mixed-decode-rounds requires "
+            "--prefill-attempt-interval",
+        ),
+    ],
+)
+def test_prefill_backlog_mixed_decode_rounds_are_validated(flags, message):
     with pytest.raises(ValueError, match=message):
         prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
 

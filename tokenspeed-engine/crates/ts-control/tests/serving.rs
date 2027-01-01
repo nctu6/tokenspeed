@@ -2324,6 +2324,7 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
                         backlog_decode_rounds: None,
                         small_batch_requests: None,
                         small_batch_decode_rounds: None,
+                        mixed_decode_rounds: None,
                     }),
                     ..Setup::default()
                 },
@@ -2362,6 +2363,7 @@ async fn a_small_decode_batch_does_not_wait_for_a_prefill_window() {
                     backlog_decode_rounds: None,
                     small_batch_requests: None,
                     small_batch_decode_rounds: None,
+                    mixed_decode_rounds: None,
                 }),
                 ..Setup::default()
             },
@@ -2409,6 +2411,7 @@ async fn a_long_prompt_yields_decode_rounds_between_its_chunks_when_asked() {
                     backlog_decode_rounds,
                     small_batch_requests: None,
                     small_batch_decode_rounds: None,
+                    mixed_decode_rounds: None,
                 }),
                 ..Setup::default()
             },

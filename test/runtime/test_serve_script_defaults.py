@@ -631,6 +631,17 @@ def test_h200_script_mixed_prefill_budget_is_opt_in(tmp_path):
     out = _v41_flash_h200_run(tmp_path, MIXED_MIN_PREFILL_TOKENS="4096")
     assert out.returncode != 0
     assert "MIXED_MIN_PREFILL_TOKENS needs MIXED_PREFILL_TOKEN_BUDGET" in out.stderr
+    assert "--prefill-backlog-mixed-decode-rounds" not in argv
+    out = _v41_flash_h200_run(
+        tmp_path, MIXED_PREFILL_TOKEN_BUDGET="8192", MIXED_BACKLOG_DECODE_ROUNDS="0"
+    )
+    assert out.returncode == 0, out.stderr
+    assert (
+        _flag(out.stdout.splitlines(), "--prefill-backlog-mixed-decode-rounds") == "0"
+    )
+    out = _v41_flash_h200_run(tmp_path, MIXED_BACKLOG_DECODE_ROUNDS="1")
+    assert out.returncode != 0
+    assert "MIXED_BACKLOG_DECODE_ROUNDS needs MIXED_PREFILL_TOKEN_BUDGET" in out.stderr
 
 
 def test_h200_script_respects_overrides_and_extra_args(tmp_path):

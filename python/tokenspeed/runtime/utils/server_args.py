@@ -583,6 +583,10 @@ class ServerArgs:
     prefill_backlog_decode_rounds: int | None = None
     prefill_backlog_small_batch_requests: int | None = None
     prefill_backlog_small_batch_decode_rounds: int | None = None
+    # With mixed batches, the decode-only rounds that follow a prefill round of
+    # a draining backlog, replacing prefill_backlog_decode_rounds and the
+    # small-batch rounds (0 = none). Requires prefill_backlog_decode_rounds.
+    prefill_backlog_mixed_decode_rounds: int | None = None
     # Opt-in: the prefill forward that spans a long prompt's last prefix-page
     # boundary before its replay tail (normally the final token) also writes
     # the recurrent state there, where hybrid models publish a checkpoint;
@@ -3674,6 +3678,7 @@ class ServerArgs:
             backlog_decode,
             small_requests,
             small_rounds,
+            mixed_rounds,
         ) = intervals
         if attempt < 1:
             raise ValueError(f"--prefill-attempt-interval must be >= 1, got {attempt}")
@@ -3719,6 +3724,22 @@ class ServerArgs:
                 "--prefill-backlog-small-batch-requests requires "
                 "--prefill-backlog-decode-rounds"
             )
+        if mixed_rounds is not None:
+            if mixed_rounds < 0:
+                raise ValueError(
+                    "--prefill-backlog-mixed-decode-rounds must be >= 0, "
+                    f"got {mixed_rounds}"
+                )
+            if backlog_decode is None:
+                raise ValueError(
+                    "--prefill-backlog-mixed-decode-rounds requires "
+                    "--prefill-backlog-decode-rounds"
+                )
+            if not self.enable_mixed_batch:
+                raise ValueError(
+                    "--prefill-backlog-mixed-decode-rounds requires "
+                    "--enable-mixed-batch"
+                )
         if self.disaggregation_mode != "null":
             raise ValueError(
                 "the prefill delay gate applies to a fused engine "
@@ -3749,12 +3770,13 @@ class ServerArgs:
             int | None,
             int | None,
             int | None,
+            int | None,
         ]
         | None
     ):
         """The gate's (attempt, any, single_round, open_backlog_tokens,
         min_decode_requests, backlog_decode_rounds, small_batch_requests,
-        small_batch_decode_rounds) settings, or None; reject an incompletely
+        small_batch_decode_rounds, mixed_decode_rounds) settings, or None; reject an incompletely
         configured gate."""
         attempt = self.prefill_attempt_interval
         any_attempt = self.prefill_any_attempt_interval
@@ -3788,6 +3810,10 @@ class ServerArgs:
                     "--prefill-backlog-small-batch-decode-rounds",
                     self.prefill_backlog_small_batch_decode_rounds,
                 ),
+                (
+                    "--prefill-backlog-mixed-decode-rounds",
+                    self.prefill_backlog_mixed_decode_rounds,
+                ),
             ):
                 if value is not None:
                     raise ValueError(
@@ -3809,6 +3835,7 @@ class ServerArgs:
             self.prefill_backlog_decode_rounds,
             self.prefill_backlog_small_batch_requests,
             self.prefill_backlog_small_batch_decode_rounds,
+            self.prefill_backlog_mixed_decode_rounds,
         )
 
     @staticmethod
@@ -4549,6 +4576,17 @@ class ServerArgs:
             "round of a draining backlog while every rank decodes fewer than "
             "--prefill-backlog-small-batch-requests requests. Requires "
             "--prefill-backlog-small-batch-requests.",
+        )
+        parser.add_argument(
+            "--prefill-backlog-mixed-decode-rounds",
+            metavar="ROUNDS",
+            type=int,
+            default=ServerArgs.prefill_backlog_mixed_decode_rounds,
+            help="Prefill delay: with --enable-mixed-batch, the decode-only "
+            "rounds that follow a prefill round of a draining backlog, "
+            "replacing --prefill-backlog-decode-rounds and the small-batch "
+            "rounds (0 = none): a mixed round already steps every decode. "
+            "Requires --prefill-backlog-decode-rounds.",
         )
         # Other runtime options
         parser.add_argument(

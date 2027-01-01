@@ -534,6 +534,14 @@ pub struct PrefillDelay {
     /// `--prefill-backlog-small-batch-decode-rounds`: the decode-only rounds
     /// that replace `backlog_decode_rounds` below `small_batch_requests`.
     pub small_batch_decode_rounds: Option<u64>,
+    /// `--prefill-backlog-mixed-decode-rounds`: the decode-only rounds that
+    /// follow a prefill round of a draining backlog when the scheduler mixes
+    /// decodes into prefill rounds (`--enable-mixed-batch`). It replaces both
+    /// `backlog_decode_rounds` and `small_batch_decode_rounds`: a mixed round
+    /// already steps every decode, so the decode-only rounds that protect
+    /// decoding requests from a chunk are only added time for the draining
+    /// prompt and for the prompts queued behind it. `Some(0)` yields none.
+    pub mixed_decode_rounds: Option<u64>,
 }
 
 impl PrefillDelay {
@@ -565,8 +573,12 @@ impl PrefillDelay {
     /// The decode-only rounds that follow a prefill round of a draining
     /// backlog: `small_batch_decode_rounds` while every rank decodes fewer
     /// than `small_batch_requests` requests (a negative, never published,
-    /// count is not small), else `backlog_decode_rounds`.
+    /// count is not small), else `backlog_decode_rounds`; `mixed_decode_rounds`
+    /// replaces both when set.
     fn backlog_decode_rounds_for(&self, decode_requests: &[i64]) -> Option<u64> {
+        if self.mixed_decode_rounds.is_some() {
+            return self.mixed_decode_rounds;
+        }
         let small_batch = self
             .small_batch_requests
             .zip(self.small_batch_decode_rounds)
@@ -3113,6 +3125,7 @@ mod tests {
             backlog_decode_rounds: None,
             small_batch_requests: None,
             small_batch_decode_rounds: None,
+            mixed_decode_rounds: None,
         };
         let all_points = |single_round, decoding| -> Vec<u64> {
             (0..7)
@@ -3143,6 +3156,7 @@ mod tests {
             backlog_decode_rounds: None,
             small_batch_requests: None,
             small_batch_decode_rounds: None,
+            mixed_decode_rounds: None,
         };
         // Without a threshold no backlog opens it.
         assert!(!delay(None).backlog_opens(&[1 << 40]));
@@ -3165,6 +3179,7 @@ mod tests {
             backlog_decode_rounds: None,
             small_batch_requests: None,
             small_batch_decode_rounds: None,
+            mixed_decode_rounds: None,
         };
         // Without a floor the decode batch size never opens the gate.
         assert!(!delay(None).decode_batch_is_small(&[0]));
@@ -3187,6 +3202,7 @@ mod tests {
             backlog_decode_rounds,
             small_batch_requests: None,
             small_batch_decode_rounds: None,
+            mixed_decode_rounds: None,
         };
         let resident = [0, 4096];
         // Off: the backlog drains in consecutive prefill rounds.
@@ -3206,6 +3222,36 @@ mod tests {
         assert!(!delay(Some(3)).backlog_yields_to_decode(0, true, &[8], &[]));
     }
     #[test]
+    fn mixed_decode_rounds_replace_the_general_and_small_batch_rounds() {
+        let delay = |mixed_decode_rounds| PrefillDelay {
+            attempt_interval: 2,
+            any_interval: 4,
+            single_round: true,
+            open_backlog_tokens: Some(4096),
+            min_decode_requests: None,
+            backlog_decode_rounds: Some(2),
+            small_batch_requests: Some(24),
+            small_batch_decode_rounds: Some(3),
+            mixed_decode_rounds,
+        };
+        let resident = [0, 4096];
+        let yields = |delay: PrefillDelay, decode_requests: &[i64]| -> Vec<bool> {
+            (0..5)
+                .map(|rounds| {
+                    delay.backlog_yields_to_decode(rounds, true, decode_requests, &resident)
+                })
+                .collect()
+        };
+        // Unset: the small-batch three below the floor, the general two above.
+        assert_eq!(yields(delay(None), &[8]), [true, true, true, false, false]);
+        assert_eq!(yields(delay(None), &[30]), [true, true, false, false, false]);
+        // Set: one decode round on either side of the floor.
+        assert_eq!(yields(delay(Some(1)), &[8]), [true, false, false, false, false]);
+        assert_eq!(yields(delay(Some(1)), &[30]), [true, false, false, false, false]);
+        // Zero: the draining prompt's chunks run back to back.
+        assert_eq!(yields(delay(Some(0)), &[8]), [false; 5]);
+    }
+    #[test]
     fn a_small_decode_batch_gets_its_own_number_of_decode_rounds_behind_a_draining_prompt() {
         let delay = |small_batch_requests, small_batch_decode_rounds| PrefillDelay {
             attempt_interval: 2,
@@ -3216,6 +3262,7 @@ mod tests {
             backlog_decode_rounds: Some(2),
             small_batch_requests,
             small_batch_decode_rounds,
+            mixed_decode_rounds: None,
         };
         let resident = [0, 4096];
         let yields = |delay: PrefillDelay, decode_requests: &[i64]| -> Vec<bool> {

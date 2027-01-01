@@ -138,6 +138,7 @@ VERIFY_COST_IRRELEVANT_ARGS = frozenset(
         "prefill_backlog_decode_rounds",
         "prefill_backlog_small_batch_requests",
         "prefill_backlog_small_batch_decode_rounds",
+        "prefill_backlog_mixed_decode_rounds",
     }
 )
 
