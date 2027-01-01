@@ -129,6 +129,12 @@
 #                        mixed forward) and AgentX full C=8 -7.8 %. Smaller
 #                        budgets lose (1024: C=32 -40 %; 2048: -10 %). Off by
 #                        default because of those two regressions.
+#   MIXED_DECODE_GRAPH   (0) 1 passes --dsv41-mixed-decode-graph: the decode rows
+#                        of a mixed round attend from one CUDA graph per layer
+#                        and decode batch size (up to 64) instead of the eager
+#                        DECODE attention in each attention break, which cuts
+#                        the mixed forward's host launch time. Needs
+#                        MIXED_PREFILL_TOKEN_BUDGET > 0.
 #   DECODE_ATTN_KERNEL   (h16) h16 runs DeepGEMM's SM90 16-head sparse decode
 #                        kernel on the unpadded 16 local heads of each TP rank
 #                        (FlashMLA pads them to 64 and does 4x the MMA work; at
@@ -229,6 +235,7 @@ PREFILL_ATTN_KERNEL="${PREFILL_ATTN_KERNEL:-h16}"
 INDEXER_QCP="${INDEXER_QCP:-1}"
 MIXED_PREFILL_TOKEN_BUDGET="${MIXED_PREFILL_TOKEN_BUDGET:-0}"
 MIXED_MIN_PREFILL_TOKENS="${MIXED_MIN_PREFILL_TOKENS:-0}"
+MIXED_DECODE_GRAPH="${MIXED_DECODE_GRAPH:-0}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ENABLE_KVSTORE="${ENABLE_KVSTORE:-0}"
 DTYPE="${DTYPE:-bfloat16}"
@@ -283,6 +290,14 @@ if [[ ! "$MIXED_PREFILL_TOKEN_BUDGET" =~ ^[0-9]+$ ]]; then
 fi
 if [[ ! "$MIXED_MIN_PREFILL_TOKENS" =~ ^[0-9]+$ ]]; then
     echo "ERROR: MIXED_MIN_PREFILL_TOKENS must be a non-negative integer." >&2
+    exit 1
+fi
+if [[ "$MIXED_DECODE_GRAPH" != "0" && "$MIXED_DECODE_GRAPH" != "1" ]]; then
+    echo "ERROR: MIXED_DECODE_GRAPH must be 0 or 1." >&2
+    exit 1
+fi
+if [[ "$MIXED_DECODE_GRAPH" == "1" && "$MIXED_PREFILL_TOKEN_BUDGET" == "0" ]]; then
+    echo "ERROR: MIXED_DECODE_GRAPH needs MIXED_PREFILL_TOKEN_BUDGET > 0." >&2
     exit 1
 fi
 if [[ "$MIXED_MIN_PREFILL_TOKENS" != "0" && "$MIXED_PREFILL_TOKEN_BUDGET" == "0" ]]; then
@@ -455,6 +470,9 @@ if [[ "$MIXED_PREFILL_TOKEN_BUDGET" != "0" ]]; then
     fi
     if [[ "$ENABLE_DSPARK" == "1" ]]; then
         cmd+=(--dsv41-dspark-mixed-draft-graph)
+    fi
+    if [[ "$MIXED_DECODE_GRAPH" == "1" ]]; then
+        cmd+=(--dsv41-mixed-decode-graph)
     fi
 fi
 if [[ -n "$GPU_MEMORY_UTILIZATION" ]]; then

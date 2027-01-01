@@ -69,6 +69,9 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     v41_layer_mapping,
     v41_table_widths,
 )
+from tokenspeed.runtime.layers.attention.deepseek_v41_mixed_decode import (
+    V41MixedDecodeLayer,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.layers.attention.kv_cache.deepseek_v41 import (
     DeepseekV41CachePool,
@@ -2550,6 +2553,294 @@ def test_gpu_mixed_swa_matches_separate_extend_and_decode():
     torch.testing.assert_close(mixed, torch.cat((extend, decode)), rtol=0, atol=0)
     torch.testing.assert_close(
         backend.cache_pool.arena.buffer, mixed_cache, rtol=0, atol=0
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("graph_bs", [1, 2])
+def test_gpu_mixed_decode_graph_matches_eager_decode_rows(graph_bs):
+    """The decode rows of a MIXED batch attended from the recorded per-layer
+    graph (also one recorded for more requests than are live) match the eager
+    DECODE call bit for bit, in the output and in the cache they write."""
+    backend = _backend("cuda", 2)
+    tables = _tables("cuda")
+    torch.manual_seed(9)
+    sink = torch.zeros(2, device="cuda", dtype=torch.float32)
+
+    def attend(q, swa, meta, mode):
+        return backend.forward_v41(
+            q,
+            swa,
+            layer_id=0,
+            positions=meta.positions,
+            request_indices=meta.request_indices,
+            forward_mode=mode,
+            index_q=None,
+            index_weights=None,
+            attn_sink=sink,
+            softmax_scale=512**-0.5,
+            index_process_group=None,
+            swa_rope_cache=None,
+            swa_norm_weight=None,
+            swa_norm_eps=0.0,
+            fused_decode_groups=None,
+            key_rows=None,
+        )
+
+    def mixed(q, swa):
+        backend.init_forward_metadata(
+            2,
+            1,
+            torch.tensor([0, 1], device="cuda"),
+            torch.tensor([5, 130], dtype=torch.int32, device="cuda"),
+            ForwardMode.MIXED,
+            block_tables=tables,
+            extend_seq_lens=torch.tensor([3], dtype=torch.int32, device="cuda"),
+            extend_seq_lens_cpu=torch.tensor([3], dtype=torch.int32),
+            extend_prefix_lens=torch.tensor([2], dtype=torch.int32, device="cuda"),
+            extend_prefix_lens_cpu=torch.tensor([2], dtype=torch.int32),
+            extend_replay_lens_cpu=torch.tensor([0], dtype=torch.int32),
+            extend_prompt_lens_cpu=torch.tensor([5], dtype=torch.int32),
+            extend_with_prefix=True,
+            query_shard=None,
+        )
+        return attend(
+            q, swa, backend.query_metadata(ForwardMode.MIXED), ForwardMode.MIXED
+        )
+
+    meta = _extend(backend, tables, [2, 129], [0, 0], [0, 0], [5, 200])
+    attend(
+        torch.randn(131, 2, 512, device="cuda", dtype=torch.bfloat16),
+        torch.randn(131, 512, device="cuda", dtype=torch.bfloat16),
+        meta,
+        ForwardMode.EXTEND,
+    )
+    q = torch.randn(4, 2, 512, device="cuda", dtype=torch.bfloat16)
+    swa = torch.randn(4, 512, device="cuda", dtype=torch.bfloat16)
+    before = backend.cache_pool.arena.buffer.clone()
+    eager = mixed(q, swa)
+    eager_cache = backend.cache_pool.arena.buffer.clone()
+    assert backend._mixed_decode_bs is None
+    eager_decode = backend.query_metadata(ForwardMode.DECODE)
+    eager_positions = eager_decode.positions.clone()
+    eager_window = eager_decode.swa_read_slots.clone()
+
+    # Record the layer's graph from a decode view of graph_bs requests.
+    backend.refresh_decode_metadata(
+        graph_bs,
+        graph_bs,
+        torch.tensor([1, 0][:graph_bs], device="cuda"),
+        torch.tensor([130, 6][:graph_bs], dtype=torch.int32, device="cuda"),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        for_graph_replay=False,
+    )
+    layer = V41MixedDecodeLayer(
+        layer_id=0,
+        q_heads=2,
+        q_dim=512,
+        dtype=torch.bfloat16,
+        index_heads=None,
+        index_dim=None,
+        attn_sink=sink,
+        softmax_scale=512**-0.5,
+        swa_rope_cache=None,
+        swa_norm_weight=None,
+        swa_norm_eps=0.0,
+        index_process_group=None,
+        out_rope_cache=None,
+    )
+    backend.capture_mixed_decode_graphs(
+        graph_bs,
+        [layer],
+        stream=torch.cuda.Stream(),
+        pool=torch.cuda.graph_pool_handle(),
+    )
+    torch.cuda.synchronize()
+    backend.cache_pool.arena.buffer.copy_(before)
+
+    graphed = mixed(q, swa)
+    assert backend._mixed_decode_bs == graph_bs
+    # The persistent view the graph reads holds the live decode row.
+    view = backend._decode_view(graph_bs)
+    torch.testing.assert_close(view.positions[:1], eager_positions, rtol=0, atol=0)
+    torch.testing.assert_close(view.swa_read_slots[:1], eager_window, rtol=0, atol=0)
+    assert bool((view.positions[1:] == -1).all())
+    torch.testing.assert_close(graphed, eager, rtol=0, atol=0)
+    torch.testing.assert_close(
+        backend.cache_pool.arena.buffer, eager_cache, rtol=0, atol=0
+    )
+    # Without a recorded graph that holds the decode rows they attend eagerly.
+    backend._mixed_decode.clear()
+    mixed(q, swa)
+    assert backend._mixed_decode_bs is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gpu_mixed_decode_graphs_chain_selections_and_survive_pool_reuse():
+    """Index sources, a Reuse layer and SWA-only layers recorded as separate
+    graphs of one pool attend a MIXED round exactly like the eager forward,
+    with another graph of the same pool replaying between the layers and
+    filling every byte the pool could reuse with NaN."""
+    if current_platform().is_blackwell:
+        pytest.skip("the fused Blackwell indexer takes 32-head packed queries")
+    verify_width = 3
+    backend = _verify_backend("cuda", 2, verify_width)
+    packing = {
+        group.group_id: group.cache_blocks_per_lcm_block
+        for group in backend.cache_pool.arena.plan.groups
+    }
+    tables = _tables_with_packing("cuda", packing)
+    backend.cache_pool.arena.buffer.zero_()
+    torch.manual_seed(1110)
+    for owner, group in ((2, R2), (8, R2), (20, R1)):
+        logical = torch.arange(tables[group].shape[1] * 64, device="cuda")
+        for request in range(2):
+            slots = tables[group][request, logical // 64].long() * 64 + logical % 64
+            dsv41.cache_scatter(
+                torch.randn(logical.numel(), 128, device="cuda", dtype=torch.bfloat16),
+                backend.cache_pool.index_k(owner),
+                slots,
+                backend.index_format,
+            )
+    sink = torch.zeros(2, device="cuda", dtype=torch.float32)
+    layer_ids = (0, 2, 3, 8, 20, 24)
+    sources = {
+        layer
+        for layer in layer_ids
+        if backend.spec.kv_owners[layer] >= 0
+        and backend.spec.index_sources[layer] == layer
+    }
+    assert {2, 8, 20} <= sources and 3 not in sources and 0 not in sources
+    layers = [
+        V41MixedDecodeLayer(
+            layer_id=layer,
+            q_heads=2,
+            q_dim=512,
+            dtype=torch.bfloat16,
+            index_heads=2 if layer in sources else None,
+            index_dim=128 if layer in sources else None,
+            attn_sink=sink,
+            softmax_scale=512**-0.5,
+            swa_rope_cache=None,
+            swa_norm_weight=None,
+            swa_norm_eps=0.0,
+            index_process_group=None,
+            out_rope_cache=None,
+        )
+        for layer in layer_ids
+    ]
+    # One extend request of 4 rows and one decode request of 3 verify rows.
+    rows = 4 + verify_width
+    inputs = {
+        layer: (
+            torch.randn(rows, 2, 512, device="cuda", dtype=torch.bfloat16),
+            torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16),
+            (
+                torch.randn(rows, 2, 128, device="cuda", dtype=torch.bfloat16)
+                if layer in sources
+                else None
+            ),
+            (
+                torch.rand(rows, 2, device="cuda", dtype=torch.bfloat16)
+                if layer in sources
+                else None
+            ),
+        )
+        for layer in layer_ids
+    }
+
+    def init_mixed():
+        backend.init_forward_metadata(
+            2,
+            1,
+            torch.tensor([0, 1], device="cuda"),
+            torch.tensor([4, 300], dtype=torch.int32, device="cuda"),
+            ForwardMode.MIXED,
+            block_tables=tables,
+            extend_seq_lens=torch.tensor([4], dtype=torch.int32, device="cuda"),
+            extend_seq_lens_cpu=torch.tensor([4], dtype=torch.int32),
+            extend_prefix_lens=torch.tensor([0], dtype=torch.int32, device="cuda"),
+            extend_prefix_lens_cpu=torch.tensor([0], dtype=torch.int32),
+            extend_replay_lens_cpu=torch.tensor([0], dtype=torch.int32),
+            extend_prompt_lens_cpu=torch.tensor([4], dtype=torch.int32),
+            extend_with_prefix=False,
+            query_shard=None,
+        )
+
+    def mixed_forward(between=None):
+        init_mixed()
+        backend.begin_indexer_forward()
+        meta = backend.query_metadata(ForwardMode.MIXED)
+        outputs = []
+        for layer in layer_ids:
+            q, swa, index_q, index_weights = inputs[layer]
+            outputs.append(
+                backend.forward_v41(
+                    q,
+                    swa,
+                    layer_id=layer,
+                    positions=meta.positions,
+                    request_indices=meta.request_indices,
+                    forward_mode=ForwardMode.MIXED,
+                    index_q=index_q,
+                    index_weights=index_weights,
+                    attn_sink=sink,
+                    softmax_scale=512**-0.5,
+                    index_process_group=None,
+                    swa_rope_cache=None,
+                    swa_norm_weight=None,
+                    swa_norm_eps=0.0,
+                    fused_decode_groups=None,
+                    key_rows=None,
+                ).clone()
+            )
+            if between is not None:
+                between()
+        backend.end_indexer_forward()
+        return outputs
+
+    before = backend.cache_pool.arena.buffer.clone()
+    eager = mixed_forward()
+    eager_cache = backend.cache_pool.arena.buffer.clone()
+    assert backend._mixed_decode_bs is None
+
+    # Graphs for two requests (one live decode request and padding).
+    backend.refresh_decode_metadata(
+        2,
+        2,
+        torch.tensor([1, 0], device="cuda"),
+        torch.tensor([300, 120], dtype=torch.int32, device="cuda"),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        for_graph_replay=False,
+    )
+    pool = torch.cuda.graph_pool_handle()
+    # One stream, like the server's graphs: a pool hands freed blocks to later
+    # captures of the same stream only.
+    stream = torch.cuda.Stream()
+    backend.capture_mixed_decode_graphs(2, layers, stream=stream, pool=pool)
+    noise = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(noise, pool=pool, stream=stream):
+        # Small blocks (the allocator's small pool holds the selection tensors)
+        # and large ones, so every byte the pool could reuse is overwritten.
+        junk = [
+            torch.empty(kib * 256, device="cuda")
+            for kib in (1, 2, 4, 8, 16, 32, 64)
+            for _ in range(2000)
+        ]
+        junk += [torch.empty(32 << 20, device="cuda") for _ in range(8)]
+        for block in junk:
+            block.fill_(float("nan"))
+    torch.cuda.synchronize()
+    backend.cache_pool.arena.buffer.copy_(before)
+
+    graphed = mixed_forward(between=noise.replay)
+    assert backend._mixed_decode_bs == 2
+    for layer, got, want in zip(layer_ids, graphed, eager, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0, msg=f"layer {layer}")
+    torch.testing.assert_close(
+        backend.cache_pool.arena.buffer, eager_cache, rtol=0, atol=0
     )
 
 

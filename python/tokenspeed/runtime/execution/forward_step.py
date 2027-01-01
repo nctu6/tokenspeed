@@ -379,8 +379,14 @@ class ForwardStepRunner:
         sampling_backend: SamplingBackend | None = None,
         runtime_states: RuntimeStates | None = None,
         decode_graph_supported: bool = True,
+        mixed_decode_capture: (
+            Callable[[int, torch.cuda.Stream, tuple[int, int]], None] | None
+        ) = None,
     ):
         self.config = config
+        # Records a MIXED round's decode-row attention at a decode batch size,
+        # right after that size's decode graph (--dsv41-mixed-decode-graph).
+        self.mixed_decode_capture = mixed_decode_capture
         self.attn_backend = attn_backend
         self.draft_attn_backend = draft_attn_backend
         self.draft_token_to_kv_pool = draft_token_to_kv_pool
@@ -965,6 +971,11 @@ class ForwardStepRunner:
                 self.drafter.capture_round_graphs(
                     bs, stream=self.stream, pool=graph.pool()
                 )
+            if (
+                self.mixed_decode_capture is not None
+                and variant == CUDA_GRAPH_VARIANT_DEFAULT
+            ):
+                self.mixed_decode_capture(bs, self.stream, graph.pool())
 
         self.device_module.synchronize()
         dist.barrier()

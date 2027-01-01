@@ -151,6 +151,9 @@ from tokenspeed.runtime.layers.activation import SiluAndMul
 from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
     V41RowPlan,
 )
+from tokenspeed.runtime.layers.attention.deepseek_v41_mixed_decode import (
+    V41MixedDecodeLayer,
+)
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.layernorm import RMSNorm
@@ -1990,6 +1993,37 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
             out, positions, reduce_output, fused_decode, query_gather
         )
 
+    def mixed_decode_layer(self) -> V41MixedDecodeLayer:
+        """The arguments of this layer's decode-row attention in a MIXED round.
+
+        The same values ``_forward_in_break`` hands ``forward_v41`` for a MIXED
+        round's decode rows; the backend records them into a CUDA graph once.
+        """
+        swa_rope_cache, swa_norm_weight = self._swa_rope_args(
+            torch.empty((0, self.head_dim), device=self.attn_sink.device)
+        )
+        return V41MixedDecodeLayer(
+            layer_id=self.layer_id,
+            q_heads=self.n_local_heads,
+            q_dim=self.head_dim,
+            dtype=self.q_norm.weight.dtype,
+            index_heads=None if self.indexer is None else self.indexer.n_local_heads,
+            index_dim=None if self.indexer is None else self.indexer.head_dim,
+            attn_sink=self._kernel_attn_sink(),
+            softmax_scale=self.head_dim**-0.5,
+            swa_rope_cache=swa_rope_cache,
+            swa_norm_weight=swa_norm_weight,
+            swa_norm_eps=self.kv_norm.variance_epsilon,
+            # The break's sharded-indexer group is always None for these layers.
+            index_process_group=None,
+            out_rope_cache=(
+                self.rotary_emb.inverse_cos_sin_cache
+                if self.attn_sink.is_cuda
+                and (current_platform().is_cdna4 or current_platform().is_cdna5)
+                else None
+            ),
+        )
+
     def _project_back(
         self,
         out: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
@@ -3562,6 +3596,10 @@ class DeepseekV41Model(nn.Module):
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             raise RuntimeError("V4.1 DP prefill requires --disable-prefill-graph")
         return _exchange_decoder_counts(num_rows, self.mapping.world_size)
+
+    def mixed_decode_layers(self) -> list[V41MixedDecodeLayer]:
+        """Every attention layer's decode-row arguments, in backbone order."""
+        return [layer.attn.mixed_decode_layer() for layer in self.layers]
 
     def narrowing_forward(self, state: V41RowState, ctx: ForwardContext) -> V41RowState:
         """Run the candidate source layer and narrow to the decoder view.

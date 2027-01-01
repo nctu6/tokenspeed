@@ -4124,7 +4124,12 @@ def finish_write_selection(rows, pool, out, slots, short_rows_unscored):
     )
 
 
-@triton.jit(do_not_specialize=["BS", "ACTUAL", "EXTENDS", "TOKENS"])
+# Seq and Req are sliced past the leading extends of a MIXED round, so their
+# alignment varies with the extend count.
+@triton.jit(
+    do_not_specialize=["BS", "ACTUAL", "EXTENDS", "TOKENS"],
+    do_not_specialize_on_alignment=["Seq", "Req"],
+)
 def _decode_rows_kernel(
     Seq,
     Req,

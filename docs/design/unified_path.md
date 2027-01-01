@@ -1789,7 +1789,27 @@ replay a CUDA graph (`--dsv41-dspark-mixed-draft-graph`): one graph per decode
 batch up to 64, recorded with the decode graphs, fed from static buffers that
 hold the round's bonus tokens, anchors, window slots and pool slots (padding rows
 carry no history and the sentinel slot). A round with more decode rows, or with
-attention DP, drafts eagerly. The
+attention DP, drafts eagerly.
+
+A V4.1 MIXED round's decode rows are the pure decode path's work run inside the
+eager attention break, so they replay the decode path's attention instead
+(`--dsv41-mixed-decode-graph`, `deepseek_v41_mixed_decode.py`). Per decode batch
+size up to 64, the backend records every layer's DECODE `forward_v41` (index
+selection, SWA write, sparse attention) as its own CUDA graph right after that
+size's decode graph, from the persistent decode view and static row buffers.
+Layers are recorded in order because a Reuse layer reads the selection tensors
+of the Index source before it; those tensors are held for the graphs' lifetime,
+since the prefill graph segments that replay between two layers would otherwise
+overwrite their pool memory. A MIXED round's `init_forward_metadata` refreshes
+that view from the rows after its leading extends with the producers a pure
+decode refresh uses (`copy_page_tables`, `decode_rows`, `decode_window`); the
+break copies the decode rows of Q, the SWA rows and the index projections into
+the buffers, replays, and copies the output rows back. A round with more decode
+rows than the largest recorded batch runs the eager DECODE call; the rows
+attended and the cache bytes written are identical either way
+(`test_gpu_mixed_decode_graph_matches_eager_decode_rows`).
+
+The
 Qwen4-Exp root invokes its attention child, then PLE for decode and QSA for
 decode/mixed, excluding leading extends from QSA acceptance. Mixed rounds
 retain PLE's direct state writes. Each consumer commits once; stateless

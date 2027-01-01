@@ -128,6 +128,10 @@ from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
 )
 from tokenspeed.runtime.layers.attention.backends.support import resolve_tree_support
 from tokenspeed.runtime.layers.attention.configs.base import is_block_drafter
+from tokenspeed.runtime.layers.attention.deepseek_v41_mixed_decode import (
+    MixedDecodeAttentionModel,
+    MixedDecodeGraphBackend,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
     validate_scheduler_config,
     validate_state_checkpoint_in_forward,
@@ -220,6 +224,10 @@ def _set_sampled_top_logprobs(
 
 
 PREFILL_GRAPH_DEFAULT_MAX_TOKENS = 8192
+
+# Largest decode batch whose MIXED-round decode-row attention is recorded. A
+# larger batch attends eagerly: its attention is GPU-bound, not launch-bound.
+MIXED_DECODE_GRAPH_MAX_BATCH = 64
 
 
 def _resolve_prefill_graph_max_tokens(server_args) -> int:
@@ -525,6 +533,9 @@ class ModelExecutorConfig:
     max_loras: int | None = None
     max_lora_rank: int | None = None
     # ====== PREFILL CUDA GRAPH (breakable) =========
+    # Record a MIXED round's decode-row attention per layer and decode batch
+    # (--dsv41-mixed-decode-graph).
+    dsv41_mixed_decode_graph: bool = False
     disable_prefill_graph: bool = False
     # Opt-in: > 0 enables the prefill graph and caps the largest token bucket.
     prefill_graph_max_tokens: int = 0
@@ -600,6 +611,7 @@ class ModelExecutorConfig:
             ),
             max_loras=server_args.max_loras,
             max_lora_rank=server_args.max_lora_rank,
+            dsv41_mixed_decode_graph=server_args.dsv41_mixed_decode_graph,
             disable_prefill_graph=disable_prefill_graph,
             prefill_graph_max_tokens=_resolve_prefill_graph_max_tokens(server_args),
             prefill_graph_capture_sizes=server_args.prefill_graph_capture_sizes,
@@ -1148,6 +1160,11 @@ class ModelExecutor:
             sampling_backend=self.sampling_backend,
             runtime_states=self.runtime_states,
             decode_graph_supported=self._graph_support.decode_graph,
+            mixed_decode_capture=(
+                self._capture_mixed_decode_graphs
+                if self.config.dsv41_mixed_decode_graph
+                else None
+            ),
         )
         # Eager warmup can be DP-asymmetric; prewarm RSAG under uniform dummy inputs.
         # The prefill role never decodes: a DECODE-shaped dummy would need the
@@ -1180,6 +1197,24 @@ class ModelExecutor:
             memory_saver_adapter=self.memory_saver_adapter,
             drafter=self.drafter,
             graph_supported=self._graph_support.prefill_graph,
+        )
+
+    def _capture_mixed_decode_graphs(
+        self, graph_bs: int, stream: torch.cuda.Stream, pool: tuple[int, int]
+    ) -> None:
+        """Record the decode-row attention of a MIXED round at ``graph_bs``."""
+        if graph_bs > MIXED_DECODE_GRAPH_MAX_BATCH:
+            return
+        model = narrowing_prefill_model(self.model_runner.model)
+        if not isinstance(model, MixedDecodeAttentionModel) or not isinstance(
+            self.attn_backend, MixedDecodeGraphBackend
+        ):
+            raise ValueError(
+                "--dsv41-mixed-decode-graph needs a model and an attention "
+                "backend that record decode-row attention (DeepSeek V4.1)"
+            )
+        self.attn_backend.capture_mixed_decode_graphs(
+            graph_bs, model.mixed_decode_layers(), stream=stream, pool=pool
         )
 
     def capture_graphs(

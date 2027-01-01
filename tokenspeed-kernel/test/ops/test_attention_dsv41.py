@@ -1418,6 +1418,40 @@ def test_compressor_metadata_table_width_does_not_recompile():
             run(rows, width)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm")
+def test_decode_rows_does_not_recompile_for_sliced_inputs():
+    """A MIXED round hands decode_rows the request rows after its leading
+    extends, so their pointers take every alignment."""
+    seq_all = torch.arange(200, 220, dtype=torch.int32, device="cuda")
+    pool_all = torch.arange(10, 30, dtype=torch.int64, device="cuda")
+    width, bs = 4, 3
+
+    def run(start):
+        positions = torch.empty(bs * width, dtype=torch.int64, device="cuda")
+        requests = torch.empty_like(positions)
+        lengths = torch.empty(bs, dtype=torch.int32, device="cuda")
+        rows = torch.empty(bs, dtype=torch.int64, device="cuda")
+        dsv41.decode_rows(
+            seq_all[start : start + bs],
+            pool_all[start : start + bs],
+            positions,
+            requests,
+            lengths,
+            rows,
+            bs,
+            0,
+            width,
+            query_start_loc=None,
+        )
+        assert lengths.tolist() == [200 + start + i for i in range(bs)]
+        assert rows.tolist() == [10 + start + i for i in range(bs)]
+
+    run(0)
+    with assert_no_triton_compile(implementation._decode_rows_kernel):
+        for start in range(1, 9):
+            run(start)
+
+
 @pytest.mark.parametrize("target", ["cpu", "cuda"])
 @pytest.mark.parametrize("width", [1, 3, 5, 6, 129])
 @pytest.mark.parametrize("bs", [0, 3])

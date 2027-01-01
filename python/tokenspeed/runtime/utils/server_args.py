@@ -864,6 +864,10 @@ class ServerArgs:
     # Replay the draft blocks of a MIXED round's decode rows from CUDA graphs
     # (one per decode-ladder batch up to 64) instead of launching them eagerly.
     dsv41_dspark_mixed_draft_graph: bool = False
+    # Attend the decode rows of a MIXED round from per-layer CUDA graphs (one
+    # set per decode-ladder batch up to 64) instead of the eager DECODE
+    # attention of the attention break.
+    dsv41_mixed_decode_graph: bool = False
     dsv41_dspark_max_step_fraction: float | None = None
     # V4.1 DSpark sampled proposals. Coupled draft: each block step is drawn
     # with the verifier's own Gumbel noise instead of greedily, so a draft
@@ -2014,6 +2018,14 @@ class ServerArgs:
                 raise ValueError(
                     "--dsv41-dspark-mixed-draft-graph does not support attention DP"
                 )
+        if self.dsv41_mixed_decode_graph:
+            if not self.enable_mixed_batch:
+                raise ValueError(
+                    "--dsv41-mixed-decode-graph needs --enable-mixed-batch: "
+                    "only a mixed round replays these graphs"
+                )
+            if self.enforce_eager:
+                raise ValueError("--dsv41-mixed-decode-graph needs CUDA graphs")
         if self.mapping.moe.has_tp and self.mapping.moe.has_ep:
             raise ValueError("MoE TP and EP cannot be both > 1")
         self._validate_decode_tp_layouts()
@@ -5336,6 +5348,17 @@ class ServerArgs:
             "with the decode graphs, so a mixed round does not launch the "
             "draft eagerly. Requires --enable-mixed-batch, DeepSeek V4.1 DSpark "
             "and CUDA graphs.",
+        )
+        parser.add_argument(
+            "--dsv41-mixed-decode-graph",
+            action="store_true",
+            default=ServerArgs.dsv41_mixed_decode_graph,
+            help="Record the decode-row attention of every DeepSeek V4.1 layer "
+            "as a CUDA graph per decode batch size (up to 64), captured with "
+            "the decode graphs, so a mixed prefill+decode round attends its "
+            "decode rows from a replay instead of launching the DECODE "
+            "attention eagerly in each attention break. Requires "
+            "--enable-mixed-batch and CUDA graphs.",
         )
         parser.add_argument(
             "--dsv41-dspark-min-batch-size",

@@ -142,6 +142,24 @@ def test_dspark_mixed_draft_graph_cli_reaches_runtime_and_needs_mixed_batches():
         global_server_args_dict.update(original)
 
 
+def test_mixed_decode_graph_cli_needs_mixed_batches_and_graphs():
+    argv = ["--model", "x", "--sampling-backend", "greedy", "--grammar-backend", "none"]
+    args = prepare_server_args(
+        argv + ["--enable-mixed-batch", "--dsv41-mixed-decode-graph"]
+    )
+    assert args.dsv41_mixed_decode_graph is True
+    assert prepare_server_args(["--model", "x"]).dsv41_mixed_decode_graph is False
+    with pytest.raises(ValueError, match="needs --enable-mixed-batch"):
+        prepare_server_args(
+            argv + ["--disable-mixed-batch", "--dsv41-mixed-decode-graph"]
+        )
+    with pytest.raises(ValueError, match="needs CUDA graphs"):
+        prepare_server_args(
+            argv
+            + ["--enable-mixed-batch", "--enforce-eager", "--dsv41-mixed-decode-graph"]
+        )
+
+
 def test_adaptive_dspark_cli_reaches_runtime_and_resets():
     original = global_server_args_dict.copy()
     try:

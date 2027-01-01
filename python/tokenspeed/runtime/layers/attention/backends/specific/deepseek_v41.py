@@ -92,6 +92,10 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_kvp import (
     gather_decode_history,
     gather_paged_history,
 )
+from tokenspeed.runtime.layers.attention.deepseek_v41_mixed_decode import (
+    V41MixedDecodeGraphs,
+    V41MixedDecodeLayer,
+)
 from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
 from tokenspeed.runtime.layers.attention.kv_cache.deepseek_v41 import (
     DeepseekV41CachePool,
@@ -104,6 +108,7 @@ from tokenspeed.runtime.layers.attention.prefill_head_exchange import (
 from tokenspeed.runtime.layers.attention.query_partition import InterleavedQueryPlan
 from tokenspeed.runtime.layers.attention.registry import register_backend
 from tokenspeed.runtime.layers.paged_attention import QueryShardGather
+from tokenspeed.runtime.utils.common import maybe_inference_mode
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 
 # Indexer QCP thresholds (query rows and visible compressed history rows). H200
@@ -461,6 +466,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prefill_indices_memo: tuple | None = None
         self._local_decode_selections: dict[tuple, tuple] = {}
         self._partitioned_index_layers: set[int] = set()
+        # Decode-row attention graphs of a MIXED round (capture_mixed_decode_graphs)
+        # and the batch size of the graphs this forward's decode rows use, or
+        # None when they attend eagerly (no graph holds that many requests).
+        self._mixed_decode = V41MixedDecodeGraphs()
+        self._mixed_decode_bs: int | None = None
+        # Query rows of that round's live decode requests.
+        self._mixed_decode_rows = 0
 
     def validate_cache_pool(self, cache_pool: CachePool) -> None:
         super().validate_cache_pool(cache_pool)
@@ -504,6 +516,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._decode_views_by_shape.clear()
         self._decode_buffers = None
         self._max_decode_bs = 0
+        # The graphs name the pool's cache tensors and the decode view above.
+        self._mixed_decode.clear()
+        self._mixed_decode_bs = None
         self._swa_plans.clear()
         self._prefill_layouts.clear()
         self._prefill_kv_batch = None
@@ -840,6 +855,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         del extend_with_prefix
         if forward_mode.is_decode():
             raise ValueError("V4.1 decode metadata must use refresh_decode_metadata")
+        decode_seq_lens = seq_lens
         self._check_tables(block_tables, bs)
         self._swa_plans.clear()
         self._prefill_layouts.clear()
@@ -965,6 +981,183 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             else self._partition_prefill_queries(query_shard)
         )
         self.sparse_topk.clear()
+        self._mixed_decode_bs = (
+            self._stage_mixed_decode_rows(
+                bs, num_extends, req_pool_indices, decode_seq_lens, block_tables
+            )
+            if forward_mode.is_mixed()
+            else None
+        )
+
+    def _stage_mixed_decode_rows(
+        self,
+        bs: int,
+        num_extends: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        block_tables: Mapping[str, torch.Tensor],
+    ) -> int | None:
+        """Refresh the persistent decode view from a MIXED round's decode rows.
+
+        The decode-row attention graphs read this view (see
+        ``deepseek_v41_mixed_decode``), which the same producers a pure decode
+        round uses fill in place: block tables, request rows, positions and the
+        SWA window addresses of the requests after the leading extends.
+
+        Args:
+            bs: Requests of the round, extends first.
+            num_extends: Leading extend requests.
+            req_pool_indices: ``[>= bs]`` request-pool rows.
+            seq_lens: ``[>= bs]`` lengths including each decode request's verify
+                tokens.
+            block_tables: Per-group tables, one row per request.
+
+        Returns:
+            The batch size of the graphs that attend the decode rows, or
+            ``None`` when no recorded graph holds that many requests.
+        """
+        decodes = bs - num_extends
+        graph_bs = self._mixed_decode.smallest_batch(decodes) if decodes else None
+        if graph_bs is None:
+            return None
+        from tokenspeed_kernel.ops.attention.dsv41 import decode_rows
+        from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
+            copy_page_tables,
+        )
+
+        meta = self._decode_view(graph_bs)
+        for gid, dest in meta.block_tables.items():
+            if block_tables[gid].shape[1] > dest.shape[1]:
+                raise ValueError(
+                    f"V4.1 {gid} table exceeds initialized context capacity"
+                )
+        copy_page_tables(
+            [block_tables[gid][num_extends:bs] for gid in meta.block_tables],
+            list(meta.block_tables.values()),
+            decodes,
+        )
+        decode_rows(
+            seq_lens[num_extends:bs],
+            req_pool_indices[num_extends:bs],
+            meta.positions,
+            meta.request_indices,
+            meta.seq_lens,
+            meta.request_pool_indices,
+            decodes,
+            0,
+            self.spec_num_tokens,
+            query_start_loc=None,
+        )
+        self._refresh_decode_window(meta)
+        meta.num_extends = 0
+        self._mixed_decode_rows = decodes * self.spec_num_tokens
+        return graph_bs
+
+    @maybe_inference_mode()
+    def capture_mixed_decode_graphs(
+        self,
+        graph_bs: int,
+        layers: list[V41MixedDecodeLayer],
+        *,
+        stream: torch.cuda.Stream,
+        pool: tuple[int, int],
+    ) -> None:
+        """Record every layer's decode-row attention for ``graph_bs`` requests.
+
+        Call it right after the decode graph of the same batch size was
+        captured, while the backend still holds that graph's decode view. Layers
+        are recorded in order, one graph each, so a layer that reuses an
+        earlier layer's selection reads tensors the earlier graph made.
+
+        Args:
+            graph_bs: Decode batch size.
+            layers: The attention layers in backbone order.
+            stream: Capture stream of the decode graphs.
+            pool: Memory pool of the decode graph just captured.
+        """
+        from tokenspeed_kernel.workspace import capture_session
+
+        if self.kvp_size > 1:
+            raise NotImplementedError("V4.1 KVP does not support mixed decode graphs")
+        meta = self._decode_view(graph_bs)
+        if self.forward_decode_metadata is not meta:
+            raise RuntimeError(
+                "V4.1 mixed decode graphs are recorded right after the decode "
+                f"graph of the same batch size ({graph_bs})"
+            )
+        self._mixed_decode.begin(
+            graph_bs, meta.positions.numel(), layers, torch.device(self.device)
+        )
+
+        def attend(layer: V41MixedDecodeLayer) -> torch.Tensor:
+            q, swa, index_q, index_weights = self._mixed_decode.inputs(graph_bs, layer)
+            return self.forward_v41(
+                q,
+                swa,
+                layer_id=layer.layer_id,
+                positions=meta.positions,
+                request_indices=meta.request_indices,
+                forward_mode=ForwardMode.DECODE,
+                index_q=index_q,
+                index_weights=index_weights,
+                attn_sink=layer.attn_sink,
+                softmax_scale=layer.softmax_scale,
+                index_process_group=layer.index_process_group,
+                swa_rope_cache=layer.swa_rope_cache,
+                swa_norm_weight=layer.swa_norm_weight,
+                swa_norm_eps=layer.swa_norm_eps,
+                fused_decode_groups=None,
+                out_rope_cache=layer.out_rope_cache,
+                key_rows=None,
+            )
+
+        def start_forward() -> None:
+            # A fresh decode forward: no selection, geometry, schedule or SWA
+            # write survives from the graph just captured or the last pass.
+            self._prepared_selections.clear()
+            self._prepared_swa_writes.clear()
+            self._decode_schedules.clear()
+            self._decode_exchange_rows.clear()
+            self._local_decode_selections.clear()
+            self.sparse_topk.clear()
+            self.begin_indexer_forward()
+
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                start_forward()
+                for layer in layers:
+                    attend(layer)
+        torch.cuda.current_stream().wait_stream(stream)
+        start_forward()
+        for layer in layers:
+            graph = torch.cuda.CUDAGraph()
+            with capture_session(graph), torch.cuda.stream(stream):
+                graph.capture_begin(pool=pool)
+                try:
+                    out = attend(layer)
+                finally:
+                    graph.capture_end()
+            self._mixed_decode.add(
+                graph_bs,
+                layer,
+                graph,
+                out,
+                [
+                    self.sparse_topk.decode,
+                    *self._index_geometry.values(),
+                    *self._decode_schedules.values(),
+                    *self._decode_exchange_rows.values(),
+                    *self._local_decode_selections.values(),
+                ],
+            )
+        self._prepared_selections.clear()
+        self._prepared_swa_writes.clear()
+        self._decode_schedules.clear()
+        self._decode_exchange_rows.clear()
+        self._local_decode_selections.clear()
+        self.sparse_topk.clear()
+        self.end_indexer_forward()
 
     def _build_decoder_view(
         self,
@@ -3005,6 +3198,26 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     ),
                 ),
             ):
+                if mode.is_decode() and self._mixed_decode_bs is not None:
+                    if not canonical:
+                        raise RuntimeError(
+                            "V4.1 mixed decode graphs need the canonical query rows"
+                        )
+                    if n - extend_tokens != self._mixed_decode_rows:
+                        raise RuntimeError(
+                            "V4.1 mixed decode graphs were staged for "
+                            f"{self._mixed_decode_rows} decode rows, not "
+                            f"{n - extend_tokens}"
+                        )
+                    out[rows] = self._mixed_decode.replay(
+                        self._mixed_decode_bs,
+                        layer_id,
+                        q[rows],
+                        swa_kv[rows],
+                        index_q[rows] if index_q is not None else None,
+                        index_weights[rows] if index_weights is not None else None,
+                    )
+                    continue
                 window = (
                     extend_window if mode.is_extend() else self.query_metadata(mode)
                 )
