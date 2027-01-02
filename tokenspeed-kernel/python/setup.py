@@ -548,6 +548,13 @@ KERNEL_GROUPS = [
         [],
     ),
     (
+        "moe_route_plan",
+        [
+            CUDA_CSRC_DIR / "moe_route_plan.cu",
+        ],
+        [],
+    ),
+    (
         "kvcacheio",
         [
             CUDA_CSRC_DIR / "kvcacheio_transfer.cu",

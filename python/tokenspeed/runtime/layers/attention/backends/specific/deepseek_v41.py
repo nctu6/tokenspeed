@@ -2941,6 +2941,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             lens,
             None,
             1.0,
+            rope=None,
         )
         torch.cuda.synchronize(device)
 
@@ -3071,6 +3072,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         return self.kvp_size == 1
 
     @property
+    def fuses_decode_rope(self) -> bool:
+        """Whether decode takes an unrotated q and rotates its output back itself.
+        The 16-head decode kernel does both (``q_rope_cache``, ``out_rope_cache``).
+        """
+        return self._decode_h16
+
+    @property
     def supports_fused_prefill(self) -> bool:
         # Prefill with a query group exchanges BF16 partial heads and merges
         # them. The fused kernel returns the output already permuted, grouped
@@ -3098,12 +3106,16 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         swa_norm_eps,
         fused_decode_groups: int | None,
         out_rope_cache=None,
+        q_rope_cache=None,
         key_rows: QueryShardGather | None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Joint SWA/global attention; returns BF16 [T,Hlocal,512].
 
         The output is BEFORE inverse RoPE unless out_rope_cache (the inverse
         FP32 [positions,64] table) is given; then it is rotated with it.
+        q_rope_cache (the forward FP32 [positions,64] table) hands the decode
+        kernel an UNROTATED q: the 16-head decode kernel (the only one that
+        takes it) rotates its RoPE dims as it loads them.
 
         With fused_decode_groups, q instead uses the prepared weight's unrotated
         layout. Local decode and pure prefill return grouped FP8 codes/scales
@@ -3130,6 +3142,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         """
         from tokenspeed_kernel.ops.attention import dsv41
 
+        if q_rope_cache is not None and not (
+            self._decode_h16
+            and forward_mode.is_decode()
+            and fused_decode_groups is None
+            and key_rows is None
+        ):
+            raise ValueError(
+                "An unrotated q (q_rope_cache) requires the 16-head decode kernel"
+            )
         if fused_decode_groups is not None and (
             q.shape[1] not in (64, 128) or q.shape[1] != 8 * fused_decode_groups
         ):
@@ -3391,9 +3412,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     global_lens,
                     attn_sink,
                     softmax_scale,
+                    # The kernel rotates q as it loads it and the output as it writes it.
+                    rope=(
+                        None
+                        if out_rope_cache is None and q_rope_cache is None
+                        else (positions, q_rope_cache, out_rope_cache)
+                    ),
                 )
-                if out_rope_cache is not None:
-                    dsv41.rope_inplace(out, positions, out_rope_cache, None)
                 return out
             if self.kvp_size > 1 and owner >= 0:
                 # Indexer selections remain global; only KV reads are owner-local.

@@ -1468,7 +1468,7 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
         out = self._forward_in_break(
             positions, hidden_states, ctx, reduce_output, None, None, front
         )
-        return self._project_back(out, positions, reduce_output, False, None)
+        return self._project_back(out, positions, reduce_output, False, None, False)
 
     def _project_front(
         self, positions: torch.Tensor, hidden_states: torch.Tensor
@@ -1479,7 +1479,9 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
         qr, swa, q_input, q_scale, swa_normalized = self._project_qkv(
             hidden_states, None, None, None, False
         )
-        q = self._project_query(q_input, q_scale, qr, False, positions, None)
+        q = self._project_query(
+            q_input, q_scale, qr, False, positions, None, rotate=True
+        )
         swa, _, _ = self._prepare_swa(swa, positions, swa_normalized)
         return _V41Front(qr, q, swa)
 
@@ -1580,8 +1582,11 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
         fused_decode: bool,
         positions: torch.Tensor,
         mode,
+        rotate: bool,
     ) -> torch.Tensor:
-        """Query heads of ``q_input``'s rows, rotated unless the fused kernel does it."""
+        """Query heads of ``q_input``'s rows, rotated unless the fused kernel does it.
+        ``rotate`` False leaves them for the attention kernel to rotate as it loads them.
+        """
         if q_input.shape[0]:
             if fused_decode and q_scale is not None and q_scale.dtype == torch.int32:
                 q = fp8_projection(
@@ -1622,7 +1627,7 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
             and not self.decode_h16
         ):
             q = rope_pad_query(q, positions, self.rotary_emb.cos_sin_cache, None)
-        elif not fused_decode and q.shape[0]:
+        elif not fused_decode and q.shape[0] and rotate:
             q = self.rotary_emb.apply_owned(q, positions, False)
         return q
 
@@ -1708,6 +1713,14 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
                 (mode.is_decode() and backend.supports_fused_attention)
                 or (mode.is_extend() and backend.supports_fused_prefill)
             )
+        )
+        # The Hopper 16-head decode kernel rotates Q as it loads it and undoes
+        # RoPE on its output as it writes it, so neither runs as its own launch.
+        attention_rotates_output = (
+            mode.is_decode()
+            and backend.fuses_decode_rope
+            and not fused_decode
+            and query_gather is None
         )
         if source_gather is not None and (
             source_gather.plan.size != len(source_gather.group)
@@ -1918,7 +1931,13 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
                         index_q = index_weights = None
             if front is None:
                 q = self._project_query(
-                    q_input, q_scale, qr, fused_decode, positions, mode
+                    q_input,
+                    q_scale,
+                    qr,
+                    fused_decode,
+                    positions,
+                    mode,
+                    rotate=not attention_rotates_output,
                 )
                 swa, swa_rope_cache, swa_norm_weight = self._prepare_swa(
                     swa, positions, swa_normalized
@@ -1958,11 +1977,16 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
             if record.candidates is not None:
                 for tensor in (record.candidates.block_ids, record.candidates.lengths):
                     tensor.record_stream(consumer)
-        # CDNA4/5 rotate the attention output back inside the attention kernel.
+        # CDNA4/5 rotate the attention output back inside the attention kernel,
+        # and so does the Hopper 16-head decode kernel.
         out_rope_cache = (
             self.rotary_emb.inverse_cos_sin_cache
             if q.is_cuda
-            and (current_platform().is_cdna4 or current_platform().is_cdna5)
+            and (
+                current_platform().is_cdna4
+                or current_platform().is_cdna5
+                or attention_rotates_output
+            )
             else None
         )
         out = backend.forward_v41(
@@ -1983,6 +2007,9 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
             swa_norm_weight=swa_norm_weight,
             swa_norm_eps=self.kv_norm.variance_epsilon,
             out_rope_cache=out_rope_cache,
+            q_rope_cache=(
+                self.rotary_emb.cos_sin_cache if attention_rotates_output else None
+            ),
             fused_decode_groups=self.n_local_groups if fused_decode else None,
             key_rows=query_gather,
         )
@@ -1990,7 +2017,12 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
             # Hand the graph only the heads the projection reads.
             return out[:, : self.n_local_heads]
         return self._project_back(
-            out, positions, reduce_output, fused_decode, query_gather
+            out,
+            positions,
+            reduce_output,
+            fused_decode,
+            query_gather,
+            attention_rotated_output=out_rope_cache is not None,
         )
 
     def mixed_decode_layer(self) -> V41MixedDecodeLayer:
@@ -2031,8 +2063,12 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
         reduce_output: bool,
         fused_decode: bool,
         query_gather: QueryShardGather | None,
+        attention_rotated_output: bool,
     ) -> torch.Tensor:
-        """Output projection of the attention heads ``out``, and its TP reduction."""
+        """Output projection of the attention heads ``out``, and its TP reduction.
+        ``attention_rotated_output``: the attention kernel already undid RoPE on
+        ``out`` (see ``_forward_in_break``).
+        """
         out_rope_cache = (
             self.rotary_emb.inverse_cos_sin_cache
             if self.attn_sink.is_cuda
@@ -2060,6 +2096,8 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
             # One kernel undoes RoPE and casts every 32 channels to FP8, as the
             # reference rounds o before wo_a. Only CDNA attention rotates back
             # itself, and no grouped FP8 kernel serves CDNA.
+            if attention_rotated_output:
+                raise ValueError("The FP8 wo_a path undoes RoPE itself")
             if not fused_decode:
                 codes, scales = self.rotary_emb.inverse_quantize_grouped(
                     out, positions, self.n_local_groups
@@ -2078,7 +2116,7 @@ class DeepseekV41Attention(nn.Module, LoraRowsHost):
                 out = grouped_fp8_projection(codes, scales, weight, weight_scales, None)
                 out, _ = self.wo_b(out.flatten(1), scale=None, out=target)
         else:
-            if out_rope_cache is None:
+            if out_rope_cache is None and not attention_rotated_output:
                 out = self.rotary_emb.apply_owned(out, positions, True)
             grouped = out.reshape(out.shape[0], self.n_local_groups, -1)
             if (

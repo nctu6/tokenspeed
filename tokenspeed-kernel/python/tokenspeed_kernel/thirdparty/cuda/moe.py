@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""MoE kernels: fused finalize + shared-output residual."""
+"""MoE kernels: fused finalize + shared-output residual, one-CTA route plan."""
 
 import functools
 from pathlib import Path
@@ -163,3 +163,75 @@ def moe_finalize_fuse_shared(
         bool(enable_pdl),
     )
     return out
+
+
+@functools.cache
+def _load_moe_route_plan_module():
+    import tvm_ffi
+
+    objs_dir = Path(__file__).parent / "objs" / "moe_route_plan"
+    so_path = objs_dir / "moe_route_plan.so"
+    if not so_path.exists():
+        raise RuntimeError(
+            f"tokenspeed_kernel moe_route_plan library not found at {so_path}. "
+            "Run: pip install -e tokenspeed_kernel/python/"
+        )
+    return tvm_ffi.load_module(str(so_path))
+
+
+# Experts the route plan holds one per thread (1024 threads, one lane for masked ids).
+ROUTE_PLAN_MAX_EXPERTS = 1023
+
+
+def moe_route_plan(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    block_m: int,
+    enable_pdl: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Sort a small batch's routes by expert in one CTA (SM>=90).
+
+    Replaces ``moe_align_block_size``, the route sort and the row-layout
+    kernel of the DeepGEMM FP8 x FP4 MoE: every expert's routes get
+    consecutive rows, padded to ``block_m``.
+
+    Args:
+        topk_ids: int32 ``[tokens, top_k]`` expert ids in ``[-1, num_experts)``
+            (-1 is a masked route that still takes a row); contiguous.
+        num_experts: Experts of the weights, at most ``ROUTE_PLAN_MAX_EXPERTS``.
+        block_m: GEMM row block.
+        enable_pdl: Programmatic dependent launch; None follows the platform.
+
+    Returns:
+        ``(sorted_ids, total, layout, route_row, rows)``: int32 route id
+        (``token * top_k + k``) of each padded row, ``num_routes`` for a padding
+        row (valid below ``total``); the int32 device scalar padded row count;
+        int32 ``[rows]`` GEMM group of each block start (-1 past ``total``, other
+        entries unspecified); int32 ``[num_routes + 1]`` row of each route (the
+        last entry unspecified); and the static row capacity ``rows`` (a
+        multiple of ``block_m``) of the GEMM operands.
+    """
+    num_routes = topk_ids.numel()
+    lanes = num_experts + 1
+    if num_routes < lanes:
+        max_padded = num_routes * block_m
+    else:
+        max_padded = num_routes + lanes * (block_m - 1)
+    rows = -(-max_padded // block_m) * block_m
+    device = topk_ids.device
+    sorted_ids = torch.empty(max_padded, dtype=torch.int32, device=device)
+    total = torch.empty(1, dtype=torch.int32, device=device)
+    layout = torch.empty(rows, dtype=torch.int32, device=device)
+    route_row = torch.empty(num_routes + 1, dtype=torch.int32, device=device)
+    enable_pdl = pdl_enabled() if enable_pdl is None else enable_pdl
+    _load_moe_route_plan_module().moe_route_plan(
+        topk_ids,
+        sorted_ids,
+        total,
+        layout,
+        route_row,
+        int(num_experts),
+        int(block_m),
+        bool(enable_pdl),
+    )
+    return sorted_ids, total, layout, route_row, rows

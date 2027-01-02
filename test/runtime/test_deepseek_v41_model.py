@@ -278,6 +278,8 @@ class _DenseFFN(nn.Module):
 
 
 class _Backend:
+    fuses_decode_rope = False
+
     def __init__(self, positions, requests, view=None):
         self.meta = SimpleNamespace(positions=positions, request_indices=requests)
         self.view = (
@@ -351,6 +353,7 @@ class _Backend:
         swa_norm_eps,
         fused_decode_groups,
         out_rope_cache,
+        q_rope_cache,
         key_rows=None,
     ):
         assert key_rows is None

@@ -19,6 +19,7 @@
 # SOFTWARE.
 """SM90 16-head sparse MLA decode (DeepGEMM) against a float32 reference built from the cache bytes."""
 
+import functools
 import os
 import subprocess
 import sys
@@ -39,6 +40,8 @@ pytestmark = pytest.mark.skipif(
     reason="requires SM90 and the DeepGEMM sm90_sparse_mla_decode_h16 kernel",
 )
 
+# Most checks run the kernel without fused RoPE (q arrives rotated, the output stays rotated).
+_h16 = functools.partial(dsv41.selected_attention_h16, rope=None)
 ROW, DATA, PAGE = 584, 576, 64
 SCALE = 512**-0.5
 # Output is BF16 and P is rounded to FP16/BF16: the observed error is 0.2-0.5 % of
@@ -142,7 +145,7 @@ def _check(rows, pages=48, seed=0, **kwargs):
         ss[1] = -1  # one row with no live SWA slot at all
         if glb is not None:
             gl[1] = 0
-    out = dsv41.selected_attention_h16(q, swa, ss, sl, glb, gs, gl, sink, SCALE)
+    out = _h16(q, swa, ss, sl, glb, gs, gl, sink, SCALE)
     ref = _reference(q, swa, ss, sl, glb, gs, gl, sink)
     assert out.shape == q.shape and out.dtype == torch.bfloat16
     err = (out.float() - ref).abs().amax()
@@ -207,10 +210,10 @@ def test_no_sink_and_all_invalid_rows():
     q, swa, ss, sl, glb, gs, gl, _ = _inputs(12, 32, 9)
     sl[:] = 0
     gl[:] = 0
-    out = dsv41.selected_attention_h16(q, swa, ss, sl, glb, gs, gl, None, SCALE)
+    out = _h16(q, swa, ss, sl, glb, gs, gl, None, SCALE)
     assert not out.any()
     sl[3] = 5
-    out = dsv41.selected_attention_h16(q, swa, ss, sl, glb, gs, gl, None, SCALE)
+    out = _h16(q, swa, ss, sl, glb, gs, gl, None, SCALE)
     ref = _reference(q, swa, ss, sl, glb, gs, gl, None)
     assert (out.float() - ref).abs().amax() <= REL_TOL * ref.abs().amax()
     assert not out[0].any() and not out[4].any()
@@ -222,10 +225,8 @@ def test_strided_padded_query_view():
     padded = torch.zeros(20, 64, 512, dtype=torch.bfloat16, device="cuda")
     padded[:, :16] = q
     sink64 = torch.cat([sink, torch.full((48,), -float("inf"), device="cuda")])
-    ref = dsv41.selected_attention_h16(q, swa, ss, sl, glb, gs, gl, sink, SCALE)
-    out = dsv41.selected_attention_h16(
-        padded[:, :16], swa, ss, sl, glb, gs, gl, sink64, SCALE
-    )
+    ref = _h16(q, swa, ss, sl, glb, gs, gl, sink, SCALE)
+    out = _h16(padded[:, :16], swa, ss, sl, glb, gs, gl, sink64, SCALE)
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
@@ -248,8 +249,8 @@ def test_page_bases_beyond_int32_bytes():
         (far_glb.shape[0], PAGE, ROW), (far_glb.stride(0), ROW, 1)
     )
     shift = first * PAGE
-    near = dsv41.selected_attention_h16(q, swa, ss, sl, glb, gs, gl, sink, SCALE)
-    far = dsv41.selected_attention_h16(
+    near = _h16(q, swa, ss, sl, glb, gs, gl, sink, SCALE)
+    far = _h16(
         q,
         far_swa,
         torch.where(ss >= 0, ss + shift, ss),
@@ -279,7 +280,7 @@ def _stray_slot_run():
         swa = swa[:8]
         ss = ss % (8 * PAGE)
         ss[7, 3] = 8 * PAGE + 5
-    dsv41.selected_attention_h16(q, swa, ss, sl, glb, gs, gl, sink, SCALE)
+    _h16(q, swa, ss, sl, glb, gs, gl, sink, SCALE)
     torch.cuda.synchronize()
 
 
@@ -310,6 +311,72 @@ def test_slot_past_the_cache_traps_with_a_message(which, value, page, pages):
     assert "row 7" in output, output
 
 
+def _rope_tables(max_positions=4096):
+    """The forward and inverse cos/sin tables as the model builds them (FP32 [positions, 64])."""
+    freqs = 1.0 / (10000.0 ** (torch.arange(0, 64, 2, device="cuda").float() / 64))
+    angles = torch.arange(max_positions, device="cuda").float()[:, None] * freqs
+    cosine, sine = angles.cos(), angles.sin()
+    return (
+        torch.cat((cosine, sine), dim=-1).contiguous(),
+        torch.cat((cosine, -sine), dim=-1).contiguous(),
+    )
+
+
+@pytest.mark.parametrize("rows", [1, 6, 48, 200])
+@pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("which", ["both", "query", "output"])
+def test_fused_rope_is_bit_equal_to_separate_rope(rows, position_dtype, which):
+    # rows 1 / 6 / 48 / 200 run 8 / 8 / 3 / 1 splits: the combine kernel and the unsplit epilogue.
+    forward, inverse = _rope_tables()
+    q, swa, ss, sl, glb, gs, gl, sink = _inputs(rows, 32, 21 + rows)
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    positions = torch.randint(
+        0, forward.shape[0], (rows,), generator=gen, device="cuda"
+    ).to(position_dtype)
+    positions[::5] = -1  # padding rows use table row 0
+    query_table = forward if which in ("both", "query") else None
+    output_table = inverse if which in ("both", "output") else None
+    rotated = q.clone()
+    if query_table is not None:
+        dsv41.rope_inplace(rotated, positions, forward, None)
+    expected = _h16(rotated, swa, ss, sl, glb, gs, gl, sink, SCALE)
+    if output_table is not None:
+        dsv41.rope_inplace(expected, positions, inverse, None)
+    fused = dsv41.selected_attention_h16(
+        q,
+        swa,
+        ss,
+        sl,
+        glb,
+        gs,
+        gl,
+        sink,
+        SCALE,
+        rope=(positions, query_table, output_table),
+    )
+    torch.testing.assert_close(fused, expected, rtol=0, atol=0)
+
+
+def test_fused_rope_rejects_wrong_contract():
+    forward, inverse = _rope_tables()
+    q, swa, ss, sl, glb, gs, gl, sink = _inputs(8, 32, 23)
+    positions = torch.zeros(8, dtype=torch.int32, device="cuda")
+
+    def run(rope):
+        return dsv41.selected_attention_h16(
+            q, swa, ss, sl, glb, gs, gl, sink, SCALE, rope=rope
+        )
+
+    with pytest.raises(ValueError, match="RoPE"):
+        run((positions, None, None))
+    with pytest.raises(ValueError, match="RoPE"):
+        run((positions[:4], forward, inverse))
+    with pytest.raises(ValueError, match="RoPE"):
+        run((positions, forward.double(), None))
+    with pytest.raises(ValueError, match="RoPE"):
+        run((positions, forward, inverse[:100]))
+
+
 def _jit_entries():
     root = (os.environ.get("JIT_CACHE_DIR") or os.path.expanduser("~/.dj")).split(":")[
         0
@@ -327,13 +394,11 @@ def _jit_entries():
 def test_no_compile_across_batch_sizes():
     sizes = [1, 3, 8, 64, 130, 257, 1000]
     q, swa, ss, sl, glb, gs, gl, sink = _inputs(max(sizes), 32, 17)
-    dsv41.selected_attention_h16(
-        q[:1], swa, ss[:1], sl[:1], glb, gs[:1], gl[:1], sink, SCALE
-    )
+    _h16(q[:1], swa, ss[:1], sl[:1], glb, gs[:1], gl[:1], sink, SCALE)
     before = _jit_entries()
     with assert_no_cute_compile():
         for rows in sizes:
-            dsv41.selected_attention_h16(
+            _h16(
                 q[:rows],
                 swa,
                 ss[:rows],
@@ -346,7 +411,7 @@ def test_no_compile_across_batch_sizes():
             )
         # The page counts are runtime arguments: caches of other sizes reuse the binary.
         for pages in (31, 17, 32):
-            dsv41.selected_attention_h16(
+            _h16(
                 q[:20],
                 swa[:pages],
                 ss[:20] % (pages * PAGE),
@@ -373,15 +438,11 @@ def test_split_heuristic():
 def test_rejects_wrong_contract():
     q, swa, ss, sl, glb, gs, gl, sink = _inputs(4, 8, 19)
     with pytest.raises(ValueError):
-        dsv41.selected_attention_h16(
-            torch.cat([q, q], dim=1), swa, ss, sl, glb, gs, gl, sink, SCALE
-        )
+        _h16(torch.cat([q, q], dim=1), swa, ss, sl, glb, gs, gl, sink, SCALE)
     with pytest.raises(ValueError):
-        dsv41.selected_attention_h16(
-            q, swa[..., :528], ss, sl, glb, gs, gl, sink, SCALE
-        )
+        _h16(q, swa[..., :528], ss, sl, glb, gs, gl, sink, SCALE)
     with pytest.raises(ValueError):
-        dsv41.selected_attention_h16(q, swa, ss, sl, glb, None, None, sink, SCALE)
+        _h16(q, swa, ss, sl, glb, None, None, sink, SCALE)
 
 
 if __name__ == "__main__":

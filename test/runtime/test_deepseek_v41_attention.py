@@ -673,3 +673,61 @@ def test_attention_model_query_shards(monkeypatch, layer, lengths):
         expected.float().norm().clamp_min(1e-12)
     )
     assert relative_rms < 1e-3, relative_rms.item()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_decode_rotation_is_left_to_a_backend_that_fuses_it():
+    """A fusing backend gets the unrotated q and the inverse table, and the layer
+    rotates nothing itself; the layer output equals the plain path's, bit for bit."""
+    torch.manual_seed(7)
+    config = _config()
+    with torch.device("cuda"):
+        attention = DeepseekV41Attention(
+            config,
+            _mapping(0, 1, 1),
+            1,
+            config.num_hidden_layers,
+            None,
+            "layers.1.attn",
+            aux_stream=None,
+        )
+    _initialize(attention)
+    positions = torch.tensor([3, 40, 7, 0], device="cuda")
+    hidden = torch.randn(4, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+    rotary = attention.rotary_emb
+
+    class _Plain(_Backend):
+        def forward_v41(self, q, swa, **kwargs):
+            assert kwargs["q_rope_cache"] is None and kwargs["out_rope_cache"] is None
+            self.received_q = q.clone()
+            return super().forward_v41(q, swa, **kwargs)
+
+    class _Fusing(_Backend):
+        fuses_decode_rope = True
+
+        def forward_v41(self, q, swa, **kwargs):
+            rotary._prepare_cache(q.device)
+            assert kwargs["q_rope_cache"] is rotary.cos_sin_cache
+            assert kwargs["out_rope_cache"] is rotary.inverse_cos_sin_cache
+            self.received_q = q.clone()
+            rotated = dsv41.rope_inplace(
+                q.clone(), kwargs["positions"], kwargs["q_rope_cache"], None
+            )
+            out = (rotated * 0.25).to(q.dtype)
+            return dsv41.rope_inplace(
+                out, kwargs["positions"], kwargs["out_rope_cache"], None
+            )
+
+    results = {}
+    for backend_type in (_Plain, _Fusing):
+        backend = backend_type(positions, torch.zeros_like(positions))
+        ctx = _ctx(backend, 4, ForwardMode.DECODE)
+        results[backend_type] = (
+            attention(positions, hidden, ctx, reduce_output=True),
+            backend.received_q,
+        )
+    torch.testing.assert_close(results[_Fusing][0], results[_Plain][0], rtol=0, atol=0)
+    plain_q, fused_q = results[_Plain][1], results[_Fusing][1]
+    # Only the RoPE tail differs between the rotated and the unrotated q.
+    torch.testing.assert_close(fused_q[..., :-64], plain_q[..., :-64], rtol=0, atol=0)
+    assert not torch.equal(fused_q[1:, ..., -64:], plain_q[1:, ..., -64:])

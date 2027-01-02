@@ -132,6 +132,10 @@ class _WindowAttention:
         return True
 
     @property
+    def fuses_decode_rope(self) -> bool:
+        return False
+
+    @property
     def supports_fused_prefill(self) -> bool:
         # The drafter runs its window attention as decode rows only, and
         # forward_v41 below serves the fused path for decode alone. Declaring
@@ -185,8 +189,11 @@ class _WindowAttention:
         swa_norm_eps,
         fused_decode_groups,
         out_rope_cache=None,
+        q_rope_cache=None,
         key_rows,
     ):
+        if q_rope_cache is not None:
+            raise ValueError("DSpark window attention takes rotated queries")
         if key_rows is not None:
             raise ValueError("DSpark window attention does not accept query sharding")
         if index_q is not None or index_weights is not None:

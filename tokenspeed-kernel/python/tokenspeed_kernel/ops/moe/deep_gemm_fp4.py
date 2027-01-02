@@ -50,7 +50,12 @@ from tokenspeed_kernel.ops.moe._deep_gemm.fp4_w4a8 import (
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
-from tokenspeed_kernel.thirdparty.cuda.moe import moe_finalize_fuse_shared
+from tokenspeed_kernel.thirdparty.cuda.marlin_moe import moe_align_block_size
+from tokenspeed_kernel.thirdparty.cuda.moe import (
+    ROUTE_PLAN_MAX_EXPERTS,
+    moe_finalize_fuse_shared,
+    moe_route_plan,
+)
 
 MXFP4_GROUP = 32
 # GEMM1's N (2 * ispp) and GEMM2's K (ispp) set the intermediate alignment, GEMM1's K
@@ -59,6 +64,12 @@ ISPP_ALIGNMENT = 64
 HIDDEN_ALIGNMENT = 128
 # Row blocks the GEMM is compiled for; one JIT kernel each, warmed at startup.
 BLOCK_M_CHOICES = (16, 32, 64, 128)
+# Most routes (tokens * top_k) the one-CTA route plan takes; a larger batch spreads the
+# counting and the sort over CTAs. Measured by whole-graph replay of the TP4 decode
+# graphs on H200 (384 experts, top-6): the plan saves 60-140 us per step up to 96
+# tokens (576 routes) but costs 30-660 us at 144-288 tokens, although it is faster
+# there when timed alone.
+ROUTE_PLAN_MAX_ROUTES = 576
 # Experts packed per step at load, bounding the temporary nibble expansion.
 _PACK_CHUNK_EXPERTS = 8
 
@@ -196,6 +207,37 @@ def deep_gemm_fp4_moe_weights(plan: dict, w: torch.nn.Module) -> _DeepGemmFp4Sta
     return state
 
 
+def plan_routes(
+    topk_ids: torch.Tensor, block_m: int, num_experts: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Sort the routes by expert and lay out the GEMM groups.
+
+    A batch of up to ``ROUTE_PLAN_MAX_ROUTES`` routes does it in one CTA
+    (``moe_route_plan``); a larger one uses ``moe_align_block_size`` (which
+    spreads the counting and the sort over CTAs) and ``prepare_rows``. Both
+    return the same things.
+
+    Args:
+        topk_ids: int32 ``[tokens, top_k]`` expert ids.
+        block_m: GEMM row block.
+        num_experts: Experts of the weights.
+
+    Returns:
+        ``(sorted_ids, total, layout, route_row, rows)`` as :func:`moe_route_plan`.
+    """
+    if (
+        topk_ids.numel() <= ROUTE_PLAN_MAX_ROUTES
+        and num_experts <= ROUTE_PLAN_MAX_EXPERTS
+    ):
+        return moe_route_plan(topk_ids, num_experts, block_m)
+    sorted_ids, expert_ids, total = moe_align_block_size(topk_ids, block_m, num_experts)
+    rows = -(-sorted_ids.numel() // block_m) * block_m
+    layout, route_row = prepare_rows(
+        sorted_ids, expert_ids, total, topk_ids.numel(), block_m, rows
+    )
+    return sorted_ids, total, layout, route_row, rows
+
+
 def _moe(
     state: _DeepGemmFp4State,
     w: torch.nn.Module,
@@ -208,17 +250,11 @@ def _moe(
     Only the GEMM operands of route rows are written; padding rows are left
     unwritten and nothing reads their outputs.
     """
-    from tokenspeed_kernel.thirdparty.cuda.marlin_moe import moe_align_block_size
-
     deep_gemm = _deep_gemm()
     num_tokens, top_k = topk_ids.shape
     num_routes = num_tokens * top_k
-    sorted_ids, expert_ids, total = moe_align_block_size(
+    sorted_ids, total, layout, route_row, rows = plan_routes(
         topk_ids.to(torch.int32), block_m, state.num_experts
-    )
-    rows = -(-sorted_ids.numel() // block_m) * block_m
-    layout, route_row = prepare_rows(
-        sorted_ids, expert_ids, total, num_routes, block_m, rows
     )
     a, sfa = scatter_quantize_fp8(x, route_row, top_k, rows)
     gate_up = torch.empty(rows, 2 * state.ispp, dtype=torch.bfloat16, device=x.device)

@@ -149,6 +149,7 @@ def deep_gemm_selected_attention_h16(
     out: torch.Tensor | None,
     *,
     lse: torch.Tensor | None = None,
+    rope: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None,
 ) -> torch.Tensor:
     """Joint SWA/global softmax with one zero-valued sink for 16 heads, returning BF16.
 
@@ -160,6 +161,15 @@ def deep_gemm_selected_attention_h16(
     zero; a slot on a page at or past the cache's page count makes the kernel
     print it and trap (the CUDA context is lost; there is no clamping). LSE
     output is not provided (the DCP partial path keeps FlashMLA).
+
+    ``rope`` is None, or ``(positions, query_table, output_table)`` with at
+    least one table set: the kernel rotates the trailing 64 dims of each query
+    head as it loads them (``query_table``, the forward cache; None when ``q``
+    is already rotated) and of each output head as it writes it
+    (``output_table``, the inverse cache; None to leave the output rotated),
+    bit-equal to ``rope_inplace`` on the tensor. ``positions`` is integer
+    ``[tokens]`` (negative padding uses table row 0, a position past the table
+    traps on device); a table is FP32 ``[positions, 64]``, contiguous.
     """
     if _DEEP_GEMM is None:
         raise ImportError(
@@ -193,6 +203,32 @@ def deep_gemm_selected_attention_h16(
         if attn_sink.dtype != torch.float32 or attn_sink.numel() < H16_HEADS:
             raise ValueError("attention sink must be FP32 with at least 16 heads")
         sink = attn_sink.reshape(-1)[:H16_HEADS].contiguous()
+    rope_positions = query_table = output_table = None
+    if rope is not None:
+        rope_positions, query_table, output_table = rope
+        tables = [t for t in (query_table, output_table) if t is not None]
+        if (
+            not tables
+            or rope_positions.ndim != 1
+            or rope_positions.shape[0] != rows
+            or rope_positions.dtype not in (torch.int32, torch.int64)
+            or rope_positions.stride(0) != 1
+            or rope_positions.device != q.device
+            or any(
+                t.ndim != 2
+                or t.shape[1] != 64
+                or t.dtype != torch.float32
+                or t.stride(0) != 64
+                or t.stride(1) != 1
+                or t.device != q.device
+                or t.shape[0] != tables[0].shape[0]
+                for t in tables
+            )
+        ):
+            raise ValueError(
+                "16-head decode RoPE needs contiguous integer positions [tokens] and "
+                "contiguous FP32 tables [positions, 64] (at least one, equal sizes)"
+            )
     splits = h16_num_splits(rows, _sm_count(q.device))
     partial_o = partial_ml = None
     if splits > 1:
@@ -220,5 +256,8 @@ def deep_gemm_selected_attention_h16(
         partial_o,
         partial_ml,
         splits,
+        rope_positions,
+        output_table,
+        query_table,
     )
     return out

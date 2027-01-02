@@ -630,14 +630,23 @@ def selected_attention_h16(
     attn_sink: torch.Tensor | None,
     softmax_scale: float,
     out: torch.Tensor | None = None,
+    *,
+    rope: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None,
 ) -> torch.Tensor:
     """Paged decode ``selected_attention`` for exactly 16 query heads, unpadded.
 
     Arguments follow ``selected_attention`` without the schedule, workspace and
     LSE: ``q`` is BF16 [T, 16, 512], the caches are V4 rows (584 bytes), and no
-    native schedule is needed. This op is selected explicitly (it is not a
-    candidate of ``selected_attention``) and raises ``NoKernelFoundError`` when
-    no sm90 leaf with the DeepGEMM kernel is available.
+    native schedule is needed. ``rope`` is None (``q`` is already rotated and the
+    output stays rotated) or ``(positions, query_table, output_table)``: the
+    kernel rotates the trailing 64 dims of each query head as it loads it
+    (``query_table``, the FP32 [positions, 64] forward cache; None when ``q`` is
+    already rotated) and of each output head as it writes it (``output_table``,
+    the inverse cache; None to leave the output rotated), bit-equal to
+    ``rope_inplace`` on the tensor.
+    This op is selected explicitly (it is not a candidate of
+    ``selected_attention``) and raises ``NoKernelFoundError`` when no sm90 leaf
+    with the DeepGEMM kernel is available.
     """
     kernel = select_kernel(
         "attention",
@@ -660,6 +669,7 @@ def selected_attention_h16(
         attn_sink,
         softmax_scale,
         out,
+        rope=rope,
     )
 
 

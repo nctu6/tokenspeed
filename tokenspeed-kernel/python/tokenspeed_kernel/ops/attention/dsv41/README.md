@@ -150,6 +150,20 @@ for the RoPE dims, online softmax, and split-KV partials merged by a second kern
 rows on). Tolerance against a float32 reference built from the cache bytes is
 0.2-0.5 % of the largest output value.
 
+Fused RoPE (`rope=(positions, query_table, output_table)`, keyword, no default):
+the kernel rotates the trailing 64 dims of each query head as it loads the query
+into shared memory (forward table; `q` arrives unrotated) and of each output head
+as it writes it (inverse table; the unsplit epilogue or the split-combine kernel).
+Both are bit-equal to the standalone `rope_inplace` launches they replace: the same
+interleaved pairs, FP32 products rounded separately (no FMA), BF16 rounding before
+the output rotation. A negative position uses table row 0, a position past the table
+traps with a message. Each RoPE thread loads its cosines and sines once, ahead of the
+work they follow (a load per head inside the unrolled loops costs more than the
+launch it saves). The model takes this path for every decode layer of the main
+model (`backend.fuses_decode_rope`); the draft's window attention and all other
+modes keep the separate launches. This removes 80 launches from the bs=1 graph.
+Test: `test/nvidia/ops/test_attention_dsv41_h16.py::test_fused_rope_is_bit_equal_to_separate_rope`.
+
 # DeepSeek V4.1 16-head sparse prefill (SM90)
 `dsv41_selected_prefill_h16` (`deep_gemm_h16_prefill.py`, `dsv41.selected_prefill_h16`)
 runs DeepGEMM's `sm90_sparse_mla_prefill_h16` on the prefill workspace path of
